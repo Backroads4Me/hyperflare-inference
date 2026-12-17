@@ -10,9 +10,10 @@ and mDNS records, see [native inference APIs](api.md).
   paired multi-host launches require zero optional flags. Hardware placement,
   deployment/TP selection, KV limits and online extension, auxiliary embedding
   tiering, idle sleep wake-on-request, and RoCE fabric topology derive through
-  the pure serving policy engine (`helios/src/runtime_core/policy.rs`) from the
-  signed core manifest, probed machine/fabric state, and host or Orbit
-  configuration.
+  the pure serving policy engine (`helios/src/runtime_core/policy.rs`), paired
+  with multi-deployment manifest capability and memory-feasibility selection in
+  `helios/src/runtime_core/deployment_select.rs`, from the signed core manifest,
+  probed machine/fabric state, and host or Orbit configuration.
 - **Intent, not mechanism.** Flags name user decisions (GPUs, concurrency,
   storage, listener, scheduler policy); execution geometry (context, pages,
   snapshots, buckets, workers, body limits) derives from the recipe, host, and
@@ -72,7 +73,7 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   [Orbit](orbit.md).
 
 `flare run --hosts` runs rank 0 locally and forwards resolved options (excluding
-rank 0's local `[memory]` config) to paired peers; when `--hosts` is omitted on
+rank 0's local `[memory] limit` and `[memory] reserve`) to paired peers; when `--hosts` is omitted on
 a multi-host core, `flare run` auto-targets a sole matching saved Orbit cluster
 or paired peer set. `flare orbit run` applies serving flags to all ranks and
 rank-0 flags (`--host`, `--port`, `--served-model-name`, `--no-advertise`,
@@ -500,22 +501,27 @@ below; additional optional keys are accepted when added manually:
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
-keys. Native Flare reads `[server]`, `[memory]`, `[defaults] max_concurrency`,
-`[models.<name>] max_concurrency`, `[prefix_cache]`, `[paths]`
-(`prefix_cache`, `core_cache`, `video_dir`, `audio_voices_dir`, read-only
-`hub_cache`), and
-`[roce]`, ignoring unused keys everywhere except `[prefix_cache]` and `[roce]`,
-which enforce
-`deny_unknown_fields`. `[roce]` applies to multi-host serving ranks, core
+keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
+(`max_concurrency`, `embedding_table_storage`), `[models.<name>]`
+(`max_concurrency`, `served_model_name`, `embedding_table_storage`),
+`[prefix_cache]`, `[paths]` (`prefix_cache`, `core_cache`, `video_dir`,
+`audio_voices_dir`, read-only `hub_cache`), and `[roce]`, ignoring unused keys
+everywhere except `[prefix_cache]` and `[roce]`, which enforce
+`deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
+`flare/src/controller.rs`) parses and validates the full schema and forwards
+`[memory]` and `[defaults] embedding_table_storage`, while desktop forwarding of
+`[server] scheduler_policy`, `[models.<name>] served_model_name`, and
+`[models.<name>] embedding_table_storage` remains tracked in
+[TODO.txt](TODO.txt). `[roce]` applies to multi-host serving ranks, core
 distribution, the agent's fabric transfers, `flare doctor`, and Ignition
 preparation on the host; it has no command-line flag and is never forwarded to
 other ranks ([RoCE devices and traffic class](multi-host.md#roce-devices-and-traffic-class)).
 `[models.<name>]` matches signed canonical IDs and aliases independently of
 filename or `--served-model-name` (conflicts error unless `--max-concurrency`
-overrides). On `orbit run`, host `[memory] reserve` applies when neither flags
-nor a saved group set `--memory-limit` and never persists into saved group
-definitions. Sampling defaults and bounds come from core metadata (only
-`[server] thinking_token_budget` is configurable).
+overrides). On `orbit run`, host `[memory] limit` or `[memory] reserve` applies
+when neither flags nor a saved group set `--memory-limit` and never persists
+into saved group definitions. Sampling defaults and bounds come from core
+metadata (only `[server] thinking_token_budget` is configurable).
 
 ### 3.4 Configuration boundaries
 

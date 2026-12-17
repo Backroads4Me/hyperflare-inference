@@ -326,6 +326,7 @@ impl Configuration {
         nonempty(self.memory.kv_cache_limit.as_deref())
             .map(|value| {
                 value
+                    .trim()
                     .parse::<KvCacheLimit>()
                     .map_err(|error| format!("memory.kv_cache_limit: {error}").into())
             })
@@ -544,6 +545,13 @@ embedding_table_storage = "hybrid"
         assert_eq!(
             empty_limit_with_reserve.memory_limit().unwrap(),
             Some(MemoryLimit::Reserve(0))
+        );
+        // Whitespace-padded `memory.kv_cache_limit` matches Python Ignition's `text.strip()`.
+        let padded_kv =
+            Configuration::parse("[memory]\nkv_cache_limit = \" concurrency \"\n").unwrap();
+        assert_eq!(
+            padded_kv.kv_cache_limit().unwrap(),
+            Some(KvCacheLimit::Concurrency)
         );
     }
 }

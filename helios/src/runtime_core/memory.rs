@@ -1811,8 +1811,8 @@ pub(super) struct HostKvPlanRequest {
     pub(super) page_width: u64,
     pub(super) virtual_pages: u64,
     pub(super) ceiling: Option<PageLimit>,
-    /// Optional guarded target floor for `KvCacheExtend::Auto` (`None` falls back to `max_pages`).
-    pub(super) auto_floor_pages: Option<u64>,
+    /// Guarded target page floor for `KvCacheExtend::Auto` (ignored for `Ram` and `Tokens`).
+    pub(super) auto_floor_pages: u64,
     pub(super) host_ram_available: u64,
     pub(super) local_ranks: usize,
     pub(super) host_pt_budget: HostPtBudget,
@@ -1906,20 +1906,14 @@ pub(super) fn converge_host_kv_plan(
                 ));
             }
             let effective_hi = if matches!(extend, KvCacheExtend::Auto) {
-                auto_floor_pages.map_or(max_pages, |floor| floor.min(max_pages))
+                auto_floor_pages.min(max_pages)
             } else {
                 max_pages
             };
             if !host_vmm_supported || !has_spillable || initial_device_pages >= effective_hi {
                 return Ok(unchanged);
             }
-            let budget_total = if matches!(extend, KvCacheExtend::Auto) && auto_floor_pages.is_none()
-            {
-                host_ram_available / 2
-            } else {
-                host_ram_available
-            };
-            let per_rank = budget_total / ranks;
+            let per_rank = host_ram_available / ranks;
             let mut lo = initial_device_pages;
             let mut hi = effective_hi;
             let mut best: Option<(u64, u64, u64)> = None;
@@ -2117,14 +2111,8 @@ pub(super) fn minimum_kv_pages(
     Ok(pages)
 }
 
-pub(super) fn page_ceiling(
-    mode: KvCacheLimit,
-    integrated: bool,
-    context: u64,
-    active: u64,
-    contract: &crate::model::PreparedContract,
-) -> Result<Option<PageLimit>> {
-    let draft = contract
+pub(super) fn draft_page_offset(contract: &crate::model::PreparedContract) -> u64 {
+    contract
         .cache
         .page_tables
         .iter()
@@ -2136,7 +2124,17 @@ pub(super) fn page_ceiling(
         })
         .map(|view| view.page_offset as u64)
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+pub(super) fn page_ceiling(
+    mode: KvCacheLimit,
+    integrated: bool,
+    context: u64,
+    active: u64,
+    contract: &crate::model::PreparedContract,
+) -> Result<Option<PageLimit>> {
+    let draft = draft_page_offset(contract);
     page_ceiling_for_draft(
         mode,
         integrated,
@@ -4149,7 +4147,7 @@ impl NativeModel {
                     page_width,
                     virtual_pages: extent,
                     ceiling,
-                    auto_floor_pages: Some(auto_floor_pages),
+                    auto_floor_pages,
                     host_ram_available: host_ram_avail,
                     local_ranks: self.ranks.len(),
                     host_pt_budget,
@@ -6918,8 +6916,8 @@ Threads:\t48
                     page_width: page_w,
                     virtual_pages: 1024,
                     ceiling,
-                    auto_floor_pages: None,
-                host_ram_available: ram,
+                    auto_floor_pages: 384,
+                    host_ram_available: ram,
                     local_ranks: ranks,
                     host_pt_budget: HostPtBudget::uniform(readers),
                     host_vmm_supported: vmm,
@@ -6937,13 +6935,41 @@ Threads:\t48
         let auto_unsup = run(KvCacheExtend::Auto, page_tokens, page_tokens, None, host_ram, 1, 1, false).unwrap();
         assert_eq!(auto_unsup.host_pages, 0);
 
-        // Auto on discrete GPU uses up to 50% of available host RAM (256 MiB = 256 extra pages).
+        // Guarded Auto on discrete GPU spills strictly up to `auto_floor_pages` (384 - 128 = 256
+        // extra pages) even when more host RAM (512 MiB) is available.
         let auto = run(KvCacheExtend::Auto, page_tokens, page_tokens, None, host_ram, 1, 1, true).unwrap();
         assert_eq!(auto.device_pages, device_pages);
         assert_eq!(auto.host_pages, 256);
         assert_eq!(auto.host_bytes_per_rank, 256 << 20);
         assert_eq!(auto.device_page_table_bytes, (256u64 << 20).div_ceil(256));
         assert!(auto.total_rows > device_rows);
+
+        // When device VRAM already meets `auto_floor_pages`, Auto commits zero host pages and
+        // pays zero GPU page-table overhead.
+        let auto_floor_met = converge_host_kv_plan(
+            &cores,
+            &avail,
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Auto,
+                initial_device_pages: device_pages,
+                initial_rows: device_rows,
+                active,
+                width,
+                page_tokens,
+                page_width: page_tokens,
+                virtual_pages: 1024,
+                ceiling: None,
+                auto_floor_pages: device_pages,
+                host_ram_available: host_ram,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(auto_floor_met.host_pages, 0);
+        assert_eq!(auto_floor_met.device_page_table_bytes, 0);
 
         // Multi-rank peer readers scale GPU page-table overhead linearly with importing GPUs.
         let auto_tp4 = run(KvCacheExtend::Auto, page_tokens, page_tokens, None, host_ram * 4, 4, 4, true).unwrap();
@@ -7231,7 +7257,7 @@ Threads:\t48
                 page_width: page_tokens,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: host_ram,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7321,7 +7347,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7362,7 +7388,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7396,7 +7422,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: max_pages,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7421,7 +7447,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7450,7 +7476,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7465,7 +7491,7 @@ Threads:\t48
             std::slice::from_ref(&all_pinned),
             &[budget],
             HostKvPlanRequest {
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 extend: KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
                 initial_device_pages: 256,
                 initial_rows: 64,
@@ -7501,7 +7527,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7525,7 +7551,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7559,7 +7585,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 16 << 20,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -7622,7 +7648,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 64 << 30,
                 local_ranks: 2,
                 host_pt_budget: HostPtBudget::uniform(4),
@@ -7670,7 +7696,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 64 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(300),
@@ -7712,7 +7738,7 @@ Threads:\t48
             &exact_core,
             &[exact_budget],
             HostKvPlanRequest {
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 extend: KvCacheExtend::Tokens(NonZeroU64::new(10_100).unwrap()),
                 initial_device_pages: e_dev,
                 initial_rows: e_rows,
@@ -7759,7 +7785,7 @@ Threads:\t48
             &extreme_core,
             &[extreme_budget],
             HostKvPlanRequest {
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 extend: KvCacheExtend::Tokens(NonZeroU64::new(40_128).unwrap()),
                 initial_device_pages: x_dev,
                 initial_rows: x_rows,
@@ -7786,7 +7812,7 @@ Threads:\t48
             &extreme_core,
             &[extreme_budget],
             HostKvPlanRequest {
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 extend: KvCacheExtend::Tokens(NonZeroU64::new(40_001).unwrap()),
                 initial_device_pages: x_dev,
                 initial_rows: x_rows,
@@ -7817,7 +7843,7 @@ Threads:\t48
             &asym_extreme,
             &asym_budgets,
             HostKvPlanRequest {
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 extend: KvCacheExtend::Tokens(NonZeroU64::new(40_128).unwrap()),
                 initial_device_pages: x_dev,
                 initial_rows: x_rows,
@@ -7980,7 +8006,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 64u64 << 30,
                 local_ranks: 1,
                 host_pt_budget: pt_budget.clone(),
@@ -8025,7 +8051,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 64u64 << 30,
                 local_ranks: 1,
                 host_pt_budget: pt_budget.clone(),
@@ -8277,7 +8303,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),
@@ -8328,7 +8354,7 @@ Threads:\t48
                 page_width: 64,
                 virtual_pages: max_pages,
                 ceiling: None,
-                auto_floor_pages: None,
+                auto_floor_pages: 0,
                 host_ram_available: 16 << 30,
                 local_ranks: 1,
                 host_pt_budget: HostPtBudget::uniform(1),

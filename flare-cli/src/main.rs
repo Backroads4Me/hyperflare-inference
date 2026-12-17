@@ -548,21 +548,55 @@ fn resolve_core_gpus(
             | PlacementError::BusyCompatibleGpu { .. }),
         ) => Err(err.to_string().into()),
         Err(err @ PlacementError::Infeasible { .. }) => {
-            // Fall back to compatible ordinals only if NVML failed to report total memory.
-            let compatible_ordinals: Vec<i32> = topology
-                .gpus
-                .iter()
-                .filter(|g| g.architecture == candidate.architecture)
-                .map(|g| g.ordinal)
-                .collect();
+            // Fall back only when at least one compatible GPU lacks NVML/CUDA total-memory
+            // info, while still filtering out GPUs known to have insufficient VRAM and preserving
+            // NVLink pair affinity and `--memory-limit` / busy-GPU checks.
             let missing_memory_info = topology
                 .gpus
                 .iter()
                 .any(|g| g.architecture == candidate.architecture && g.total_bytes == 0);
-            if missing_memory_info && compatible_ordinals.len() >= local_ranks {
-                Ok(compatible_ordinals.into_iter().take(local_ranks).collect())
-            } else {
-                Err(err.to_string().into())
+            if !missing_memory_info {
+                return Err(err.to_string().into());
+            }
+            const UNKNOWN_GPU_BYTES: u64 = 1u64 << 60;
+            let mut remap = vec![None; topology.gpus.len()];
+            let mut fallback_gpus = Vec::new();
+            for (orig_idx, gpu) in topology.gpus.iter().enumerate() {
+                if gpu.architecture == candidate.architecture
+                    && (gpu.total_bytes == 0 || gpu.total_bytes >= candidate.min_per_gpu_bytes)
+                {
+                    remap[orig_idx] = Some(fallback_gpus.len());
+                    let mut adjusted = gpu.clone();
+                    if adjusted.total_bytes == 0 {
+                        adjusted.total_bytes = UNKNOWN_GPU_BYTES;
+                        adjusted.free_bytes = UNKNOWN_GPU_BYTES;
+                    }
+                    fallback_gpus.push(adjusted);
+                }
+            }
+            if fallback_gpus.len() < local_ranks {
+                return Err(err.to_string().into());
+            }
+            let fallback_nvlink_pairs: Vec<(usize, usize)> = topology
+                .nvlink_pairs
+                .iter()
+                .filter_map(|&(a, b)| Some((remap.get(a).copied()??, remap.get(b).copied()??)))
+                .collect();
+            let fallback_topology = flare_helios::runtime_core::policy::GpuTopology {
+                gpus: fallback_gpus,
+                nvlink_pairs: fallback_nvlink_pairs,
+            };
+            match select_deployment_and_gpus(
+                &fallback_topology,
+                std::slice::from_ref(&candidate),
+                None,
+                None,
+                None,
+                memory_limit,
+            ) {
+                Ok(selection) => Ok(selection.gpus),
+                Err(busy @ PlacementError::BusyCompatibleGpu { .. }) => Err(busy.to_string().into()),
+                Err(_) => Err(err.to_string().into()),
             }
         }
     }
@@ -574,7 +608,7 @@ fn placement_min_per_gpu_bytes(
     integrated: bool,
     host_snap: flare_helios::runtime_core::MemorySnapshot,
     fallback_fixed_bytes: u64,
-) -> u64 {
+) -> Result<u64, Box<dyn std::error::Error>> {
     // Match `DeploymentCapabilities::check_feasibility`: when `--max-concurrency` is omitted,
     // the loader fits automatic concurrency progressively against live memory, so placement
     // requires only the single-request footprint unless the operator requested an explicit
@@ -593,7 +627,7 @@ fn placement_min_per_gpu_bytes(
         .fold(0u64, |acc, r| acc.saturating_add(r.fixed_mapped_host_bytes));
     caps.ranks
         .iter()
-        .try_fold(0u64, |acc, rank| {
+        .try_fold(fallback_fixed_bytes, |acc, rank| {
             caps.min_rank_device_bytes(
                 rank,
                 &placement_options,
@@ -604,7 +638,7 @@ fn placement_min_per_gpu_bytes(
             )
             .map(|bytes| acc.max(bytes))
         })
-        .unwrap_or(fallback_fixed_bytes)
+        .map_err(|err| err.to_string().into())
 }
 
 fn configure_core_devices(
@@ -620,8 +654,8 @@ fn configure_core_devices(
         let candidate = if !is_cluster && !needs.is_empty() {
             let load_options = args.load_options();
             let fallback_fixed_bytes = needs.iter().map(|n| n.device_bytes).max().unwrap_or(0);
-            let (resident, min_per_gpu_bytes) = match core.deployment_capabilities() {
-                Ok(Some(caps)) => {
+            let (resident, min_per_gpu_bytes) = match core.deployment_capabilities()? {
+                Some(caps) => {
                     let integrated = probed_topology.is_some_and(|topo| {
                         topo.gpus
                             .iter()
@@ -636,11 +670,11 @@ fn configure_core_devices(
                         integrated,
                         host_snap,
                         fallback_fixed_bytes,
-                    );
+                    )?;
                     let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
                     (is_resident, min_bytes)
                 }
-                _ => (true, fallback_fixed_bytes),
+                None => (true, fallback_fixed_bytes),
             };
             Some(flare_helios::runtime_core::policy::DeploymentCandidate {
                 id: core.deployment_id().unwrap_or("default").to_owned(),
@@ -1558,7 +1592,8 @@ mod tests {
 
         // Omitting `--max-concurrency` evaluates single-request minimum so loader step-down runs.
         let auto_opts = LoadOptions::default();
-        let auto_min = super::placement_min_per_gpu_bytes(&caps, &auto_opts, true, host, 54 * gib);
+        let auto_min =
+            super::placement_min_per_gpu_bytes(&caps, &auto_opts, true, host, 54 * gib).unwrap();
         assert!(auto_min < 60 * gib, "auto_min={auto_min}");
         let auto_cand = DeploymentCandidate {
             id: caps.deployment_id.clone(),
@@ -1578,7 +1613,8 @@ mod tests {
             ..LoadOptions::default()
         };
         let explicit_min =
-            super::placement_min_per_gpu_bytes(&caps, &explicit_opts, true, host, 54 * gib);
+            super::placement_min_per_gpu_bytes(&caps, &explicit_opts, true, host, 54 * gib)
+                .unwrap();
         assert!(explicit_min > 60 * gib, "explicit_min={explicit_min}");
         let explicit_cand = DeploymentCandidate {
             min_per_gpu_bytes: explicit_min,
@@ -1601,5 +1637,99 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(busy_err.contains("busy"), "{busy_err}");
+
+        // Invalid KV-limit options propagate directly instead of falling back to fixed weights.
+        let mut mtp_caps = caps.clone();
+        mtp_caps.speculative_widths = vec![2];
+        mtp_caps.max_draft_tokens = 1;
+        mtp_caps.spec_draft_page_offset = 2;
+        let bad_tokens_opts = LoadOptions {
+            kv_cache_limit: flare_helios::runtime_core::KvCacheLimit::Tokens(
+                std::num::NonZeroU64::new(128).unwrap(),
+            ),
+            ..LoadOptions::default()
+        };
+        let kv_err =
+            super::placement_min_per_gpu_bytes(&mtp_caps, &bad_tokens_opts, true, host, 54 * gib)
+                .unwrap_err()
+                .to_string();
+        assert!(kv_err.contains("KV cache limit"), "{kv_err}");
+
+        let mut short_ctx_caps = caps;
+        short_ctx_caps.max_sequence_tokens = 256; // 4 pages < 8 explicit slots
+        let bad_ctx_opts = LoadOptions {
+            kv_cache_limit: flare_helios::runtime_core::KvCacheLimit::Context,
+            max_concurrency: Some(8),
+            ..LoadOptions::default()
+        };
+        let ctx_err =
+            super::placement_min_per_gpu_bytes(&short_ctx_caps, &bad_ctx_opts, true, host, 54 * gib)
+                .unwrap_err()
+                .to_string();
+        assert!(ctx_err.contains("KV cache limit"), "{ctx_err}");
+    }
+
+    #[test]
+    fn resolve_core_gpus_unknown_memory_fallback_filters_small_gpus_and_keeps_nvlink() {
+        use flare_helios::runtime_core::policy::{DeploymentCandidate, GpuTopology, VisibleGpu};
+
+        let gib = 1u64 << 30;
+        let cand = DeploymentCandidate {
+            id: "tp2".into(),
+            tensor_parallel: 2,
+            architecture: [12, 0],
+            resident: true,
+            min_per_gpu_bytes: 24 * gib,
+        };
+        // GPU 0 has known-insufficient 8 GiB VRAM; GPUs 2 and 3 form an NVLink pair (GPU 3
+        // missing memory info); GPU 1 has unknown memory without NVLink.
+        let topo = GpuTopology {
+            gpus: vec![
+                VisibleGpu {
+                    ordinal: 0,
+                    architecture: [12, 0],
+                    platform: Some("gb202"),
+                    integrated: false,
+                    total_bytes: 8 * gib,
+                    free_bytes: 8 * gib,
+                },
+                VisibleGpu {
+                    ordinal: 1,
+                    architecture: [12, 0],
+                    platform: Some("gb202"),
+                    integrated: false,
+                    total_bytes: 0,
+                    free_bytes: 0,
+                },
+                VisibleGpu {
+                    ordinal: 2,
+                    architecture: [12, 0],
+                    platform: Some("gb202"),
+                    integrated: false,
+                    total_bytes: 48 * gib,
+                    free_bytes: 46 * gib,
+                },
+                VisibleGpu {
+                    ordinal: 3,
+                    architecture: [12, 0],
+                    platform: Some("gb202"),
+                    integrated: false,
+                    total_bytes: 0,
+                    free_bytes: 0,
+                },
+            ],
+            nvlink_pairs: vec![(2, 3)],
+        };
+        assert_eq!(
+            super::resolve_core_gpus(Some(&topo), Some(cand.clone()), None, 2).unwrap(),
+            vec![2, 3]
+        );
+
+        // If only one GPU is eligible after excluding known-undersized GPUs, stay Infeasible.
+        let too_few = GpuTopology {
+            gpus: vec![topo.gpus[0].clone(), topo.gpus[1].clone()],
+            nvlink_pairs: Vec::new(),
+        };
+        assert!(super::resolve_core_gpus(Some(&too_few), Some(cand), None, 2).is_err());
     }
 }

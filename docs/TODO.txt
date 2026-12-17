@@ -188,6 +188,12 @@
     `--[no-]mtp-adaptive-verification`, `--roce-ring`, `--roce-chain`,
     `--roce-proxy`, `--roce-hairpin`, `--roce-switch-only`).
 
+[ ] Forward `[server] scheduler_policy`, `[models.<name>] served_model_name`,
+    and `[models.<name>] embedding_table_storage` from `config.toml` through
+    the desktop `flare` controller (`flare/src/settings.rs`,
+    `flare/src/controller.rs`); `flare run` already applies all three keys and
+    desktop `Configuration` already parses and validates them.
+
 [ ] Qualify multi-host `--rank` + `--prefix-cache-pool` with
     `--lossless-kv-compression cpu|gpu` (both pool-only and combined with local
     `--prefix-cache-disk`) on live multi-host GPUs; in-process CPU tests cover

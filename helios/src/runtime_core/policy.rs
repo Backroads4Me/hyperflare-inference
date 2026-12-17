@@ -406,12 +406,19 @@ pub fn select_deployment_and_gpus(
 }
 
 /// Hardware plan computed before contacting Hugging Face for a prepared core download.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HubHardwarePlan {
     pub platform: &'static str,
     pub compatible_gpu_count: usize,
-    /// Ordered candidate revision branches to try when the primary platform branch returns 404.
-    pub revision_fallbacks: Vec<String>,
+}
+
+/// Ordered `<revision>-tp<K>` fallback branches tried descending from `max_tp.max(1)` down to `1`
+/// when the primary platform branch returns HTTP 404.
+pub fn hub_revision_fallbacks(revision: &str, max_tp: usize) -> Vec<String> {
+    (1..=max_tp.max(1))
+        .rev()
+        .map(|tp| format!("{revision}-tp{tp}"))
+        .collect()
 }
 
 /// Derive the Hugging Face platform revision and eligible compatible GPU count from visible GPUs.
@@ -460,16 +467,10 @@ pub fn plan_hub_hardware(
 
     let platform = chosen_platform.unwrap();
     let count = considered.len();
-    let mut fallbacks = Vec::new();
-    // Try descending powers/counts from compatible GPU count down to 1 (`<platform>-tp<K>`).
-    for k in (1..=count).rev() {
-        fallbacks.push(format!("{platform}-tp{k}"));
-    }
 
     Ok(HubHardwarePlan {
         platform,
         compatible_gpu_count: count,
-        revision_fallbacks: fallbacks,
     })
 }
 
@@ -1247,8 +1248,9 @@ pub struct SavedCluster {
 /// Matches a sole saved Orbit cluster of size `world` whose rank 0 is one of `local_names`,
 /// or a sole matching cluster containing a local name (re-anchored at rank 0: reversed when local
 /// is the final node so both open chains and closed rings keep neighbor adjacency, or cyclically
-/// rotated for interior nodes), or when no clusters are defined, the exact set of paired nodes of
-/// size `world`.
+/// rotated for interior nodes, which preserves mesh and closed-ring adjacency; open chains cannot
+/// start at an interior node and must be launched from either endpoint), or when no clusters are
+/// defined, the exact set of paired nodes of size `world`.
 pub fn select_auto_orbit_peers(
     world: usize,
     local_names: &[String],
@@ -1591,7 +1593,10 @@ mod tests {
         let plan = plan_hub_hardware(&gpus, None).unwrap();
         assert_eq!(plan.platform, "gb202");
         assert_eq!(plan.compatible_gpu_count, 2);
-        assert_eq!(plan.revision_fallbacks, vec!["gb202-tp2", "gb202-tp1"]);
+        assert_eq!(
+            hub_revision_fallbacks(plan.platform, plan.compatible_gpu_count),
+            vec!["gb202-tp2", "gb202-tp1"]
+        );
     }
 
     #[test]

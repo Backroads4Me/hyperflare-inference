@@ -344,10 +344,8 @@ fn download_for_model_at(
             .filter(|&count| count > 0);
     }
     let options = &effective_options;
-    let local_gpu_count = gpu_count
-        .max(options.auto_gpu_count.unwrap_or(0))
-        .max(1);
-    let fallback_max_tp = fallback_max_tp(gpu_count, options);
+    let local_gpu_count = effective_local_gpu_count(gpu_count, options);
+    let fallback_max_tp = fallback_max_tp(local_gpu_count, &options.tensor_parallel);
     let revision = match options.revision.as_deref().or(given_revision) {
         Some(revision) => revision.to_owned(),
         None => match detected_plan.as_ref() {
@@ -386,9 +384,9 @@ fn download_for_model_at(
                 )
                 .into());
             }
-            let source = select_bound_core_source_for_options(
+            let source = select_core_source_for_options(
                 metadata,
-                expected_envelope,
+                Some(expected_envelope),
                 &resolved.profiles,
                 options,
                 gpu_count,
@@ -2480,7 +2478,10 @@ fn refresh_model_at(
     let revision = requested.revision.as_deref().unwrap();
     log::info!("Checking model origin: {}@{revision}", origin.repository);
     let repo = Repo::with_revision(origin.repository.clone(), RepoType::Model, revision.into());
-    let fallback_max_tp = fallback_max_tp(gpu_count, &requested);
+    let fallback_max_tp = fallback_max_tp(
+        effective_local_gpu_count(gpu_count, &requested),
+        &requested.tensor_parallel,
+    );
     let info = match resolve_revision(&api, &repo, fallback_max_tp, None) {
         Ok(info) => info,
         Err(error) => {
@@ -2553,73 +2554,58 @@ fn authenticated_source(
         return Ok((verified.envelope_digest(), vec![ranks]));
     }
     let metadata = reader::Metadata::open(primary)?;
-    let source = select_source_for_options(metadata, publishers, options, gpu_count)?;
+    let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
     source_envelope_and_sizes(&source)
 }
 
-fn select_bound_core_source_for_options(
+fn select_core_source_for_options(
     metadata: flare_helios::core::reader::Metadata,
-    expected_envelope: [u8; 32],
+    expected_envelope: Option<[u8; 32]>,
     publishers: &[flare_helios::runtime_core::Publisher],
     options: &HubOptions,
     gpu_count: usize,
 ) -> Result<flare_helios::core::cache::CoreSource<'static>> {
     if gpu_count == 0
         && options.tensor_parallel.is_empty()
-        && options.auto_gpu_count.is_some_and(|n| n > 0)
+        && let Some(auto_gpu_count) = options.auto_gpu_count.filter(|&n| n > 0)
     {
-        crate::cache_support::select_bound_core_source_for_host(
-            metadata,
-            expected_envelope,
-            publishers,
-            &[],
-            options.auto_gpu_count.unwrap_or(0),
-            options.rank,
-        )
+        match expected_envelope {
+            Some(expected) => crate::cache_support::select_bound_core_source_for_host(
+                metadata,
+                expected,
+                publishers,
+                &[],
+                auto_gpu_count,
+                options.rank,
+            ),
+            None => crate::cache_support::select_core_source_for_host(
+                metadata,
+                publishers,
+                &[],
+                auto_gpu_count,
+                options.rank,
+            ),
+        }
         .map_err(|error| error.to_string().into())
     } else {
         let sizes =
             crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
                 .map_err(|error| error.to_string())?;
-        crate::cache_support::select_bound_core_source_with_rank(
-            metadata,
-            expected_envelope,
-            publishers,
-            &sizes,
-            options.rank,
-        )
-        .map_err(|error| error.to_string().into())
-    }
-}
-
-fn select_source_for_options(
-    metadata: flare_helios::core::reader::Metadata,
-    publishers: &[flare_helios::runtime_core::Publisher],
-    options: &HubOptions,
-    gpu_count: usize,
-) -> Result<flare_helios::core::cache::CoreSource<'static>> {
-    if gpu_count == 0
-        && options.tensor_parallel.is_empty()
-        && options.auto_gpu_count.is_some_and(|n| n > 0)
-    {
-        crate::cache_support::select_core_source_for_host(
-            metadata,
-            publishers,
-            &[],
-            options.auto_gpu_count.unwrap_or(0),
-            options.rank,
-        )
-        .map_err(|error| error.to_string().into())
-    } else {
-        let sizes =
-            crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
-                .map_err(|error| error.to_string())?;
-        crate::cache_support::select_core_source_with_rank(
-            metadata,
-            publishers,
-            &sizes,
-            options.rank,
-        )
+        match expected_envelope {
+            Some(expected) => crate::cache_support::select_bound_core_source_with_rank(
+                metadata,
+                expected,
+                publishers,
+                &sizes,
+                options.rank,
+            ),
+            None => crate::cache_support::select_core_source_with_rank(
+                metadata,
+                publishers,
+                &sizes,
+                options.rank,
+            ),
+        }
         .map_err(|error| error.to_string().into())
     }
 }
@@ -2907,7 +2893,7 @@ fn verify_offline_entry(
         }
     } else {
         let metadata = reader::Metadata::open(&primary)?;
-        let source = select_source_for_options(metadata, publishers, options, gpu_count)?;
+        let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
         let model_root = crate::cache_support::model_root(options.core_cache.as_deref())
             .map_err(|error| error.to_string())?;
         cache::Root::open(&model_root)?.check_ready_installed(entry, &source)?;
@@ -3232,9 +3218,9 @@ fn warm_entry_for_commit(
             }) {
                 continue;
             }
-            let Ok(source) = select_bound_core_source_for_options(
+            let Ok(source) = select_core_source_for_options(
                 metadata,
-                expected_envelope,
+                Some(expected_envelope),
                 &publishers,
                 options,
                 gpu_count,
@@ -3325,7 +3311,7 @@ fn plan_payload_acquisition<'a>(
     let (resolved, cleanup) = resolve_transport(primary, &[], model_root)?;
     let result = (|| {
         let metadata = reader::Metadata::open(&resolved)?;
-        let source = select_source_for_options(metadata, publishers, options, gpu_count)?;
+        let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
         let model_key = acquisition_model_key(&source, repository)?;
         let store = cache::Root::open(model_root)?;
         let (platform, signed_sizes) = signed_hardware(&source)?;
@@ -3739,13 +3725,17 @@ fn tp_revision_alias(revision: &str) -> bool {
     flare_helios::core::naming::PLATFORMS.contains(&revision)
 }
 
-fn fallback_max_tp(gpu_count: usize, options: &HubOptions) -> usize {
-    if let Some(requested_max) = options.tensor_parallel.iter().copied().max() {
-        return (requested_max as usize).max(1);
-    }
+fn effective_local_gpu_count(gpu_count: usize, options: &HubOptions) -> usize {
     gpu_count
         .max(options.auto_gpu_count.unwrap_or(0))
         .max(1)
+}
+
+fn fallback_max_tp(local_gpu_count: usize, tensor_parallel: &[u32]) -> usize {
+    if let Some(requested_max) = tensor_parallel.iter().copied().max() {
+        return (requested_max as usize).max(1);
+    }
+    local_gpu_count.max(1)
 }
 
 fn validate_commit(commit: &str) -> Result<()> {
@@ -3770,9 +3760,11 @@ fn resolve_revision(
         {
             let mut last_err: Option<ApiError> = None;
             let mut found = None;
-            for tp in (1..=fallback_max_tp.max(1)).rev() {
+            for alias in flare_helios::runtime_core::policy::hub_revision_fallbacks(
+                revision,
+                fallback_max_tp,
+            ) {
                 check_cancel(progress)?;
-                let alias = format!("{revision}-tp{tp}");
                 log::info!("Hugging Face revision {revision} returned 404, trying {alias}");
                 let candidate = Repo::with_revision(repo.url(), RepoType::Model, alias);
                 match with_transient_retry(|| api.repo(candidate.clone()).info()) {
@@ -4267,7 +4259,7 @@ fn dependency_files(
         }
         return Ok(flare_helios::runtime_core::core_companions(primary)?);
     };
-    let source = select_source_for_options(metadata, publishers, options, gpu_count)?;
+    let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
     let placed: std::collections::BTreeMap<Vec<u8>, String> = source
         .metadata()
         .locations

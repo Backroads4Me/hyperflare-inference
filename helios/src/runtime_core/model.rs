@@ -7,7 +7,7 @@
 //! A model core owns a disjoint resource bundle for every tensor-parallel rank.
 
 use super::{
-    AuthorizedCore, LoadOptions, NativeResources,
+    AuthorizedCore, KvCacheLimit, LoadOptions, NativeResources,
     format::{Memory, Core, Reservation, invalid},
     payload::Files,
     protection::AuthorizedKind,
@@ -1354,46 +1354,22 @@ impl NativeModel {
                     .unwrap_or(0);
                 let default_headroom =
                     super::memory::headroom(&model.server_config, Some(&prepared))?;
-                let active_slots = options.max_concurrency.unwrap_or(prepared_active) as u64;
                 let context_tokens = model.server_config["max_sequence_tokens"]
                     .as_u64()
                     .unwrap_or(0);
-                let kv_concurrency_bytes =
-                    if context_tokens > 0 && prepared.cache.page_tokens > 0 {
-                        let ceiling = super::memory::page_ceiling(
-                            options.kv_cache_limit,
-                            true,
-                            context_tokens,
-                            active_slots,
-                            &prepared,
-                        )
-                        .ok()
-                        .flatten();
-                        let target_pages = ceiling.map_or(0, |c| c.maximum);
-                        cores
-                            .iter()
-                            .zip(&model.ranks)
-                            .filter(|(_, r)| r.integrated)
-                            .try_fold(0u64, |acc, (core, _)| {
-                                let extent = core
-                                    .allocations
-                                    .iter()
-                                    .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
-                                    .map(|s| s.maximum)
-                                    .min()
-                                    .unwrap_or(0);
-                                let pages = target_pages.min(extent);
-                                let b = if pages > 0 {
-                                    super::memory::bytes(core, 1, pages)?
-                                } else {
-                                    0
-                                };
-                                Ok::<u64, crate::Error>(acc.saturating_add(b))
-                            })
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
+                let rank_integrated: Vec<bool> =
+                    model.ranks.iter().map(|r| r.integrated).collect();
+                let draft_page_offset = super::memory::draft_page_offset(&prepared);
+                let kv_concurrency_bytes = unified_kv_priority_bytes(
+                    cores,
+                    &rank_integrated,
+                    options.kv_cache_limit,
+                    options.max_concurrency,
+                    prepared_active,
+                    context_tokens,
+                    prepared.cache.page_tokens as u64,
+                    draft_page_offset,
+                );
                 match super::policy::plan_unified_memory(super::policy::UnifiedMemoryRequest {
                     memory: super::memory::MemorySnapshot {
                         free: min_free,
@@ -1474,19 +1450,7 @@ impl NativeModel {
                             .unwrap_or(1)
                     })
                     .unwrap_or(1);
-                let draft_page_offset = prepared
-                    .cache
-                    .page_tables
-                    .iter()
-                    .filter(|view| {
-                        prepared
-                            .graphs
-                            .iter()
-                            .any(|g| g.inputs.iter().any(|b| b.buffer == view.buffer))
-                    })
-                    .map(|view| view.page_offset as u64)
-                    .max()
-                    .unwrap_or(0);
+                let draft_page_offset = super::memory::draft_page_offset(&prepared);
                 let extent = cores
                     .iter()
                     .flat_map(|core| &core.allocations)
@@ -1495,15 +1459,30 @@ impl NativeModel {
                     .min()
                     .unwrap_or(0);
                 let ceiling = if !zero_kv && context_tokens > 0 && page_width > 0 {
-                    super::memory::page_ceiling(
+                    match super::memory::page_ceiling(
                         options.kv_cache_limit,
                         false,
                         context_tokens,
                         active_slots,
                         &prepared,
-                    )
-                    .ok()
-                    .flatten()
+                    ) {
+                        Ok(limit) => limit,
+                        Err(_)
+                            if options.max_concurrency.is_none()
+                                && matches!(options.kv_cache_limit, KvCacheLimit::Tokens(_)) =>
+                        {
+                            super::memory::page_ceiling(
+                                options.kv_cache_limit,
+                                false,
+                                context_tokens,
+                                1,
+                                &prepared,
+                            )
+                            .ok()
+                            .flatten()
+                        }
+                        Err(_) => None,
+                    }
                 } else {
                     None
                 };
@@ -3521,6 +3500,84 @@ fn validate_peer_memory(cores: &[Core], peers: &[protobuf::wire::PeerMemory]) ->
     Ok(())
 }
 
+/// Compute the unified-memory KV bytes prioritized ahead of automatic embedding promotion.
+///
+/// Maps `KvCacheLimit::Memory` to `KvCacheLimit::Concurrency` so unified-memory runs retain
+/// `concurrency * max_sequence_tokens + draft_pages` KV priority instead of collapsing `Uncapped`
+/// to zero. When `KvCacheLimit::Tokens(_)` fails at `prepared_active` while `max_concurrency` is
+/// omitted, retries at `active = 1` (mirroring `size_caches` automatic concurrency step-down); if
+/// sizing still fails, reserves `u64::MAX` so doomed runs do not eagerly promote embeddings.
+#[allow(clippy::too_many_arguments)]
+fn unified_kv_priority_bytes(
+    cores: &[Core],
+    rank_integrated: &[bool],
+    kv_cache_limit: KvCacheLimit,
+    max_concurrency: Option<usize>,
+    prepared_active: usize,
+    context_tokens: u64,
+    page_tokens: u64,
+    draft_page_offset: u64,
+) -> u64 {
+    if context_tokens == 0 || page_tokens == 0 {
+        return 0;
+    }
+    let active_slots = max_concurrency.unwrap_or(prepared_active) as u64;
+    let effective_limit = if kv_cache_limit == KvCacheLimit::Memory {
+        KvCacheLimit::Concurrency
+    } else {
+        kv_cache_limit
+    };
+    let ceiling = match super::memory::page_ceiling_for_draft(
+        effective_limit,
+        true,
+        context_tokens,
+        active_slots,
+        page_tokens,
+        draft_page_offset,
+    ) {
+        Ok(Some(ceiling)) => ceiling,
+        Err(_)
+            if max_concurrency.is_none()
+                && matches!(effective_limit, KvCacheLimit::Tokens(_)) =>
+        {
+            match super::memory::page_ceiling_for_draft(
+                effective_limit,
+                true,
+                context_tokens,
+                1,
+                page_tokens,
+                draft_page_offset,
+            ) {
+                Ok(Some(ceiling)) => ceiling,
+                _ => return u64::MAX,
+            }
+        }
+        _ => return u64::MAX,
+    };
+    let target_pages = ceiling.maximum;
+    cores
+        .iter()
+        .zip(rank_integrated)
+        .filter(|(_, integrated)| **integrated)
+        .try_fold(0u64, |acc, (core, _)| {
+            let extent = core
+                .allocations
+                .iter()
+                .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+                .map(|s| s.maximum)
+                .min()
+                .unwrap_or(0);
+            let pages = target_pages.min(extent);
+            let bytes = if pages > 0 {
+                super::memory::bytes(core, 1, pages)?
+            } else {
+                0
+            };
+            Ok::<u64, crate::Error>(acc.saturating_add(bytes))
+        })
+        .unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5177,6 +5234,184 @@ mod identity_tests {
         assert!(
             validate_grammar_delivery_topology(&[make_core(Some(replicated_gd))], Some(&rank1))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn unified_kv_priority_preserves_kv_for_memory_mode_and_stepdown_tokens() {
+        use super::super::memory::MemorySnapshot;
+        use super::super::policy::{EmbeddingProfile, UnifiedMemoryRequest, plan_unified_memory};
+
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        // Single KV page plane: 4 MiB/page, up to 32,768 pages (2M tokens at 64 tokens/page).
+        let core = Core {
+            resources: std::collections::HashMap::new(),
+            events: vec![],
+            architecture: [12, 1],
+            allocations: vec![super::super::format::Allocation {
+                name: "kv".into(),
+                nbytes: 0,
+                alignment: (2 * mib) as usize,
+                file: None,
+                data_spans: Vec::new(),
+                sources: Vec::new(),
+                relocations: Vec::new(),
+                address: None,
+                memory: super::super::format::Memory::Device,
+                sizing: Some(protobuf::wire::Sizing {
+                    capacity: 1,
+                    unit_bytes: 4 * mib,
+                    minimum: 0,
+                    maximum: 32_768,
+                    pin_in_device: false,
+                }),
+            }],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: super::super::format::Context::default(),
+            strided_initializers: vec![],
+            external_extents: vec![],
+        };
+        let cores = [core];
+        let integrated = [true];
+        let page_tokens = 64u64;
+        // 4 slots * 131,072 tokens = 8,192 pages = 32 GiB.
+        let context_tokens = 131_072u64;
+        let prepared_active = 4usize;
+
+        let auto_bytes = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            KvCacheLimit::Auto,
+            None,
+            prepared_active,
+            context_tokens,
+            page_tokens,
+            0,
+        );
+        let memory_bytes = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            KvCacheLimit::Memory,
+            None,
+            prepared_active,
+            context_tokens,
+            page_tokens,
+            0,
+        );
+        assert_eq!(auto_bytes, 32 * gib);
+        assert_eq!(memory_bytes, auto_bytes);
+
+        // Feeding `plan_unified_memory` with 50 GiB available after fixed weights and 48 GiB
+        // embedding tables keeps 32 GiB reserved for KV under `--kv-cache-limit memory` (18 GiB
+        // surplus -> Hybrid, not Ram), matching `--kv-cache-limit auto`.
+        let embedding = EmbeddingProfile {
+            has_tables: true,
+            has_scale_planes: false,
+            has_prefetch_mailboxes: false,
+            weight_bytes: 48 * gib,
+            scale_bytes: 0,
+            smallest_table_weight_bytes: 4 * gib,
+            staging_and_queue_bytes: 64 * mib,
+        };
+        let mem_plan = plan_unified_memory(UnifiedMemoryRequest {
+            memory: MemorySnapshot {
+                free: 50 * gib,
+                total: 128 * gib,
+            },
+            memory_limit: Some(super::super::MemoryLimit::Reserve(0)),
+            default_headroom: 0,
+            fixed_model_bytes: 0,
+            min_device_pool_bytes: 0,
+            kv_concurrency_context_bytes: memory_bytes,
+            embedding,
+            explicit_embedding_storage: None,
+            explicit_embedding_cache_bytes: None,
+            explicit_resident_scales: None,
+            no_embedding_prefetch: false,
+        })
+        .unwrap();
+        assert_eq!(mem_plan.surplus_above_kv, 18 * gib);
+        assert_eq!(mem_plan.embedding.storage, crate::engram::Storage::Hybrid);
+
+        // `Tokens(128)` (2 pages) fails at `prepared_active = 4` but succeeds at `active = 1`
+        // when `max_concurrency` is omitted (automatic step-down) -> reserves exact 2-page cost.
+        let stepdown_bytes = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            KvCacheLimit::Tokens(std::num::NonZeroU64::new(128).unwrap()),
+            None,
+            prepared_active,
+            context_tokens,
+            page_tokens,
+            0,
+        );
+        assert_eq!(stepdown_bytes, 8 * mib);
+
+        // Explicit `--max-concurrency 4` with `Tokens(128)` cannot step down -> reserves u64::MAX
+        // so doomed runs do not eagerly promote embeddings to RAM.
+        let explicit_doomed = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            KvCacheLimit::Tokens(std::num::NonZeroU64::new(128).unwrap()),
+            Some(4),
+            prepared_active,
+            context_tokens,
+            page_tokens,
+            0,
+        );
+        assert_eq!(explicit_doomed, u64::MAX);
+
+        // MTP core (`draft_page_offset = 2`) with `Tokens(128)` (2 pages < 3 minimum even at
+        // active = 1) fails both checks -> reserves u64::MAX so `surplus_above_kv == 0` (Disk).
+        let mtp_doomed = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            KvCacheLimit::Tokens(std::num::NonZeroU64::new(128).unwrap()),
+            None,
+            prepared_active,
+            context_tokens,
+            page_tokens,
+            2,
+        );
+        assert_eq!(mtp_doomed, u64::MAX);
+        let doomed_plan = plan_unified_memory(UnifiedMemoryRequest {
+            memory: MemorySnapshot {
+                free: 50 * gib,
+                total: 128 * gib,
+            },
+            memory_limit: Some(super::super::MemoryLimit::Reserve(0)),
+            default_headroom: 0,
+            fixed_model_bytes: 0,
+            min_device_pool_bytes: 0,
+            kv_concurrency_context_bytes: mtp_doomed,
+            embedding,
+            explicit_embedding_storage: None,
+            explicit_embedding_cache_bytes: None,
+            explicit_resident_scales: None,
+            no_embedding_prefetch: false,
+        })
+        .unwrap();
+        assert_eq!(doomed_plan.surplus_above_kv, 0);
+        assert_eq!(doomed_plan.embedding.storage, crate::engram::Storage::Disk);
+
+        // Zero-KV core (`page_tokens == 0`) reserves 0 KV bytes.
+        assert_eq!(
+            unified_kv_priority_bytes(
+                &cores,
+                &integrated,
+                KvCacheLimit::Auto,
+                None,
+                prepared_active,
+                context_tokens,
+                0,
+                0,
+            ),
+            0
         );
     }
 }

@@ -107,8 +107,9 @@ fn overlay_device_capabilities(
             && let Some(cap) = devices.get(idx)
             && cap.architecture == gpu.architecture
         {
+            let was_integrated = gpu.integrated;
             gpu.integrated = cap.integrated;
-            if cap.integrated {
+            if cap.integrated || was_integrated || gpu.total_bytes == 0 {
                 gpu.total_bytes = cap.memory.total;
                 gpu.free_bytes = cap.memory.free;
             }
@@ -428,5 +429,78 @@ mod tests {
         overlay_device_capabilities(&mut mismatch, &swapped);
         assert!(!mismatch.gpus[0].integrated);
         assert_eq!(mismatch.gpus[0].total_bytes, 12 << 30);
+
+        // When NVML memory query fails on a discrete GPU, `visible_gpu_topology` tentatively marks
+        // `integrated = true` with host RAM; overlaying a discrete `DeviceCapability` must replace
+        // those host-RAM totals with the GPU's actual VRAM instead of leaving host RAM behind.
+        let mut nvml_failed_discrete = GpuTopology {
+            gpus: vec![
+                VisibleGpu {
+                    ordinal: 0,
+                    architecture: [12, 0],
+                    platform: Some("gb202"),
+                    integrated: true,
+                    total_bytes: 256 << 30,
+                    free_bytes: 240 << 30,
+                },
+                VisibleGpu {
+                    ordinal: 1,
+                    architecture: [12, 0],
+                    platform: Some("gb202"),
+                    integrated: false,
+                    total_bytes: 0,
+                    free_bytes: 0,
+                },
+                VisibleGpu {
+                    ordinal: 2,
+                    architecture: [12, 0],
+                    platform: Some("gb202"),
+                    integrated: false,
+                    total_bytes: 32 << 30,
+                    free_bytes: 18 << 30,
+                },
+            ],
+            nvlink_pairs: Vec::new(),
+        };
+        let discrete_caps = vec![
+            DeviceCapability {
+                architecture: [12, 0],
+                integrated: false,
+                memory: MemorySnapshot {
+                    free: 23 << 30,
+                    total: 24 << 30,
+                },
+                multi_processor_count: Some(170),
+            },
+            DeviceCapability {
+                architecture: [12, 0],
+                integrated: false,
+                memory: MemorySnapshot {
+                    free: 24 << 30,
+                    total: 24 << 30,
+                },
+                multi_processor_count: Some(170),
+            },
+            DeviceCapability {
+                architecture: [12, 0],
+                integrated: false,
+                memory: MemorySnapshot {
+                    free: 32 << 30,
+                    total: 32 << 30,
+                },
+                multi_processor_count: Some(170),
+            },
+        ];
+        overlay_device_capabilities(&mut nvml_failed_discrete, &discrete_caps);
+        assert!(!nvml_failed_discrete.gpus[0].integrated);
+        assert_eq!(nvml_failed_discrete.gpus[0].total_bytes, 24 << 30);
+        assert_eq!(nvml_failed_discrete.gpus[0].free_bytes, 23 << 30);
+        assert!(!nvml_failed_discrete.gpus[1].integrated);
+        assert_eq!(nvml_failed_discrete.gpus[1].total_bytes, 24 << 30);
+        assert_eq!(nvml_failed_discrete.gpus[1].free_bytes, 24 << 30);
+        // Healthy discrete NVML entry retains its observed NVML `free_bytes` instead of adopting
+        // a CUDA-fallback `free == total` snapshot.
+        assert_eq!(nvml_failed_discrete.gpus[2].total_bytes, 32 << 30);
+        assert_eq!(nvml_failed_discrete.gpus[2].free_bytes, 18 << 30);
     }
 }
