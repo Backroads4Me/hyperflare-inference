@@ -74,6 +74,30 @@ const REUSE_PRIORITY_MULTIPLIER: u128 = 4;
 /// when a checkpoint is published before prefill graphs have been measured.
 pub(crate) const FALLBACK_NS_PER_TOKEN: u64 = 125_000;
 
+/// Per-request prefix-cache write ceiling derived from HTTP `Cache-Control`
+/// request directives (RFC 9111 `no-store`).
+///
+/// Ordered from least restrictive (`Default`) to most restrictive (`NoStore`)
+/// so combining directives selects the strictest policy via `Ord::max`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrefixCacheWritePolicy {
+    /// Publish GPU checkpoints and offer them to any attached host store.
+    #[default]
+    Default,
+    /// Do not publish new GPU checkpoints, initiate host/pool inbound restores,
+    /// mutate shared checkpoint retention roles, or emit host-offload offers
+    /// for this request; existing GPU VRAM prefixes remain readable.
+    NoStore,
+}
+
+impl PrefixCacheWritePolicy {
+    /// Whether a request with this policy may publish GPU checkpoints or
+    /// restore inbound host/pool checkpoints into GPU VRAM.
+    pub fn allows_gpu_checkpoints(self) -> bool {
+        !matches!(self, Self::NoStore)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CheckpointCost {
     pub prefill_ns: u64,

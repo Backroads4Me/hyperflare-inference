@@ -314,17 +314,95 @@ fn abort_choices(
     }
 }
 
+/// Parse RFC 9111 `Cache-Control` request headers (§5.2.1 / §5.2.3) into a
+/// per-request prefix-cache write policy.
+///
+/// Recognizes the standard argument-less `no-store` directive (case-insensitive,
+/// quote/escape-aware over raw header bytes, combining multiple header values).
+/// Non-ASCII `obs-text` bytes and other directives (including `no-cache`,
+/// `max-age`, argument-bearing forms such as `no-store=false`, and unknown
+/// extension tokens) are ignored so reverse proxies do not reject requests or
+/// disable prefix-cache reads. If a header contains an unterminated quoted
+/// string, the trailing slice after the opening quote is re-scanned for comma-
+/// separated `no-store` tokens so malformed quoting cannot silently suppress
+/// `no-store`.
+pub(super) fn parse_cache_control_write_policy(
+    headers: &axum::http::HeaderMap,
+) -> crate::cache::PrefixCacheWritePolicy {
+    use crate::cache::PrefixCacheWritePolicy;
+    for value in headers.get_all(axum::http::header::CACHE_CONTROL) {
+        let bytes = value.as_bytes();
+        let mut start = 0usize;
+        let mut in_quotes = false;
+        let mut quote_open = 0usize;
+        let mut escaped = false;
+        for i in 0..=bytes.len() {
+            let at_end = i == bytes.len();
+            if !at_end {
+                let b = bytes[i];
+                if in_quotes {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_quotes = false;
+                    }
+                    continue;
+                }
+                if b == b'"' {
+                    in_quotes = true;
+                    quote_open = i;
+                    continue;
+                }
+                if b != b',' {
+                    continue;
+                }
+            }
+            let part = bytes[start..i].trim_ascii();
+            start = i + 1;
+            if part.eq_ignore_ascii_case(b"no-store") {
+                return PrefixCacheWritePolicy::NoStore;
+            }
+        }
+        // Fail-safe on unterminated quoted-string: scan trailing comma-separated
+        // tokens after the unmatched quote so a malformed quote cannot hide `no-store`.
+        if in_quotes {
+            for part in bytes[quote_open + 1..].split(|&b| b == b',') {
+                if part.trim_ascii().eq_ignore_ascii_case(b"no-store") {
+                    return PrefixCacheWritePolicy::NoStore;
+                }
+            }
+        }
+    }
+    PrefixCacheWritePolicy::Default
+}
+
+pub(super) struct GenerationIngress {
+    pub(super) bytes: axum::body::Bytes,
+    pub(super) encoding: String,
+    pub(super) cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    pub(super) ingress: Arc<OwnedSemaphorePermit>,
+    pub(super) ws_local_cache: Option<Arc<CachedResponse>>,
+    pub(super) admitted_at: Instant,
+    pub(super) ingress_ns: u64,
+}
+
 pub(super) async fn start_generation(
     state: Arc<HttpState>,
     protocol: Protocol,
     mode: StartMode,
-    bytes: axum::body::Bytes,
-    encoding: String,
-    ingress: Arc<OwnedSemaphorePermit>,
-    ws_local_cache: Option<Arc<CachedResponse>>,
-    admitted_at: Instant,
-    ingress_ns: u64,
+    request_ingress: GenerationIngress,
 ) -> StartGenerationResult {
+    let GenerationIngress {
+        bytes,
+        encoding,
+        cache_write_policy,
+        ingress,
+        ws_local_cache,
+        admitted_at,
+        ingress_ns,
+    } = request_ingress;
     let count = mode.is_count();
     let is_websocket = mode.is_websocket();
     let permit = match state.frontend_slots.clone().acquire_owned().await {
@@ -347,6 +425,7 @@ pub(super) async fn start_generation(
         let _ingress = preparation_ingress;
         let mut decoded =
             decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        decoded.request.options.cache_write_policy = cache_write_policy;
         if is_websocket {
             decoded.stream = true;
         }
@@ -471,10 +550,14 @@ pub(super) async fn start_generation(
                 } else {
                     None
                 },
-                (capture_prefix || chat_prefix_keys.is_some()) && base_index == 0,
+                (capture_prefix
+                    || (chat_prefix_keys.is_some()
+                        && cache_write_policy.allows_gpu_checkpoints()))
+                    && base_index == 0,
             )
             .map_err(preparation_error)?;
             if !capture_prefix
+                && cache_write_policy.allows_gpu_checkpoints()
                 && base_index == 0
                 && let Some((full_key, head_key)) = chat_prefix_keys
                 && let Some(prefix) = first.prefix.take()
@@ -1093,6 +1176,11 @@ pub(super) async fn generate(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("identity")
         .to_owned();
+    let cache_write_policy = if count {
+        crate::cache::PrefixCacheWritePolicy::Default
+    } else {
+        parse_cache_control_write_policy(request.headers())
+    };
     let bytes = match tokio::time::timeout(
         std::time::Duration::from_secs(60),
         axum::body::to_bytes(request.into_body(), state.max_body_bytes),
@@ -1121,12 +1209,15 @@ pub(super) async fn generate(
         } else {
             StartMode::Http
         },
-        bytes,
-        encoding,
-        ingress,
-        None,
-        admitted_at,
-        ingress_ns,
+        GenerationIngress {
+            bytes,
+            encoding,
+            cache_write_policy,
+            ingress,
+            ws_local_cache: None,
+            admitted_at,
+            ingress_ns,
+        },
     )
     .await
     {
@@ -1557,6 +1648,59 @@ mod tests {
                 panic!("unexpected previous_response_not_found: {id}");
             }
         }
+    }
+
+    #[test]
+    fn parse_cache_control_write_policy_handles_rfc9111_directives_and_precedence() {
+        use crate::cache::PrefixCacheWritePolicy;
+        use axum::http::{HeaderMap, HeaderValue, header::CACHE_CONTROL};
+
+        let parse = |values: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(CACHE_CONTROL, HeaderValue::from_bytes(value).unwrap());
+            }
+            parse_cache_control_write_policy(&headers)
+        };
+
+        assert_eq!(parse(&[]), PrefixCacheWritePolicy::Default);
+        assert_eq!(
+            parse(&[b"no-cache, max-age=0, private, must-revalidate"]),
+            PrefixCacheWritePolicy::Default
+        );
+        assert_eq!(
+            parse(&[b"extension=\"no-store\", foo=\"a\\\"b, no-store\""]),
+            PrefixCacheWritePolicy::Default
+        );
+        // Non-standard extension directives and argument-bearing `no-store=...` are ignored.
+        assert_eq!(parse(&[b"vram-only"]), PrefixCacheWritePolicy::Default);
+        assert_eq!(parse(&[b"no-store=false"]), PrefixCacheWritePolicy::Default);
+        assert_eq!(parse(&[b"no-store=0"]), PrefixCacheWritePolicy::Default);
+        assert_eq!(parse(&[b"no-store"]), PrefixCacheWritePolicy::NoStore);
+        assert_eq!(
+            parse(&[b"no-cache, NO-STORE, max-age=60"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(
+            parse(&[b"no-cache", b"no-store"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(
+            parse(&[b"no-store", b"no-cache"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        // Unterminated quoted string fails safe instead of swallowing `, no-store`.
+        assert_eq!(
+            parse(&[b"x=\"foo, no-store"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(parse(&[b"x=\"foo, bar"]), PrefixCacheWritePolicy::Default);
+        // RFC 9110 obs-text in unrelated extension values must not fail the request.
+        assert_eq!(
+            parse(&[b"no-cache, note=\"caf\xc3\xa9\", no-store"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(parse(&[b"\xff"]), PrefixCacheWritePolicy::Default);
     }
 }
 

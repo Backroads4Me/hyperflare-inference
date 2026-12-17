@@ -653,6 +653,7 @@ fn prepare_inference_inner(
             tml_guard,
             ignore_eos,
             cache_salt: opts.cache_salt.clone(),
+            cache_write_policy: opts.cache_write_policy,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts
                 .logprobs

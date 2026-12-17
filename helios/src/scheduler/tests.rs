@@ -724,6 +724,7 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     }
 }
 pub(super) fn records(
@@ -3001,6 +3002,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     assert_eq!(s.request(handle).unwrap().state_slot, StateSlotId(1));
@@ -5949,4 +5951,241 @@ fn completed_migration_clears_pinned_eviction_pressure_for_later_migrations() {
     assert!(s.has_pinned_checkpoints());
     assert!(!s.has_pinned_eviction_pressure());
     s.abort_kv_migration_batch(batch, true).unwrap();
+}
+
+#[test]
+fn cache_write_policy_no_store_skips_publication_and_preserves_shared_reads() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(2, 16, 4);
+    s.policy.checkpoint_extra_work_fraction = 1.0;
+
+    // 1. Seed a shared 64-token prefix checkpoint via an ordinary Default request.
+    let seed_id = seed_checkpoint(&mut s, 1);
+    let seed_tokens = s.cache().checkpoint(seed_id).unwrap().prefix().consumed_tokens;
+    assert_eq!(seed_tokens, 64);
+    assert_eq!(s.stats().cached_checkpoints, 1);
+    let _ = s.take_publications();
+
+    // 2. A NoStore request extending the shared prefix still reuses the 64-token prefix,
+    //    skips all boundary and terminal snapshot captures, and publishes no new checkpoint.
+    let mut no_store = spec(128, 1);
+    no_store.message_boundaries = vec![64, 96];
+    no_store.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h_ns = s.admit(no_store).unwrap();
+    assert_eq!(s.request(h_ns).unwrap().consumed_tokens, 64);
+    // require_prompt_endpoint_checkpoint is ignored for NoStore.
+    s.require_prompt_endpoint_checkpoint(h_ns).unwrap();
+    assert!(!s.request(h_ns).unwrap().capture_prompt_endpoint);
+
+    let mut fence = 10u64;
+    let mut saw_snapshot = false;
+    while s.request(h_ns).unwrap().phase != RequestPhase::Finishing {
+        let step = s.plan().unwrap();
+        if step.kind == GraphKind::Snapshot {
+            saw_snapshot = true;
+        }
+        s.commit(&step, Fence(fence)).unwrap();
+        let recs = match step.kind {
+            GraphKind::Restore | GraphKind::Init => state_records(&s, &step, fence),
+            GraphKind::Prefill => records(h_ns, fence, 128, 1, 99, 2),
+            _ => state_records(&s, &step, fence),
+        };
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+    }
+    assert!(!saw_snapshot, "NoStore must never schedule a snapshot capture");
+    assert_eq!(s.finish(h_ns).unwrap(), Some(seed_id));
+    assert_eq!(s.stats().cached_checkpoints, 1);
+
+    // 3. Preempting a NoStore request also skips terminal snapshot retention.
+    let mut preempt_ns = spec(64, 4);
+    preempt_ns.prompt = vec![30; 64];
+    preempt_ns.growable_output = true;
+    preempt_ns.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h_pre = s.admit(preempt_ns).unwrap();
+    init(&mut s, fence);
+    fence += 1;
+    let pref = s.plan().unwrap();
+    s.commit(&pref, Fence(fence)).unwrap();
+    s.complete(
+        Fence(fence),
+        &records(h_pre, fence, 64, 1, 77, 1),
+        Default::default(),
+    )
+    .unwrap();
+    let reserved_before = s.request(h_pre).unwrap().reserved_pages.len();
+    let free_before = s.free_page_count();
+    assert!(reserved_before > 0);
+    s.finish_early(h_pre, true).unwrap();
+    assert_eq!(s.request(h_pre).unwrap().phase, RequestPhase::Finishing);
+    assert!(s.request(h_pre).unwrap().terminal_snapshot.is_none());
+    assert!(
+        s.request(h_pre).unwrap().reserved_pages.is_empty(),
+        "finish_early must immediately release unused reserved_pages for NoStore"
+    );
+    assert_eq!(s.free_page_count(), free_before + reserved_before);
+    assert!(s.finish(h_pre).unwrap().is_none());
+    assert_eq!(s.stats().cached_checkpoints, 1);
+}
+
+
+#[test]
+fn cache_write_policy_deferred_default_checkpoint_not_offered_by_no_store_hit() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(2, 16, 4);
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&[77u32; 64], &[]).unwrap();
+
+    // Publish an un-offered (deferred) Default terminal checkpoint in VRAM.
+    let epoch = s.cache.new_use_epoch().unwrap();
+    let page = s.pop_free_page().unwrap();
+    let snap = s.free_snapshots.pop_first().unwrap();
+    let deferred_id = s
+        .cache
+        .publish_with_retention_and_cost(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![page],
+                snapshot: StateSnapshot {
+                    id: snap,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            epoch,
+            false,
+            crate::cache::CheckpointCost::default(),
+        )
+        .unwrap()
+        .id();
+    assert!(s.take_publications().is_empty());
+
+    // A NoStore hit (and its subsequent cancellation) must not trigger a host offer.
+    let mut req = spec(64, 1);
+    req.prompt = vec![77u32; 64];
+    req.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h = s.admit(req).unwrap();
+    assert_eq!(s.request(h).unwrap().prefix, Some(deferred_id));
+    assert!(s.take_publications().is_empty());
+    s.cancel(h).unwrap();
+    assert!(s.take_publications().is_empty());
+
+    // Direct admit_planned with an inbound restore must also reject NoStore.
+    let mut inbound_req = spec(128, 1);
+    inbound_req.prompt = vec![77u32; 128];
+    inbound_req.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let plan = s.plan_admission(&inbound_req).unwrap();
+    let key128 = plan.history().key_at(128).unwrap();
+    assert!(
+        s.admit_planned(
+            inbound_req,
+            plan,
+            Some(InboundRequest {
+                key: key128,
+                consumed_tokens: 128,
+                pages: 1,
+            }),
+        )
+        .is_err(),
+        "NoStore must reject direct inbound restore admission"
+    );
+
+    // A subsequent unrestricted Default hit offers the deferred checkpoint normally.
+    let mut def_req = spec(64, 1);
+    def_req.prompt = vec![77u32; 64];
+    let h_def = s.admit(def_req).unwrap();
+    let pubs = s.take_publications();
+    assert_eq!(pubs.len(), 1);
+    assert_eq!(pubs[0].key.consumed_tokens, 64);
+    s.cancel(h_def).unwrap();
+}
+
+#[test]
+fn cache_write_policy_promote_request_anchor_skips_no_store_and_preserves_anchor_reoffer() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    let mut s = host_scheduler(4, 32, 6);
+    let mut history = crate::cache::PrefixHistory::new(s.identity);
+    history.append(&[88u32; 128], &[]).unwrap();
+
+    // Publish an already-offered Endpoint checkpoint at 64 tokens.
+    let epoch = s.cache.new_use_epoch().unwrap();
+    let p1 = s.pop_free_page().unwrap();
+    let s1 = s.free_snapshots.pop_first().unwrap();
+    let endpoint_id = s
+        .cache
+        .publish_with_retention_and_cost(
+            &history,
+            &Publication {
+                parent: None,
+                consumed_tokens: 64,
+                tail_pages: vec![p1],
+                snapshot: StateSnapshot {
+                    id: s1,
+                    consumed_tokens: 64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Endpoint,
+            epoch,
+            false,
+            crate::cache::CheckpointCost::default(),
+        )
+        .unwrap()
+        .id();
+    s.record_publication(endpoint_id);
+    assert_eq!(s.take_publications().len(), 1);
+
+    // 1. A NoStore request passing promote_request_anchor must NOT promote Endpoint -> Anchor,
+    //    set preserve_boundary, or emit a re-offer.
+    let mut no_store = spec(128, 1);
+    no_store.prompt = vec![88u32; 128];
+    no_store.message_boundaries = vec![64];
+    no_store.preserve_message_anchor = true;
+    no_store.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    let h_ns = s.admit(no_store).unwrap();
+    s.promote_request_anchor(h_ns).unwrap();
+    assert_eq!(
+        s.cache.checkpoint(endpoint_id).unwrap().retention_rank().role,
+        RetentionRole::Endpoint,
+        "NoStore must not promote an existing Endpoint to Anchor"
+    );
+    assert!(
+        !s.cache.checkpoint(endpoint_id).unwrap().preserves_boundary(),
+        "NoStore must not set preserve_boundary on an existing checkpoint"
+    );
+    assert!(s.take_publications().is_empty());
+    s.cancel(h_ns).unwrap();
+
+    // 2. A subsequent Default request reaching promote_request_anchor must still observe
+    //    Endpoint -> Anchor promotion and emit the Anchor re-offer for host offload.
+    let mut default_req = spec(128, 1);
+    default_req.prompt = vec![88u32; 128];
+    default_req.message_boundaries = vec![64];
+    default_req.preserve_message_anchor = true;
+    let h_def = s.admit(default_req).unwrap();
+    assert!(s.take_publications().is_empty());
+    s.promote_request_anchor(h_def).unwrap();
+    assert_eq!(
+        s.cache.checkpoint(endpoint_id).unwrap().retention_rank().role,
+        RetentionRole::Anchor
+    );
+    assert!(s.cache.checkpoint(endpoint_id).unwrap().preserves_boundary());
+    let reoffers = s.take_publications();
+    assert_eq!(
+        reoffers.len(),
+        1,
+        "Default request must still emit Endpoint -> Anchor re-offer after prior NoStore pass"
+    );
+    assert_eq!(reoffers[0].key.consumed_tokens, 64);
+    assert_eq!(
+        reoffers[0].capture_role,
+        flare_selene::CaptureRole::Anchor
+    );
+    s.cancel(h_def).unwrap();
 }

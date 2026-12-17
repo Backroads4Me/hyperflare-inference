@@ -21,7 +21,7 @@ mod cost_cache;
 
 use crate::{
     AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
-    cache::ConditioningEvent,
+    cache::{ConditioningEvent, PrefixCacheWritePolicy},
     execution::{ExecutionManifest, GraphKind, RankExecutor, SamplingMode},
     model::{ModelConfig, SamplingParameters},
     scheduler::{
@@ -51,6 +51,8 @@ pub struct Prompt {
     pub ignore_eos: bool,
     /// Optional namespace key isolating prefix-cache reuse between requests, as vLLM's `cache_salt`.
     pub cache_salt: Option<String>,
+    /// Per-request prefix-cache write ceiling derived from HTTP `Cache-Control`.
+    pub cache_write_policy: PrefixCacheWritePolicy,
     pub logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
@@ -909,7 +911,12 @@ impl Incoming {
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
+            cache_write_policy: self.prompt.cache_write_policy,
         }
+    }
+
+    fn allows_host_lookup(&self) -> bool {
+        self.host_lookup && self.prompt.cache_write_policy.allows_gpu_checkpoints()
     }
 
     fn clear_pool_lookup(&mut self) {
@@ -2589,6 +2596,7 @@ impl ModelRuntime {
             let failure = Arc::new(Mutex::new(None));
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
             let derived_cache_salt = prompt.derive_cache_salt();
+            let host_lookup = prompt.cache_write_policy.allows_gpu_checkpoints();
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
                 arrival_ns: super::observation::monotonic_ns(),
@@ -2607,7 +2615,7 @@ impl ModelRuntime {
                 observation,
                 timings: Default::default(),
                 record: Default::default(),
-                host_lookup: true,
+                host_lookup,
                 readmitted: false,
                 blocked: None,
                 pool_lookup: None,
@@ -3934,7 +3942,9 @@ impl<'a> Worker<'a> {
                 requests[i].blocked = Some(AdmissionBlock::GroupLeader(group));
                 continue;
             }
-            bucket.push((i, None));
+            if requests[i].prompt.cache_write_policy.allows_gpu_checkpoints() {
+                bucket.push((i, None));
+            }
         }
     }
 
@@ -4299,7 +4309,7 @@ impl<'a> Worker<'a> {
             };
             // Peek candidate Selene inbound restore so `inbound.pages` is budgeted into
             // `demote_need` before `admit_with_host_store` allocates writable pages.
-            let inbound_probe = if incoming.host_lookup
+            let inbound_probe = if incoming.allows_host_lookup()
                 && !spec.prompt_logprobs
                 && plan.resident_tokens() < plan.history().token_count()
                 && let Some(store) = self.store.as_mut()
@@ -4646,7 +4656,7 @@ impl<'a> Worker<'a> {
                 .as_deref()
                 .or_else(|| incoming.prompt.cache_salt());
             let admission = if let Some(store) =
-                self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
+                self.store.as_mut().filter(|_| incoming.allows_host_lookup() && !spec.prompt_logprobs)
             {
                 admit_with_host_store(
                     &mut self.scheduler,
@@ -7139,8 +7149,8 @@ impl<'a> Worker<'a> {
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
         }
-        incoming.host_lookup = host_lookup;
-        if !host_lookup {
+        incoming.host_lookup = host_lookup && incoming.prompt.cache_write_policy.allows_gpu_checkpoints();
+        if !incoming.host_lookup {
             incoming.clear_pool_lookup();
         }
         incoming.clear_pre_token_submission();
@@ -7317,7 +7327,7 @@ fn begin_pool_lookup(
     store: &mut dyn flare_selene::HostStore,
     incoming: &mut Incoming,
 ) -> bool {
-    if !incoming.host_lookup || incoming.prompt_scored < incoming.prompt_score_end {
+    if !incoming.allows_host_lookup() || incoming.prompt_scored < incoming.prompt_score_end {
         return false;
     }
     let retry = incoming.pool_lookup.as_ref().is_some_and(|ticket| {
@@ -8044,6 +8054,7 @@ mod tests {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         let constrained = scheduler.admit(spec(7, true)).unwrap();
         assert_eq!(
@@ -8134,6 +8145,7 @@ mod tests {
                 tml_guard: None,
                 preserve_message_anchor: false,
                 defer_uneconomical_anchor: false,
+                cache_write_policy: Default::default(),
             },
             derived_cache_salt: None,
             events,
@@ -8331,6 +8343,7 @@ mod tests {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         }
     }
 
@@ -9095,6 +9108,7 @@ mod tests {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         let active = scheduler.admit(spec()).unwrap();
         let rejected = scheduler.admit(spec()).unwrap_err();

@@ -1019,6 +1019,7 @@ pub(super) async fn create_speech(
     Extension(ingress): Extension<Arc<tokio::sync::OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
+    let cache_write_policy = super::http::parse_cache_control_write_policy(request.headers());
     let body = match axum::body::to_bytes(request.into_body(), state.max_body_bytes).await {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -1035,7 +1036,7 @@ pub(super) async fn create_speech(
             );
         }
     };
-    match handle_speech(state, &model_catalog, ingress, req).await {
+    match handle_speech(state, &model_catalog, ingress, req, cache_write_policy).await {
         Ok(response) => response,
         Err(error) => error_response(&error),
     }
@@ -1046,6 +1047,7 @@ async fn handle_speech(
     model_catalog: &super::models::ModelCatalog,
     ingress: Arc<tokio::sync::OwnedSemaphorePermit>,
     req: SpeechRequest,
+    cache_write_policy: crate::cache::PrefixCacheWritePolicy,
 ) -> Result<Response> {
     let runtime = require_audio_speech(&state)?.clone();
     if let Some(model) = req.model.as_deref()
@@ -1292,6 +1294,7 @@ async fn handle_speech(
         tml_guard: None,
         ignore_eos: false,
         cache_salt: None,
+        cache_write_policy,
         logprobs: false,
         logprob_token_ids: Vec::new(),
         prompt_logprobs: false,
@@ -1728,6 +1731,7 @@ mod tests {
             prompt_logprobs: false,
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
+            cache_write_policy: Default::default(),
         };
 
         // Ordinary non-speech salt borrows without allocation.

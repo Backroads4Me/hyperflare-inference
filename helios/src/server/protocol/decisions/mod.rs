@@ -166,6 +166,7 @@ pub(in crate::server) async fn generate(
         .headers()
         .get("typesafe-danger-zone-images")
         .is_some_and(|value| value == "true");
+    let cache_write_policy = http::parse_cache_control_write_policy(request.headers());
     let raw = match read_raw_body(state.max_body_bytes, request).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -215,7 +216,7 @@ pub(in crate::server) async fn generate(
             })?;
             (parsed.state, questions, assets)
         };
-        let prompts =
+        let mut prompts =
             prepare_questions(&prepare_state, &input, &questions, &assets).map_err(|error| {
                 let error = match error {
                     Error::Admission(_) => error,
@@ -226,6 +227,9 @@ pub(in crate::server) async fn generate(
                     protocol::Protocol::Chat.failure(&error),
                 )
             })?;
+        for prompt in &mut prompts {
+            prompt.cache_write_policy = cache_write_policy;
+        }
         Ok::<_, (StatusCode, Value)>((response_questions, prompts))
     })
     .await;

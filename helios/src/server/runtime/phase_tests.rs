@@ -238,6 +238,7 @@ impl Fixture {
             prompt_logprobs: false,
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
+            cache_write_policy: Default::default(),
             ignore_eos: false,
             cache_salt: None,
             grammar: None,
@@ -2939,6 +2940,7 @@ fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
             prompt,
             message_boundaries: vec![],
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
@@ -5080,6 +5082,7 @@ fn exercise_text_preemption(
                 max_new_tokens: 1,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
                 message_boundaries: vec![],
                 conditioning: vec![],
                 grammar_constrained: false,
@@ -7045,6 +7048,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     prompt_logprobs: false,
                     growable_output: true,
                     preserve_message_anchor: false,
+                    cache_write_policy: Default::default(),
                 })
                 .unwrap();
             worker.scheduler.set_vision_images(occupied, &[64]).unwrap();
@@ -7797,6 +7801,7 @@ fn unpinned_checkpoint(
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(end as u64).unwrap();
@@ -7959,6 +7964,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(64).unwrap();
@@ -8133,6 +8139,7 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             prompt_logprobs: false,
             growable_output: true,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         worker.scheduler.admit(spec).unwrap();
         worker.service_store().unwrap();
@@ -8916,6 +8923,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let running = worker
         .active
@@ -11960,6 +11968,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
                     max_new_tokens: 1,
                     growable_output: false,
                     preserve_message_anchor: false,
+                    cache_write_policy: Default::default(),
                     message_boundaries: vec![],
                     conditioning: vec![],
                     grammar_constrained: false,
@@ -19763,6 +19772,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let h1 = admit_with_checkpoint_accounting(
         &mut worker.scheduler,
@@ -19817,6 +19827,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let plan_same = worker
         .scheduler
@@ -19964,6 +19975,7 @@ fn async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_l
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let init = worker.scheduler.plan().unwrap();
@@ -20021,6 +20033,7 @@ fn async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_l
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     assert_eq!(worker.scheduler.free_device_page_count(), 0);
@@ -20177,6 +20190,7 @@ fn prefix_promotion_keeps_full_generation_writable_under_shared_host_kv() {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let init = worker.scheduler.plan().unwrap();
@@ -20297,6 +20311,7 @@ fn worker_poll_kv_migration_transport_err_cleans_up_in_flight_state_and_pins() {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     let init = worker.scheduler.plan().unwrap();
@@ -20422,6 +20437,7 @@ fn concurrent_sibling_prefix_hit_defers_during_shared_ancestor_promotion() {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         while let Some(plan) = worker.scheduler.plan() {
@@ -20607,6 +20623,7 @@ fn async_kv_migration_budgets_host_store_inbound_pages_before_restore_admission(
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         while let Some(plan) = worker.scheduler.plan() {
@@ -20702,5 +20719,111 @@ fn async_kv_migration_budgets_host_store_inbound_pages_before_restore_admission(
     assert!(
         store.fetched[0].1.pages.iter().all(|p| p.0 < 4),
         "host-store inbound pages must land in device VRAM"
+    );
+}
+
+#[test]
+fn cache_write_policy_controls_fanout_gpu_and_host_store_offload() {
+    use crate::cache::PrefixCacheWritePolicy;
+
+    // 1. NoStore requests arriving in the same batch are not elected as fan-out leaders
+    //    and store nothing in GPU or MemoryStore.
+    let fixture = Fixture::new();
+    let (tx, rx) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, rx);
+    worker.attach_store(Some(Box::new(two_prompt_store(fixture.config.identity))));
+    let (mut ns1, _g1) = fixture.incoming(vec![11u32; 64], 2);
+    let (mut ns2, _g2) = fixture.incoming(vec![11u32; 64], 2);
+    ns1.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    ns2.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    worker.enqueue(vec![ns1, ns2]);
+    assert!(
+        worker
+            .pending
+            .iter()
+            .all(|req| req.fanout_leader.is_none() && req.blocked.is_none()),
+        "NoStore requests must not form a fan-out leader/follower group"
+    );
+    let _ = tx;
+
+    // 2. Populate MemoryStore with an unrestricted request, then verify a fresh worker
+    //    (cold GPU VRAM) receiving a NoStore request skips host-store inbound restore
+    //    without creating a GPU checkpoint.
+    let store_fixture = Fixture::new();
+    let (store_tx, store_rx) = mpsc::channel();
+    let mut store_worker = prompt_capture_worker(&store_fixture, store_rx);
+    store_worker.attach_store(Some(Box::new(two_prompt_store(
+        store_fixture.config.identity,
+    ))));
+    let (default_in, _default_gen) = store_fixture.incoming(vec![19u32; 64], 2);
+    let (default_follow, _default_follow_gen) = store_fixture.incoming(vec![19u32; 64], 2);
+    store_worker.enqueue(vec![default_in, default_follow]);
+    assert!(store_worker.pending[0].fanout_leader.is_some());
+    assert!(store_worker.pending[1].is_group_follower());
+    let _ = store_tx;
+
+    assert_eq!(store_worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut store_worker, GraphKind::Init, 1, None);
+    advance(&mut store_worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut store_worker, GraphKind::Snapshot, 3, None);
+    assert!(store_worker.service_store().unwrap());
+    assert!(store_worker.service_store().unwrap());
+
+    let mut history = crate::cache::PrefixHistory::new(store_fixture.config.identity);
+    history.append(&[19u32; 64], &[]).unwrap();
+    assert!(
+        store_worker
+            .store
+            .as_mut()
+            .unwrap()
+            .lookup(&history, 0, 65)
+            .is_some_and(|hit| Some(hit.key) == history.key_at(64)),
+        "Unrestricted request must populate MemoryStore"
+    );
+
+    let store = store_worker.store.take();
+    let (_cold_tx, cold_rx) = mpsc::channel();
+    let mut cold_worker = prompt_capture_worker(&store_fixture, cold_rx);
+    cold_worker.attach_store(store);
+    let (mut ns_cold, _ns_gen) = store_fixture.incoming(vec![19u32; 64], 2);
+    ns_cold.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    cold_worker.enqueue(vec![ns_cold]);
+    assert_eq!(cold_worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(
+        !cold_worker.scheduler.has_inbound_waiting(),
+        "NoStore must not start a host-store inbound restore"
+    );
+    assert_eq!(cold_worker.scheduler.stats().cached_checkpoints, 0);
+
+    // 3. Mixed batch [Default leader, NoStore follower]: the NoStore follower joins behind
+    //    the identical unrestricted leader, unblocks once the leader captures its prompt-end
+    //    GPU checkpoint, and reuses that GPU checkpoint without hitting inbound-restore errors.
+    let mixed_fixture = Fixture::new();
+    let (_mixed_tx, mixed_rx) = mpsc::channel();
+    let mut mixed_worker = prompt_capture_worker(&mixed_fixture, mixed_rx);
+    let (leader_in, _leader_gen) = mixed_fixture.incoming(vec![23u32; 64], 2);
+    let (mut follower_ns, _follower_gen) = mixed_fixture.incoming(vec![23u32; 64], 2);
+    follower_ns.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    mixed_worker.enqueue(vec![leader_in, follower_ns]);
+    assert!(mixed_worker.pending[0].fanout_leader.is_some());
+    assert!(mixed_worker.pending[1].is_group_follower());
+
+    assert_eq!(mixed_worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(mixed_worker.pending.len(), 1);
+    advance(&mut mixed_worker, GraphKind::Init, 1, None);
+    advance(&mut mixed_worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut mixed_worker, GraphKind::Snapshot, 3, None);
+    // Leader's prompt-end GPU checkpoint is ready; follower unblocks and reads it from VRAM.
+    assert_eq!(mixed_worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(mixed_worker.pending.is_empty());
+    assert_eq!(mixed_worker.scheduler.stats().cached_checkpoints, 1);
+    assert!(
+        mixed_worker.active.iter().flatten().any(|active| {
+            let req = mixed_worker.scheduler.request(active.request).unwrap();
+            !req.cache_write_policy.allows_gpu_checkpoints()
+                && req.prefix().is_some()
+                && req.consumed_tokens == 64
+        }),
+        "NoStore fan-out follower must admit and read the unrestricted leader's GPU checkpoint"
     );
 }

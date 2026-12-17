@@ -3899,6 +3899,7 @@ mod tests {
             prompt_logprobs: false,
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
+            cache_write_policy: Default::default(),
         };
         let mut text_gens = runtime
             .generate_many(vec![make_text_prompt(1), make_text_prompt(2)])

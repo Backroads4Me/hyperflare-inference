@@ -993,12 +993,13 @@ async fn websocket_oversized_entry_clears_connection_local_cache() {
             "/v1/responses",
             axum::routing::get(
                 |axum::extract::State(state): axum::extract::State<Arc<crate::server::HttpState>>,
+                 headers: axum::http::HeaderMap,
                  upgrade: std::result::Result<
                     axum::extract::ws::WebSocketUpgrade,
                     axum::extract::ws::rejection::WebSocketUpgradeRejection,
                 >| async move {
                     crate::server::websocket::responses_websocket_with_cache_limit(
-                        state, upgrade, 64,
+                        state, headers, upgrade, 64,
                     )
                     .await
                 },

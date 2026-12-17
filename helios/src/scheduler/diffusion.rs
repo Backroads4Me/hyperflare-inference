@@ -5184,6 +5184,7 @@ mod omni_tests {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         }
     }
 

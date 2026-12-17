@@ -40,19 +40,22 @@ pub(super) fn non_websocket_error() -> Response {
 
 pub(super) async fn responses_websocket(
     State(state): State<Arc<HttpState>>,
+    headers: axum::http::HeaderMap,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    responses_websocket_with_cache_limit(state, upgrade, WEBSOCKET_LOCAL_MAX_BYTES).await
+    responses_websocket_with_cache_limit(state, headers, upgrade, WEBSOCKET_LOCAL_MAX_BYTES).await
 }
 
 pub(super) async fn responses_websocket_with_cache_limit(
     state: Arc<HttpState>,
+    headers: axum::http::HeaderMap,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     local_max_bytes: usize,
 ) -> Response {
     let Ok(ws) = upgrade else {
         return non_websocket_error();
     };
+    let cache_write_policy = http::parse_cache_control_write_policy(&headers);
     if let Err(failure) = state.text_runtime() {
         let (status, body) = http::failure_body(&state, Protocol::Responses, failure);
         return (status, axum::Json(body)).into_response();
@@ -67,7 +70,7 @@ pub(super) async fn responses_websocket_with_cache_limit(
     let limit = state.max_body_bytes;
     ws.max_message_size(limit)
         .max_frame_size(limit)
-        .on_upgrade(move |socket| serve_socket(state, socket, local_max_bytes))
+        .on_upgrade(move |socket| serve_socket(state, socket, local_max_bytes, cache_write_policy))
 }
 
 fn ws_error_event(status: StatusCode, mut body: Value) -> Value {
@@ -87,7 +90,12 @@ async fn send_ws_error(socket: &mut WebSocket, status: StatusCode, body: Value) 
     socket.send(Message::Text(text.into())).await.is_ok()
 }
 
-async fn serve_socket(state: Arc<HttpState>, mut socket: WebSocket, local_max_bytes: usize) {
+async fn serve_socket(
+    state: Arc<HttpState>,
+    mut socket: WebSocket,
+    local_max_bytes: usize,
+    cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+) {
     let mut shutdown = state.shutdown_tx.subscribe();
     let mut local_cache: Option<Arc<CachedResponse>> = None;
     loop {
@@ -113,6 +121,7 @@ async fn serve_socket(state: Arc<HttpState>, mut socket: WebSocket, local_max_by
                     &mut shutdown,
                     &mut local_cache,
                     local_max_bytes,
+                    cache_write_policy,
                     text.into(),
                 )
                 .await
@@ -151,6 +160,7 @@ async fn handle_text_frame(
     shutdown: &mut watch::Receiver<bool>,
     local_cache: &mut Option<Arc<CachedResponse>>,
     local_max_bytes: usize,
+    cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     raw_bytes: axum::body::Bytes,
 ) -> bool {
     let parsed: Value = match serde_json::from_slice(&raw_bytes) {
@@ -238,12 +248,15 @@ async fn handle_text_frame(
         state.clone(),
         Protocol::Responses,
         http::StartMode::WebSocket,
-        raw_bytes,
-        "identity".into(),
-        ingress,
-        local_cache.clone(),
-        admitted_at,
-        ingress_ns,
+        http::GenerationIngress {
+            bytes: raw_bytes,
+            encoding: "identity".into(),
+            cache_write_policy,
+            ingress,
+            ws_local_cache: local_cache.clone(),
+            admitted_at,
+            ingress_ns,
+        },
     )
     .await
     {

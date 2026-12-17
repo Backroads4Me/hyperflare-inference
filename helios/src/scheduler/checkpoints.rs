@@ -1262,7 +1262,7 @@ impl RequestScheduler {
         }
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
-        if self.limits.snapshots == 0 {
+        if self.limits.snapshots == 0 || !request.cache_write_policy.allows_gpu_checkpoints() {
             return (accounting, false, false);
         }
         let raw_anchor = request.checkpoint_anchor();
@@ -1667,7 +1667,7 @@ impl RequestScheduler {
         for (row, lane) in step.lanes.iter().enumerate() {
             let request = self.request(lane.request).unwrap();
             let kind = step.lane_kind(row);
-            if !kind.is_prefill() {
+            if !kind.is_prefill() || !request.cache_write_policy.allows_gpu_checkpoints() {
                 continue;
             }
             let (accounting, unknown, budget) = self.checkpoint_selection(request);
@@ -1789,6 +1789,9 @@ impl RequestScheduler {
 
     pub(super) fn promote_request_anchor(&mut self, handle: RequestHandle) -> Result<()> {
         let request = self.request(handle)?;
+        if !request.cache_write_policy.allows_gpu_checkpoints() {
+            return Ok(());
+        }
         let Some(anchor) = self.request_anchor_endpoint(request) else {
             return Ok(());
         };
@@ -2056,7 +2059,7 @@ impl RequestScheduler {
         handle: RequestHandle,
     ) -> Result<Option<SnapshotId>> {
         let request = self.request(handle)?;
-        if self.limits.snapshots == 0 {
+        if self.limits.snapshots == 0 || !request.cache_write_policy.allows_gpu_checkpoints() {
             return Ok(None);
         }
         if request.deferred_prefill {

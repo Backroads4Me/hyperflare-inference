@@ -181,6 +181,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     // Parameterless plan_admission/admit reject declaring cores at admission time
     // rather than building plans without core-parameter prefix identity.
@@ -438,6 +439,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
         prompt_logprobs: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     };
     let requests = [0.125f32, 0.25, 0.5, 0.75]
         .into_iter()
@@ -583,6 +585,7 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -732,6 +735,7 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -1045,6 +1049,7 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -1161,6 +1166,7 @@ fn legacy_copy_bindings_pack_neutral_sentinels_without_copy_proposals() {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     let step = scheduler.plan().unwrap();
@@ -1292,6 +1298,7 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                     prompt_logprobs: false,
                     growable_output: false,
                     preserve_message_anchor: false,
+                    cache_write_policy: Default::default(),
                 })
                 .unwrap();
             admissions[h.slot as usize] = Some(Admission {
@@ -1508,6 +1515,7 @@ fn state_transfer_and_resume_upload_fixture() {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let mut admissions: [_; 4] = std::array::from_fn(|_| None);
@@ -1964,6 +1972,7 @@ fn grammar_packing_fixture() -> (
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         admissions.push(Some(Admission {
@@ -2202,6 +2211,7 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
             prompt_logprobs: false,
             growable_output: true,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     scheduler
@@ -2310,7 +2320,7 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
             }
             scheduler.measured_graph_durations(&manifest.graphs).unwrap();
             let handle = scheduler.admit(RequestSpec { message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
-                max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false, preserve_message_anchor: false }).unwrap();
+                max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false, preserve_message_anchor: false, cache_write_policy: Default::default() }).unwrap();
             let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
             admissions[handle.slot as usize] = Some(Admission { handle, sampling: SamplingParameters::default(),
                 core_parameters: Default::default(),
@@ -2473,6 +2483,7 @@ fn terminal_prefill_with_committed_cursor_populates_completion_inputs_and_requir
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -2762,6 +2773,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         admissions[h.slot as usize] = Some(Admission {
@@ -3247,6 +3259,7 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
                 prompt_logprobs: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         admissions[h.slot as usize] = Some(Admission {
@@ -3589,6 +3602,7 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     let h1 = scheduler
@@ -3601,6 +3615,7 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         })
         .unwrap();
     scheduler.assign_audio_input(h0).unwrap();
