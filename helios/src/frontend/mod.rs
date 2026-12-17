@@ -1108,6 +1108,7 @@ pub struct Frontend {
     effort_levels: std::sync::OnceLock<Vec<String>>,
     vocabulary_bytes: std::sync::OnceLock<Result<vocabulary::VocabularyBytes>>,
     inline_system_messages: std::sync::OnceLock<bool>,
+    renders_json_schema: std::sync::OnceLock<bool>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
 }
@@ -1220,6 +1221,32 @@ impl Frontend {
     }
     pub fn template_default(&self, name: &str) -> Option<&Json> {
         self.defaults.get(name)
+    }
+
+    /// Whether a Jinja chat template natively renders a `json_schema` template variable.
+    pub fn renders_json_schema(&self) -> bool {
+        if self.prompt_encoder != PromptEncoder::Jinja {
+            return false;
+        }
+        *self.renders_json_schema.get_or_init(|| {
+            let marker = "FLARE_JSON_SCHEMA_PROBE";
+            let mut context = self.defaults.clone();
+            context.insert(
+                "messages".into(),
+                serde_json::json!([{"role":"user","content":"Hello"}]),
+            );
+            context.insert("add_generation_prompt".into(), false.into());
+            context.insert("continue_final_message".into(), false.into());
+            context.insert(
+                "json_schema".into(),
+                serde_json::json!({"type":"object","properties":{marker:{"type":"string"}}}),
+            );
+            self.template
+                .as_ref()
+                .unwrap()
+                .render(&context, &[])
+                .is_ok_and(|rendered| rendered.text.contains(marker))
+        })
     }
 
     pub fn normalize_inline_system_messages(&self, messages: &mut [Json]) -> Result<()> {
@@ -1477,6 +1504,7 @@ impl Frontend {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
+            renders_json_schema: Default::default(),
             tokenizer,
             straddle_half,
             ordinary_tokenizer,
@@ -2783,6 +2811,7 @@ mod tests {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
+            renders_json_schema: Default::default(),
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
         }
@@ -2887,6 +2916,7 @@ mod tests {
                 vocabulary_bytes: Default::default(),
                 effort_levels: Default::default(),
                 inline_system_messages: Default::default(),
+                renders_json_schema: Default::default(),
                 defaults: Map::new(),
                 encode_threads: EncodeThreadBudget::new(1),
             };
@@ -2941,6 +2971,7 @@ mod tests {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
+            renders_json_schema: Default::default(),
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
             controls: Default::default(),
             spelled_image_placeholder: None,

@@ -337,18 +337,32 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
 
 
 def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, wrapping_newlines=0,
-             tag_separator="", tool_open="", tool_close="", reasoning_open="<think>",
-             reasoning_close="</think>", terminal_markers=(), image_preparation=None,
-             image_layout=None, position_dimensions=0, rejected_tokens=(), image_tokens=None,
-             speech=None):
-    if bool(tool_open) != bool(tool_close):
-        raise ValueError("tool_open and tool_close must either both be nonempty or both be empty")
-    if tool_open and tool_open == tool_close:
-        raise ValueError("tool_open and tool_close must be distinct")
+             tag_separator="", tool_open="", tool_close="", args_marker="", call_id_marker="",
+             reasoning_open="<think>", reasoning_close="</think>", terminal_markers=(),
+             image_preparation=None, image_layout=None, position_dimensions=0, rejected_tokens=(),
+             image_tokens=None, speech=None):
+    if args_marker:
+        if not tool_open or tool_close:
+            raise ValueError("args_marker requires a nonempty tool_open and empty tool_close")
+        markers = [tool_open, args_marker] + ([call_id_marker] if call_id_marker else [])
+        if len(set(markers)) != len(markers):
+            raise ValueError("tool_open, args_marker, and call_id_marker must be distinct")
+    else:
+        if call_id_marker:
+            raise ValueError("call_id_marker requires a nonempty args_marker")
+        if bool(tool_open) != bool(tool_close):
+            raise ValueError("tool_open and tool_close must either both be nonempty or both be empty")
+        if tool_open and tool_open == tool_close:
+            raise ValueError("tool_open and tool_close must be distinct")
     tool_spec = dict(kind=tools, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
     if tool_open:
         tool_spec["open"] = tool_open
+    if tool_close:
         tool_spec["close"] = tool_close
+    if args_marker:
+        tool_spec["args_marker"] = args_marker
+    if call_id_marker:
+        tool_spec["call_id_marker"] = call_id_marker
     return dict(tools=tool_spec,
         reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),

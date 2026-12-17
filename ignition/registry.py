@@ -120,8 +120,12 @@ def _snapshot_cached(snapshot: Path, overlay: CheckpointOverlay | None = None) -
             _diffusers_stored_bytes(snapshot, str(snapshot), require_complete=True)
             return True
         index_path = snapshot / "model.safetensors.index.json"
+        if not index_path.exists() and (snapshot / "consolidated.safetensors.index.json").is_file():
+            index_path = snapshot / "consolidated.safetensors.index.json"
         if not index_path.exists() and (snapshot / "model.safetensors").is_file():
             return (snapshot / "model.safetensors").stat().st_size > 0
+        if not index_path.exists() and (snapshot / "consolidated.safetensors").is_file():
+            return (snapshot / "consolidated.safetensors").stat().st_size > 0
         if not index_path.exists() and any(p.is_file() and p.stat().st_size > 0 for p in snapshot.glob("*.gguf")):
             return True
         from ignition.preparation.checkpoint import parse_safetensors_index

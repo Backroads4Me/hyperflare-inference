@@ -655,7 +655,8 @@ pub(super) fn template_inputs<'a>(
         Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
     };
     frontend.normalize_inline_system_messages(&mut normalized)?;
-    if raw.is_none() {
+    let renders_json_schema = frontend.renders_json_schema();
+    if raw.is_none() && !renders_json_schema {
         let schema = match &opts.constraint {
             Some(Constraint::Json(schema)) => Some(schema.clone()),
             Some(Constraint::JsonObject) if shared_lowering => {
@@ -673,7 +674,17 @@ pub(super) fn template_inputs<'a>(
         }
     }
     let mut options = opts.template.clone();
-    if !shared_lowering && matches!(opts.constraint, Some(Constraint::JsonObject)) {
+    if renders_json_schema {
+        match &opts.constraint {
+            Some(Constraint::Json(schema)) => {
+                options.insert("json_schema".into(), schema.clone());
+            }
+            Some(Constraint::JsonObject) => {
+                options.insert("response_format".into(), "json_object".into());
+            }
+            _ => {}
+        }
+    } else if !shared_lowering && matches!(opts.constraint, Some(Constraint::JsonObject)) {
         options.insert("response_format".into(), "json_object".into());
     }
     let tool_choice = match request.tool_choice {
