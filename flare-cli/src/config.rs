@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use clap::{ArgMatches, parser::ValueSource};
 use flare_helios::{
-    offload::{parse_drain_on_shutdown, parse_max_age},
+    offload::{parse_disk_admission, parse_drain_on_shutdown, parse_max_age},
     runtime_core::{KvCacheExtend, MemoryLimit, PoolMemoryLimit},
 };
 
@@ -135,6 +135,15 @@ impl Configuration {
                         nonempty(self.prefix_cache.disk_limit.as_deref()),
                         "prefix_cache.disk_limit",
                     )?;
+                }
+                if serving.prefix_cache_disk_admission.is_none() {
+                    serving.prefix_cache_disk_admission =
+                        nonempty(self.prefix_cache.disk_admission.as_deref())
+                            .map(|value| {
+                                parse_disk_admission(value)
+                                    .map_err(|error| format!("prefix_cache.disk_admission: {error}"))
+                            })
+                            .transpose()?;
                 }
                 if serving.prefix_cache_drain_on_shutdown.is_none() {
                     serving.prefix_cache_drain_on_shutdown =
@@ -1303,5 +1312,42 @@ namespace = "publisher"
             &["recipe"],
         );
         assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
+    }
+
+    #[test]
+    fn prefix_cache_disk_admission_defaults_to_reused_and_cli_overrides() {
+        let (_, default_run) = configured("", &["flare", "run", "model"], &["recipe"]);
+        assert_eq!(
+            default_run.load_options().prefix_cache.disk_admission,
+            flare_helios::offload::DiskAdmission::Reused
+        );
+
+        let (_, cfg_run) = configured(
+            "[prefix_cache]\ndisk_admission = \"always\"\n",
+            &["flare", "run", "model"],
+            &["recipe"],
+        );
+        assert_eq!(
+            cfg_run.load_options().prefix_cache.disk_admission,
+            flare_helios::offload::DiskAdmission::Always
+        );
+
+        let (_, cli_run) = configured(
+            "[prefix_cache]\ndisk_admission = \"always\"\n",
+            &[
+                "flare",
+                "run",
+                "model",
+                "--prefix-cache-disk-admission",
+                "reused",
+            ],
+            &["recipe"],
+        );
+        assert_eq!(
+            cli_run.load_options().prefix_cache.disk_admission,
+            flare_helios::offload::DiskAdmission::Reused
+        );
+
+        assert!(Configuration::parse("[prefix_cache]\ndisk_admission = \"bogus\"\n").is_err());
     }
 }

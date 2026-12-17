@@ -3277,6 +3277,7 @@ impl RequestScheduler {
                 as usize,
             slot: self.snapshot_slot(checkpoint.snapshot()),
             prefill_saved_ns: 0,
+            reused: checkpoint.is_reused(),
         })
     }
 

@@ -363,6 +363,8 @@ pub(super) struct Metrics {
     host_rows_thinned: [AtomicU64; 2],
     host_spill_skipped_unprofitable: [AtomicU64; 2],
     host_spill_skipped_unprofitable_bytes: [AtomicU64; 2],
+    host_spill_skipped_unadmitted: AtomicU64,
+    host_spill_skipped_unadmitted_bytes: AtomicU64,
     host_packed_records: [AtomicU64; 2],
     host_per_rank_records: [AtomicU64; 2],
     host_abandoned_stores: AtomicU64,
@@ -833,6 +835,10 @@ impl Metrics {
                     .store(stats.root_pages[tier][reason], Ordering::Relaxed);
             }
         }
+        self.host_spill_skipped_unadmitted
+            .store(stats.spill_skipped_unadmitted, Ordering::Relaxed);
+        self.host_spill_skipped_unadmitted_bytes
+            .store(stats.spill_skipped_unadmitted_bytes, Ordering::Relaxed);
         for (target, value) in [
             (&self.host_stored, stats.stored),
             (&self.host_abandoned_stores, stats.abandoned_stores),
@@ -1074,6 +1080,19 @@ impl Metrics {
                 self.host_spill_skipped_unprofitable_bytes[i].load(Ordering::Relaxed)
             );
         }
+        text.push_str("# HELP flare_host_cache_spill_skipped_unadmitted_total Local NVMe spills held in DRAM by the disk admission filter.\n# TYPE flare_host_cache_spill_skipped_unadmitted_total counter\n");
+        let _ = writeln!(
+            text,
+            "flare_host_cache_spill_skipped_unadmitted_total {}",
+            self.host_spill_skipped_unadmitted.load(Ordering::Relaxed)
+        );
+        text.push_str("# HELP flare_host_cache_spill_skipped_unadmitted_bytes_total Bytes of local NVMe spills held in DRAM by the disk admission filter.\n# TYPE flare_host_cache_spill_skipped_unadmitted_bytes_total counter\n");
+        let _ = writeln!(
+            text,
+            "flare_host_cache_spill_skipped_unadmitted_bytes_total {}",
+            self.host_spill_skipped_unadmitted_bytes
+                .load(Ordering::Relaxed)
+        );
         for (name, label, names, counters) in [
             ("checkpoint_captures_total", "role", &["anchor", "message", "endpoint"][..], &self.checkpoint_captures[..]),
             ("checkpoint_skips_total", "reason", &["unknown_cost", "work_budget", "storage"][..], &self.checkpoint_skips[..]),
@@ -2605,6 +2624,8 @@ mod tests {
         metrics.store(StoreStats {
             spill_skipped_unprofitable: [3, 5],
             spill_skipped_unprofitable_bytes: [1024, 4096],
+            spill_skipped_unadmitted: 7,
+            spill_skipped_unadmitted_bytes: 8192,
             ..StoreStats::default()
         });
         let text = metrics.render();
@@ -2615,6 +2636,10 @@ mod tests {
             "flare_host_cache_spill_skipped_unprofitable_total{tier=\"pool\"} 5\n",
             "flare_host_cache_spill_skipped_unprofitable_bytes_total{tier=\"nvme\"} 1024\n",
             "flare_host_cache_spill_skipped_unprofitable_bytes_total{tier=\"pool\"} 4096\n",
+            "# TYPE flare_host_cache_spill_skipped_unadmitted_total counter\n",
+            "# TYPE flare_host_cache_spill_skipped_unadmitted_bytes_total counter\n",
+            "flare_host_cache_spill_skipped_unadmitted_total 7\n",
+            "flare_host_cache_spill_skipped_unadmitted_bytes_total 8192\n",
             "flare_host_cache_store_reasons_total{reason=\"unprofitable\"} 1\n",
         ] {
             assert!(text.contains(expected), "missing {expected}");

@@ -142,6 +142,7 @@ mod memory {
             tail_pages: pages as usize,
             slot: StateSlotId(source_slot),
             prefill_saved_ns: 0,
+            reused: false,
         };
 
         assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
@@ -304,6 +305,7 @@ mod memory {
             tail_pages: 3,
             slot: StateSlotId(source_slot),
             prefill_saved_ns: 0,
+            reused: false,
         };
 
         assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
@@ -485,6 +487,7 @@ mod memory {
             tail_pages: 3,
             slot: StateSlotId(target_slot),
             prefill_saved_ns: 0,
+            reused: false,
         };
         assert_ne!(second.key, checkpoint.key);
         assert_eq!(store.store(&second).unwrap(), StoreOutcome::Queued);
@@ -521,6 +524,7 @@ mod memory {
             tail_pages: 3,
             slot: StateSlotId(target_slot),
             prefill_saved_ns: 0,
+            reused: false,
         };
         assert_eq!(store.store(&third).unwrap(), StoreOutcome::Queued);
         assert!(!store.index().contains(&second.key));
@@ -665,6 +669,7 @@ mod composite {
         )
         .unwrap();
         let mut store = CompositeStore::new(memory, disk).unwrap();
+        store.disk_admission = flare_selene::DiskAdmission::Always;
         let mut ids = Ids::new();
         let drain = |store: &mut CompositeStore,
                      events: &mut Vec<StoreEvent>,
@@ -706,6 +711,7 @@ mod composite {
                 tail_pages: 3,
                 slot: StateSlotId(1 + pair * 2),
                 prefill_saved_ns: 0,
+                reused: false,
             };
             let child = PublishedCheckpoint {
                 capture_role: flare_selene::CaptureRole::Endpoint,
@@ -717,6 +723,7 @@ mod composite {
                 tail_pages: 1,
                 slot: StateSlotId(2 + pair * 2),
                 prefill_saved_ns: 0,
+                reused: false,
             };
             let mut events = Vec::new();
             assert_eq!(store.store(&root).unwrap(), StoreOutcome::Queued);
@@ -805,6 +812,7 @@ mod composite {
             tail_pages: 3,
             slot: StateSlotId(5),
             prefill_saved_ns: 0,
+            reused: false,
         };
         let child = PublishedCheckpoint {
             capture_role: flare_selene::CaptureRole::Endpoint,
@@ -816,6 +824,7 @@ mod composite {
             tail_pages: 0,
             slot: StateSlotId(6),
             prefill_saved_ns: 0,
+            reused: false,
         };
         let grandchild = PublishedCheckpoint {
             capture_role: flare_selene::CaptureRole::Endpoint,
@@ -831,6 +840,7 @@ mod composite {
             tail_pages: 1,
             slot: StateSlotId(5),
             prefill_saved_ns: 0,
+            reused: false,
         };
         let mut events = Vec::new();
         for checkpoint in [&root, &child, &grandchild] {
@@ -1024,6 +1034,7 @@ mod composite {
         )
         .unwrap();
         let mut store = CompositeStore::new(memory, disk).unwrap();
+        store.disk_admission = flare_selene::DiskAdmission::Always;
 
         let consumed = 3 * page_tokens + 5;
         let base: Vec<u32> = (0..consumed as u32 + 40)
@@ -1055,6 +1066,7 @@ mod composite {
                 tail_pages: 3,
                 slot: source_slot,
                 prefill_saved_ns: 0,
+                reused: false,
             })
             .collect();
         let gpu_bytes = 3 * rank.page_bytes() + rank.row.unit_bytes;
@@ -1296,7 +1308,9 @@ mod composite {
                 )),
             )
             .unwrap();
-            CompositeStore::new(memory, disk).unwrap()
+            let mut store = CompositeStore::new(memory, disk).unwrap();
+            store.disk_admission = flare_selene::DiskAdmission::Always;
+            store
         };
         let mut store = open_small();
         write_pages(&mut write_unit, &sources, &seed);

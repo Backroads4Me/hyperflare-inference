@@ -153,6 +153,10 @@ impl Checkpoint {
     pub fn host_restore_ns(&self) -> Option<u64> {
         self.host_restore_ns
     }
+    /// Whether another request has reused this checkpoint on GPU.
+    pub fn is_reused(&self) -> bool {
+        self.reused
+    }
     #[cfg(test)]
     pub(crate) fn preserves_boundary(&self) -> bool {
         self.preserve_boundary

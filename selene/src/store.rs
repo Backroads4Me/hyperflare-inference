@@ -51,6 +51,9 @@ pub struct PublishedCheckpoint {
     /// resident tokens, in nanoseconds. `0` disables the write-side spill
     /// profitability gate (unpriced).
     pub prefill_saved_ns: u64,
+    /// Whether another request already reused this checkpoint on GPU before
+    /// host publication.
+    pub reused: bool,
 }
 
 /// Limits the length and memory of each publication's ancestor list.
@@ -285,6 +288,11 @@ pub struct StoreStats {
     pub spill_skipped_unprofitable: [u64; 2],
     /// Bytes of skipped unprofitable spills, by destination tier `[local_nvme, pool]`.
     pub spill_skipped_unprofitable_bytes: [u64; 2],
+    /// Local NVMe spills held in DRAM by the `DiskAdmission::Reused` filter
+    /// because the record had neither cross-request reuse nor an `Endpoint` parent.
+    pub spill_skipped_unadmitted: u64,
+    /// Bytes of local NVMe spills held in DRAM by the `DiskAdmission::Reused` filter.
+    pub spill_skipped_unadmitted_bytes: u64,
 }
 
 /// Immediate disposition of a publication; only Queued transfers keep a GPU pin.
@@ -422,6 +430,14 @@ pub trait HostStore {
     /// On failure the caller must retain the store: transfer jobs may still
     /// reference its registered host buffers and GPU destinations.
     fn close(&mut self) -> Result<()>;
+
+    /// Record a cross-request GPU prefix-cache admission hit on `key`.
+    /// Unlike [`HostStore::reused`] (which also fires on single-request completion
+    /// recency refreshes), this proves another request reused `key` and may promote
+    /// an admission-held DRAM record to NVMe spill eligibility.
+    fn record_reuse_hit(&mut self, key: PrefixKey) {
+        self.reused(key);
+    }
 
     /// Whether pool lookups start while queued and replace a ticket that will
     /// never be answered when the request is next selected for admission.

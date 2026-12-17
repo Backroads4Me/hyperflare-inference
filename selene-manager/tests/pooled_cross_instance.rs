@@ -118,6 +118,7 @@ fn checkpoint_for(id: u64, seed: u32, pages: [u32; 2], slot: u32) -> PublishedCh
         tail_pages: TAIL_PAGES,
         slot: StateSlotId(slot),
         prefill_saved_ns: PREFILL_SAVED_NS,
+        reused: false,
     }
 }
 

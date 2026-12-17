@@ -116,6 +116,7 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
         tail_pages: 1,
         slot: crate::StateSlotId(0),
         prefill_saved_ns: 0,
+        reused: false,
     };
     tiers.evicted(key, Some(&heir));
     tiers.compacted(key, heir.key);
@@ -193,6 +194,7 @@ fn tiers_forwards_can_retry_slabs_to_memory_store() {
             tail_pages: pages_count as usize,
             slot: StateSlotId(slot),
             prefill_saved_ns: 0,
+            reused: false,
         }
     };
 

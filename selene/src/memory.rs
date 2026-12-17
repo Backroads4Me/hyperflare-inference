@@ -216,6 +216,9 @@ pub struct MemoryRecord {
     pub replication: crate::record::Replication,
     pub packed: Option<Arc<PackedMemory>>,
     pub(crate) drain_skip_counted: bool,
+    /// True for DRAM-only records held by `DiskAdmission::Reused` with zero
+    /// cross-request reuse hits; evicted ahead of warm durable DRAM copies.
+    pub(crate) ephemeral_unreused: bool,
 }
 
 impl MemoryRecord {
@@ -757,6 +760,7 @@ impl Core {
             replication: Default::default(),
             packed: None,
             drain_skip_counted: false,
+            ephemeral_unreused: false,
         };
         // The index requires a root's tail to cover its whole chain; a flat
         // store's roots hold only their checkpoint's tail, so their count is
@@ -807,13 +811,23 @@ impl Core {
             return None;
         }
         while self.pool.free_slots() < needed.saturating_add(self.pool.intake_slots()) {
-            let Some(candidate) = self.index.candidate(row, |node| {
-                self.evictable(node)
-                    && (node.children() == 0
-                        || (node.parent.is_some()
-                            && node.ready_children() == 1
-                            && node.location.capture_role == crate::CaptureRole::Endpoint))
-            }) else {
+            let Some(candidate) = self
+                .index
+                .candidate(row, |node| {
+                    node.location.ephemeral_unreused
+                        && self.evictable(node)
+                        && node.children() == 0
+                })
+                .or_else(|| {
+                    self.index.candidate(row, |node| {
+                        self.evictable(node)
+                            && (node.children() == 0
+                                || (node.parent.is_some()
+                                    && node.ready_children() == 1
+                                    && node.location.capture_role == crate::CaptureRole::Endpoint))
+                    })
+                })
+            else {
                 return None;
             };
             if self.index[&candidate].children() == 0 {
@@ -4209,10 +4223,20 @@ impl MemoryStore {
         if self.core.index.contains(key) {
             self.core.update_clean_slots(key, |core| {
                 core.persisted_in_pool.remove(key);
-                core.index.node_mut(key).unwrap().location.durable = false;
+                let location = &mut core.index.node_mut(key).unwrap().location;
+                location.durable = false;
+                location.ephemeral_unreused = false;
             });
             #[cfg(any(debug_assertions, test))]
             self.core.assert_clean_slots_invariant();
+        }
+    }
+
+    /// Mark or clear a clean DRAM-only record as an un-reused ephemeral entry
+    /// so DRAM pressure reclaims it before warm durable copies.
+    pub(crate) fn mark_ephemeral_unreused(&mut self, key: &PrefixKey, ephemeral: bool) {
+        if let Some(node) = self.core.index.node_mut(key) {
+            node.location.ephemeral_unreused = ephemeral;
         }
     }
 
@@ -4989,6 +5013,7 @@ mod tests {
             tail_pages: tail as usize,
             slot: StateSlotId(slot),
             prefill_saved_ns: 0,
+            reused: false,
         }
     }
 

@@ -1097,6 +1097,7 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
 
     let disabled_disk = PrefixCacheOffload {
         disk_limit: Some(0),
+        disk_admission: Default::default(),
         ..disk_only
     };
     assert!(!disabled_disk.disk_only());

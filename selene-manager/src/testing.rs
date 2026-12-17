@@ -81,6 +81,7 @@ impl Manager {
         let mut config = crate::store::Config::dram_only(directory.join("manager.sock"), memory);
         config.name = name;
         config.staging = staging;
+        config.disk_admission = flare_selene::DiskAdmission::Always;
         Self {
             config,
             base: directory,

@@ -37,8 +37,9 @@ use flare_selene::{CacheGeometry, HostStore};
 use crate::Result;
 
 pub use flare_selene::offload::{
-    KvCompression, PrefixCacheOffload, Preparation, PrepareInputs, PrepareTimings, Prepared,
-    Resolved, Shared, input_memory_bytes, parse_drain_on_shutdown, parse_max_age, parse_size,
+    DiskAdmission, KvCompression, PrefixCacheOffload, Preparation, PrepareInputs, PrepareTimings,
+    Prepared, Resolved, Shared, input_memory_bytes, parse_disk_admission, parse_drain_on_shutdown,
+    parse_max_age, parse_size,
 };
 
 #[derive(Clone, Debug)]

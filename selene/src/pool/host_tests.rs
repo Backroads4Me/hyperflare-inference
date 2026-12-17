@@ -88,6 +88,7 @@ impl Rig {
             tail_pages: pages,
             slot: StateSlotId(first_id),
             prefill_saved_ns: 0,
+            reused: false,
         }
     }
 

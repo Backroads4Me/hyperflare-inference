@@ -7265,7 +7265,7 @@ fn admit_with_host_store<'m>(
         ))
     })();
     if matches!(result, Ok(HostAdmission::Admitted(..))) && let Some(key) = reused {
-        store.reused(key);
+        store.record_reuse_hit(key);
     }
     result
 }

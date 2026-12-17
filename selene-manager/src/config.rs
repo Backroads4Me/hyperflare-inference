@@ -41,6 +41,8 @@ pub struct Config {
     pub rdma: bool,
     pub metrics: Option<SocketAddr>,
     pub max_age: std::time::Duration,
+    /// NVMe write-back admission policy when `--root` is configured (`Reused` by default).
+    pub disk_admission: flare_selene::DiskAdmission,
     #[cfg(any(test, feature = "test-support"))]
     pub faults: crate::disk::Faults,
     #[cfg(any(test, feature = "test-support"))]
@@ -56,6 +58,9 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Embedded test configuration with eager NVMe admission (`DiskAdmission::Always`)
+    /// so low-level recovery and writeback tests flush single-put roots predictably.
+    /// Production CLI parsing (`Config::defaults`) uses `DiskAdmission::Reused`.
     pub fn new(root: PathBuf, socket: PathBuf, memory: usize, nvme: u64) -> Self {
         Self {
             root: Some(root),
@@ -64,6 +69,7 @@ impl Config {
             memory: memory as u64,
             nvme,
             staging: crate::store::EMBEDDED_STAGING as u64,
+            disk_admission: flare_selene::DiskAdmission::Always,
             ..Self::defaults()
         }
     }
@@ -93,6 +99,7 @@ impl Config {
             rdma: false,
             metrics: None,
             max_age: std::time::Duration::ZERO,
+            disk_admission: flare_selene::DiskAdmission::Reused,
             #[cfg(any(test, feature = "test-support"))]
             faults: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -255,6 +262,7 @@ pub fn help_text() -> String {
      --tls-cert PATH --tls-key PATH  TLS for --listen (clients verify against their CA)\n\
      --rdma                          offer RDMA (experimental; not with TLS)\n\
      --max-age DURATION|off          Last-use expiry [default: off]\n\
+     --disk-admission reused|always  NVMe spill admission policy [default: reused]\n\
      --metrics ADDR:PORT\n\
      \n\
      Sizes accept binary K, M, G and T suffixes."
@@ -334,6 +342,11 @@ where
             "--max-age" => {
                 config.max_age =
                     flare_selene::offload::parse_max_age(value(index)?).map_err(invalid)?;
+                index += 2;
+            }
+            "--disk-admission" => {
+                config.disk_admission =
+                    flare_selene::offload::parse_disk_admission(value(index)?).map_err(invalid)?;
                 index += 2;
             }
             "--metrics" => {
@@ -584,5 +597,31 @@ mod tests {
             let error = config.validate().unwrap_err().to_string();
             assert!(error.contains("rdma"), "{error}");
         }
+    }
+
+    #[test]
+    fn disk_admission_defaults_to_reused_and_parses_cli_flag() {
+        assert_eq!(
+            Config::defaults().disk_admission,
+            flare_selene::DiskAdmission::Reused
+        );
+        let run = |extra: &[&str]| {
+            let mut argv = vec!["--root", "/r", "--nvme", "1G"];
+            argv.extend_from_slice(extra);
+            match parse_args(args(&argv)).unwrap() {
+                Parsed::Run(c) => c,
+                Parsed::Help => panic!("expected Run"),
+            }
+        };
+        assert_eq!(run(&[]).disk_admission, flare_selene::DiskAdmission::Reused);
+        assert_eq!(
+            run(&["--disk-admission", "always"]).disk_admission,
+            flare_selene::DiskAdmission::Always
+        );
+        assert_eq!(
+            run(&["--disk-admission", "reused"]).disk_admission,
+            flare_selene::DiskAdmission::Reused
+        );
+        assert!(parse_args(args(&["--disk-admission", "invalid"])).is_err());
     }
 }

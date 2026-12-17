@@ -1542,6 +1542,7 @@ fn publication(gpu: &GpuMemory, salt: u32, pages: usize) -> (PublishedCheckpoint
         tail_pages: pages,
         slot: StateSlotId(salt),
         prefill_saved_ns: 0,
+        reused: false,
     };
     (checkpoint, history)
 }
@@ -1804,6 +1805,7 @@ fn a_retired_same_page_tip_restores_from_its_endpoint_parent() {
                 tail_pages: tail,
                 slot: StateSlotId(tokens as u32),
                 prefill_saved_ns: 0,
+                reused: false,
             },
         );
         ancestors.insert(0, key);
@@ -1899,6 +1901,7 @@ fn retire_leaf_over_root_hint(evict_hint: bool, list: bool) {
             tail_pages: 1,
             slot: StateSlotId(pages as u32),
             prefill_saved_ns: 0,
+            reused: false,
         };
         store_and_wait(&mut memory, &checkpoint);
         ancestors.insert(0, checkpoint.key);
@@ -2089,6 +2092,7 @@ fn retire_anchor_and_terminal(
             tail_pages: pages - parent.map_or(0, |p| (p.consumed_tokens / PT) as usize),
             slot: StateSlotId(id as u32),
             prefill_saved_ns: 0,
+            reused: false,
         }
     };
     publish(store.as_mut(), &publication(1, anchor, Vec::new()));
@@ -2285,6 +2289,7 @@ fn successive_retired_conversation_turns_store_only_tails_and_restore_every_rank
             tail_pages: pages - previous_pages,
             slot: StateSlotId(turn as u32),
             prefill_saved_ns: 0,
+            reused: false,
         };
         publish(store.as_mut(), &checkpoint);
         drive(store.as_mut(), "the turn to leave local memory", |store| {
@@ -2456,7 +2461,8 @@ fn a_record_cascades_from_memory_to_the_disk_tier_to_the_manager_store() {
         )),
     )
     .unwrap();
-    let composite = CompositeStore::new(memory, disk).unwrap();
+    let mut composite = CompositeStore::new(memory, disk).unwrap();
+    composite.disk_admission = flare_selene::DiskAdmission::Always;
     let (copier, _unused) = SimulatedGpu::shared(&geo()).unwrap();
     let mut store = PooledStore::connect(
         composite,
@@ -2538,6 +2544,7 @@ fn drained_records_are_announced_and_claimable_after_restart() {
         )
         .unwrap();
         let mut composite = CompositeStore::new(memory, disk).unwrap();
+        composite.disk_admission = flare_selene::DiskAdmission::Always;
         composite.drain_on_shutdown = Duration::MAX;
         let (copier, _) = SimulatedGpu::shared(&geo()).unwrap();
         let store = PooledStore::connect(
@@ -2677,6 +2684,7 @@ fn large_recovered_nvme_records_restore_consecutively() {
             tail_pages: pages,
             slot: StateSlotId(salt),
             prefill_saved_ns: 0,
+            reused: false,
         };
         store_and_wait(&mut disk, &checkpoint);
         histories.push(history);

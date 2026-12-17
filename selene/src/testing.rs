@@ -412,6 +412,7 @@ pub fn checkpoint(
         tail_pages,
         slot,
         prefill_saved_ns: 0,
+        reused: false,
     }
 }
 

@@ -137,7 +137,12 @@ fn attach_capture_store(
     )
     .unwrap();
     worker.attach_store(Some(match warm {
-        Some(warm) => Box::new(flare_selene::composite::CompositeStore::new(warm, store).unwrap()),
+        Some(warm) => {
+            let mut composite =
+                flare_selene::composite::CompositeStore::new(warm, store).unwrap();
+            composite.disk_admission = flare_selene::DiskAdmission::Always;
+            Box::new(composite)
+        }
         None => Box::new(store),
     }));
     (acks, memory, layout)

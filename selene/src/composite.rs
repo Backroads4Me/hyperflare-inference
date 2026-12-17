@@ -49,6 +49,8 @@ struct Outbound {
     tail_pages: usize,
     /// Estimated GPU prefill time saved by restoring from zero resident tokens, in ns.
     prefill_saved_ns: u64,
+    /// Whether cross-request reuse was observed on GPU before or during copy-out.
+    reused: bool,
     /// The parent's disk write failed while this record's memory copy was in flight.
     parent_failed: bool,
     /// The disk write in progress once the memory copy has landed.
@@ -152,6 +154,7 @@ pub struct CompositeStore {
     stale: HashSet<PrefixKey>,
     disk_outbound_rate: Rate,
     disk_inbound_rate: Rate,
+    pub disk_admission: crate::DiskAdmission,
     pub drain_on_shutdown: Duration,
     /// Records whose memory copy landed, by key.
     parked: HashMap<PrefixKey, Parked>,
@@ -162,8 +165,11 @@ pub struct CompositeStore {
     /// DRAM parents waiting for readers or a spill to release their rows.
     thinning: HashSet<PrefixKey>,
     /// Keys kept in L1 DRAM only because standalone NVMe restore is unprofitable
-    /// and fork deduplication has not yet triggered.
+    /// or `DiskAdmission::Reused` has not yet observed reuse/continuation.
     dram_only: HashSet<PrefixKey>,
+    /// Subset of `dram_only` held specifically by `DiskAdmission::Reused` awaiting
+    /// cross-request reuse (distinct from unprofitable entries).
+    admission_held: HashSet<PrefixKey>,
     /// Distinct branch descendants duplicating each `dram_only` ancestor's pages.
     dram_only_descendants: HashMap<PrefixKey, HashSet<PrefixKey>>,
     /// GPU compaction lineage (`heir -> evicted`) recorded from `HostStore::evicted`
@@ -271,6 +277,7 @@ impl CompositeStore {
             stale: HashSet::new(),
             disk_outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             disk_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
+            disk_admission: crate::DiskAdmission::Reused,
             drain_on_shutdown: Duration::ZERO,
             parked: HashMap::new(),
             memory_events: Vec::new(),
@@ -278,6 +285,7 @@ impl CompositeStore {
             maintenance_progress: 0,
             thinning: HashSet::new(),
             dram_only: HashSet::new(),
+            admission_held: HashSet::new(),
             dram_only_descendants: HashMap::new(),
             compacted_parent: HashMap::new(),
             compacted_order: VecDeque::new(),
@@ -547,6 +555,7 @@ impl CompositeStore {
                 .unwrap_or_default();
             for key in removed {
                 self.dram_only.remove(&key);
+                self.admission_held.remove(&key);
                 self.dram_only_descendants.remove(&key);
                 self.thinning.remove(&key);
             }
@@ -574,6 +583,7 @@ impl CompositeStore {
         let removed_keys = self.disk.remove_uncharged_batch(&keys).unwrap_or_default();
         for key in &removed_keys {
             self.dram_only.remove(key);
+            self.admission_held.remove(key);
             self.dram_only_descendants.remove(key);
         }
         self.remove_copies(&removed_keys);
@@ -704,6 +714,45 @@ impl CompositeStore {
         (fork, raw_bytes)
     }
 
+    /// Whether `DiskAdmission` admits a record under `parent` with reuse state
+    /// `reused` to NVMe write-back.
+    fn disk_admission_eligible(&self, parent: Option<PrefixKey>, reused: bool) -> bool {
+        if self.disk_admission == crate::DiskAdmission::Always || reused {
+            return true;
+        }
+        let mut cursor = parent;
+        while let Some(ancestor) = cursor {
+            let Some(node) = self.disk.index().node(&ancestor) else {
+                break;
+            };
+            if node.location.header.capture_role() == crate::CaptureRole::Endpoint {
+                return true;
+            }
+            cursor = node.parent;
+        }
+        false
+    }
+
+    /// Promote a `dram_only` record that was held by `DiskAdmission::Reused`
+    /// once cross-request reuse is observed, provided write-profitability holds.
+    fn promote_admission_held(&mut self, key: PrefixKey) {
+        if !self.admission_held.remove(&key) {
+            return;
+        }
+        self.memory.mark_ephemeral_unreused(&key, false);
+        let Some((parent, row, prefill_saved_ns)) = self
+            .disk
+            .index()
+            .node(&key)
+            .map(|n| (n.parent, n.row, n.prefill_saved_ns))
+        else {
+            return;
+        };
+        if self.spill_eligible_nvme(&key, parent, row, prefill_saved_ns).0 {
+            self.promote_dram_only(key);
+        }
+    }
+
     /// Promote a resident DRAM-only fork prefix into `parked` / `outbound` once
     /// page-deduplication across distinct child branches saves net NVMe write bytes.
     fn promote_dram_only(&mut self, key: PrefixKey) {
@@ -717,6 +766,7 @@ impl CompositeStore {
             .map(|n| (n.parent, n.bucket, n.tail_pages, n.row, n.prefill_saved_ns))
         else {
             self.dram_only.remove(&key);
+            self.admission_held.remove(&key);
             self.dram_only_descendants.remove(&key);
             return;
         };
@@ -724,6 +774,8 @@ impl CompositeStore {
             return;
         }
         self.dram_only.remove(&key);
+        self.admission_held.remove(&key);
+        self.memory.mark_ephemeral_unreused(&key, false);
         self.dram_only_descendants.remove(&key);
         self.memory.mark_volatile(&key);
         let pinned_parent = parent.filter(|p| self.disk.index_mut().pin(p).is_ok());
@@ -747,6 +799,7 @@ impl CompositeStore {
                 bucket,
                 tail_pages,
                 prefill_saved_ns,
+                reused: true,
                 parent_failed: false,
                 write: None,
             },
@@ -986,12 +1039,15 @@ impl CompositeStore {
                     voters.insert(rep);
                     let child_paths = voters.len() as u32;
                     self.dram_only_descendants.insert(ancestor, voters);
-                    if crate::store::fork_dedup_profitable(
-                        marginal_pages,
-                        child_paths,
-                        page_bytes,
-                        row_bytes,
-                    ) {
+                    let admitted_fork = self.admission_held.contains(&ancestor) && child_paths >= 2;
+                    if admitted_fork
+                        || crate::store::fork_dedup_profitable(
+                            marginal_pages,
+                            child_paths,
+                            page_bytes,
+                            row_bytes,
+                        )
+                    {
                         to_promote.push(ancestor);
                     }
                 }
@@ -1080,9 +1136,10 @@ impl CompositeStore {
             .node(&key)
             .map(|node| node.published_ancestors.clone())
             .unwrap_or_default();
-        let (eligible, _) =
+        let (profitable, _) =
             self.spill_eligible_nvme(&key, parent, row, outbound.prefill_saved_ns);
-        if !eligible {
+        let admitted = self.disk_admission_eligible(parent, outbound.reused);
+        if !profitable || !admitted {
             let indexed = match self.disk.reserve_capture(
                 key,
                 parent,
@@ -1124,8 +1181,17 @@ impl CompositeStore {
                     .layout()
                     .record_bytes_for(outbound.tail_pages as u64, row)
             });
-            self.stats.spill_skipped_unprofitable[0] += 1;
-            self.stats.spill_skipped_unprofitable_bytes[0] += skipped_write_bytes;
+            if !admitted {
+                self.admission_held.insert(key);
+                self.memory.mark_ephemeral_unreused(&key, true);
+            }
+            if !profitable {
+                self.stats.spill_skipped_unprofitable[0] += 1;
+                self.stats.spill_skipped_unprofitable_bytes[0] += skipped_write_bytes;
+            } else {
+                self.stats.spill_skipped_unadmitted += 1;
+                self.stats.spill_skipped_unadmitted_bytes += skipped_write_bytes;
+            }
             events.push(StoreEvent::Stored {
                 checkpoint,
                 key,
@@ -2181,6 +2247,9 @@ impl CompositeStore {
                     self.disk.index_mut().access(node);
                 }
                 self.disk.reused(key);
+                for node in &inbound.chain.nodes {
+                    self.promote_admission_held(*node);
+                }
                 self.stats.fetched += 1;
                 let tier = if inbound.used_disk {
                     crate::Tier::Nvme
@@ -2205,6 +2274,14 @@ impl HostStore for CompositeStore {
     fn reused(&mut self, key: PrefixKey) {
         self.memory.reused(key);
         self.disk.reused(key);
+    }
+
+    fn record_reuse_hit(&mut self, key: PrefixKey) {
+        self.reused(key);
+        if let Some(outbound) = self.outbound.get_mut(&key) {
+            outbound.reused = true;
+        }
+        self.promote_admission_held(key);
     }
 
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
@@ -2306,10 +2383,12 @@ impl HostStore for CompositeStore {
                 self.backfill_prefill_saved_ns(&key, checkpoint.prefill_saved_ns);
                 self.disk.index_mut().touch_ancestors(&key);
                 self.memory.reused(key);
+                self.promote_admission_held(key);
                 return Ok(StoreOutcome::Present);
             }
             if self.disk.remove_uncharged(&key)? {
                 self.dram_only.remove(&key);
+                self.admission_held.remove(&key);
                 self.dram_only_descendants.remove(&key);
                 self.remove_copy(key);
             } else {
@@ -2439,6 +2518,7 @@ impl HostStore for CompositeStore {
                 bucket: checkpoint.bucket,
                 tail_pages: tail.len(),
                 prefill_saved_ns: checkpoint.prefill_saved_ns,
+                reused: checkpoint.reused,
                 parent_failed: false,
                 write: None,
             },
@@ -3237,7 +3317,9 @@ mod tests {
             )),
         )
         .unwrap();
-        CompositeStore::new(memory, disk).unwrap()
+        let mut store = CompositeStore::new(memory, disk).unwrap();
+        store.disk_admission = crate::DiskAdmission::Always;
+        store
     }
 
     /// Fill a slot through its address. The pool's mapping is valid for its
@@ -3327,6 +3409,7 @@ mod tests {
                 bucket: checkpoint.bucket,
                 tail_pages: tail,
                 prefill_saved_ns: checkpoint.prefill_saved_ns,
+                reused: checkpoint.reused,
                 parent_failed: false,
                 write: None,
             },
@@ -4588,6 +4671,7 @@ mod tests {
                 bucket: child.bucket,
                 tail_pages: 10,
                 prefill_saved_ns: 0,
+                reused: false,
                 parent_failed: false,
                 write: None,
             },
@@ -4662,6 +4746,7 @@ mod tests {
                 bucket: child.bucket,
                 tail_pages: 10,
                 prefill_saved_ns: 0,
+                reused: false,
                 parent_failed: false,
                 write: None,
             },
@@ -7602,7 +7687,9 @@ mod tests {
                 )),
             )
             .unwrap();
-            CompositeStore::new(memory, disk).unwrap()
+            let mut store = CompositeStore::new(memory, disk).unwrap();
+            store.disk_admission = crate::DiskAdmission::Always;
+            store
         };
 
         let mut ids = Ids::new();
@@ -7755,6 +7842,7 @@ mod tests {
         )
         .unwrap();
         let mut store = CompositeStore::new(memory, disk).unwrap();
+        store.disk_admission = crate::DiskAdmission::Always;
 
         let mut ids = Ids::new();
         let c1 = checkpoint(
@@ -7887,7 +7975,9 @@ mod tests {
                 )),
             )
             .unwrap();
-            CompositeStore::new(memory, disk).unwrap()
+            let mut store = CompositeStore::new(memory, disk).unwrap();
+            store.disk_admission = crate::DiskAdmission::Always;
+            store
         };
 
         let mut ids = Ids::new();
@@ -8084,7 +8174,9 @@ mod tests {
                 )),
             )
             .unwrap();
-            CompositeStore::new(memory, disk).unwrap()
+            let mut store = CompositeStore::new(memory, disk).unwrap();
+            store.disk_admission = crate::DiskAdmission::Always;
+            store
         };
 
         let mut ids = Ids::new();
@@ -8783,6 +8875,7 @@ mod tests {
                 bucket: failed_cp.bucket,
                 tail_pages: 2,
                 prefill_saved_ns: 50_000_000,
+                reused: false,
                 parent_failed: false,
                 write: None,
             },
@@ -12808,6 +12901,174 @@ mod tests {
         assert_eq!(store.disk.retry_after, None);
         poll_until(&mut store, &mut Vec::new(), |s| s.stats().disk_records >= 1);
         store.close().unwrap();
+        drop(store);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn disk_admission_reused_filters_one_shot_nvme_writes_and_evicts_ephemeral_dram_first() {
+        let Some(directory) = test_directory("composite", "disk-admission-reused") else {
+            return;
+        };
+        let mut store = composite_with_intake(
+            &directory,
+            24,
+            4,
+            64 * PAGE_RECORD,
+            crate::disk::Faults::default(),
+            0,
+            None,
+        );
+        // Exercise the production default (`DiskAdmission::Reused`).
+        store.disk_admission = crate::DiskAdmission::Reused;
+        let mut ids = Ids::new();
+        let mut events = Vec::new();
+        let land = |store: &mut CompositeStore,
+                    cp: &PublishedCheckpoint,
+                    parent: Option<PrefixKey>,
+                    seed: u64,
+                    events: &mut Vec<StoreEvent>| {
+            let (_, bytes) = copy_landed(store, cp, parent, seed);
+            store.memory.mark_volatile(&cp.key);
+            events.clear();
+            store.memory_stored(cp.id, cp.key, Ok(bytes), events);
+            assert!(matches!(
+                events.as_slice(),
+                [StoreEvent::Stored { result: Ok(_), .. }]
+            ));
+        };
+
+        // 1. A fresh 0-hit Message root (shared system prompt candidate) lands in DRAM only,
+        //    is marked ephemeral_unreused, and does not spill to NVMe.
+        let h_sys = history(2 * PAGE_TOKENS);
+        let mut sys = checkpoint(
+            &mut ids,
+            &h_sys,
+            2 * PAGE_TOKENS,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        sys.capture_role = crate::CaptureRole::Message;
+        land(&mut store, &sys, None, 1, &mut events);
+        assert!(store.dram_only.contains(&sys.key));
+        assert!(store.admission_held.contains(&sys.key));
+        assert!(store.memory.record(&sys.key).unwrap().ephemeral_unreused);
+        assert_eq!(store.stats().disk_records, 0);
+        assert_eq!(store.stats().spill_skipped_unadmitted, 1);
+
+        // Completion recency refresh (`reused`) must NOT self-promote an admission-held record.
+        store.reused(sys.key);
+        assert!(store.admission_held.contains(&sys.key));
+
+        // 2. A cross-request admission hit (`record_reuse_hit`) promotes `sys` to NVMe.
+        store.record_reuse_hit(sys.key);
+        assert!(!store.admission_held.contains(&sys.key));
+        assert!(!store.dram_only.contains(&sys.key));
+        assert!(!store.memory.record(&sys.key).unwrap().ephemeral_unreused);
+        assert!(store.spill(sys.key).is_some());
+        poll_until(&mut store, &mut events, |s| s.stats().disk_records == 1);
+
+        // 3. A one-shot batch leaf extending the Message parent `sys` stays admission-held in DRAM
+        //    and is NOT flushed to NVMe even under shutdown drain.
+        let h_batch = history(3 * PAGE_TOKENS);
+        let batch_leaf = checkpoint(
+            &mut ids,
+            &h_batch,
+            3 * PAGE_TOKENS,
+            Some(2 * PAGE_TOKENS),
+            pages(0..3),
+            1,
+            StateSlotId(2),
+        );
+        land(&mut store, &batch_leaf, Some(sys.key), 2, &mut events);
+        assert!(store.admission_held.contains(&batch_leaf.key));
+        assert!(store.memory.record(&batch_leaf.key).unwrap().ephemeral_unreused);
+        assert_eq!(store.stats().disk_records, 1);
+        assert_eq!(store.stats().spill_skipped_unadmitted, 2);
+
+        // 4. An Endpoint already reused on GPU (`reused: true`) admits immediately to NVMe,
+        //    and a Turn-2 continuation whose parent is that Endpoint also admits immediately.
+        let mut h_t1 = PrefixHistory::new(IDENTITY);
+        let t1_tokens: Vec<u32> = (0..(2 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(77))
+            .collect();
+        h_t1.append(&t1_tokens, &[]).unwrap();
+        let mut t1 = checkpoint(
+            &mut ids,
+            &h_t1,
+            2 * PAGE_TOKENS,
+            None,
+            pages(10..12),
+            2,
+            StateSlotId(3),
+        );
+        t1.reused = true;
+        land(&mut store, &t1, None, 3, &mut events);
+        assert!(store.parked.contains_key(&t1.key));
+        assert!(store.spill(t1.key).is_some());
+        poll_until(&mut store, &mut events, |s| s.stats().disk_records == 2);
+
+        let mut t2_tokens = t1_tokens.clone();
+        t2_tokens.extend((0..PAGE_TOKENS as u32).map(|t| t.wrapping_add(9000)));
+        let mut h_t2 = PrefixHistory::new(IDENTITY);
+        h_t2.append(&t2_tokens, &[]).unwrap();
+        let t2 = checkpoint(
+            &mut ids,
+            &h_t2,
+            3 * PAGE_TOKENS,
+            Some(2 * PAGE_TOKENS),
+            pages(10..13),
+            1,
+            StateSlotId(4),
+        );
+        land(&mut store, &t2, Some(t1.key), 4, &mut events);
+        assert!(store.parked.contains_key(&t2.key));
+        assert!(!store.admission_held.contains(&t2.key));
+        assert!(store.spill(t2.key).is_some());
+        poll_until(&mut store, &mut events, |s| s.stats().disk_records == 3);
+
+        // 5. Under DRAM pressure, ephemeral_unreused `batch_leaf` (newer!) is reclaimed BEFORE
+        //    older warm durable `sys`.
+        assert!(store.memory.index().contains(&sys.key));
+        assert!(store.memory.index().contains(&batch_leaf.key));
+        let row_slots = store.memory.layout().row_slots();
+        let free = store
+            .memory
+            .pool()
+            .free_slots()
+            .saturating_sub(store.memory.pool().intake_slots());
+        // Size `big` so it exceeds `free` by 1 slot, requiring exactly one victim eviction.
+        let big_pages = free.saturating_sub(row_slots) + 1;
+        let mut h_big = PrefixHistory::new(IDENTITY);
+        let big_tokens: Vec<u32> = (0..(big_pages as u64 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(500))
+            .collect();
+        h_big.append(&big_tokens, &[]).unwrap();
+        let big = checkpoint(
+            &mut ids,
+            &h_big,
+            big_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(20..(20 + big_pages as u32)),
+            big_pages,
+            StateSlotId(5),
+        );
+        land(&mut store, &big, None, 5, &mut events);
+        assert!(
+            !store.memory.index().contains(&batch_leaf.key),
+            "ephemeral_unreused batch leaf must be evicted from DRAM ahead of warm durable `sys`"
+        );
+        assert!(
+            store.memory.index().contains(&sys.key),
+            "warm durable `sys` must remain in DRAM while ephemeral batch leaves are reclaimed first"
+        );
+
+        // 6. Shutdown drain does not flush un-admitted `big` to NVMe.
+        store.drain_on_shutdown = Duration::MAX;
+        store.close().unwrap();
+        assert_eq!(store.stats().disk_records, 3);
         drop(store);
         let _ = fs::remove_dir_all(&directory);
     }

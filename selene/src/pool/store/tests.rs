@@ -758,6 +758,7 @@ fn gpu_publications_are_announced_and_their_evictions_reported() {
         tail_pages: 6,
         slot: StateSlotId(1),
         prefill_saved_ns: 0,
+        reused: false,
     };
     assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
     assert_eq!(rig.copies(), [checkpoint.key]);
@@ -1613,6 +1614,7 @@ impl Rig {
             tail_pages: pages,
             slot: StateSlotId(1),
             prefill_saved_ns: 0,
+            reused: false,
         }
     }
 
@@ -2042,6 +2044,7 @@ fn pooled_store_forwards_gpu_evictions_and_loss_to_inner_store() {
         tail_pages: 2,
         slot: StateSlotId(1),
         prefill_saved_ns: 0,
+        reused: false,
     };
     rig.store.evicted(evicted, Some(&heir));
     rig.store.evictions_lost();

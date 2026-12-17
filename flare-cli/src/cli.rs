@@ -15,7 +15,8 @@ use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser, builder::Typ
 use flare_helios::{
     engram::Storage,
     offload::{
-        KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
+        DiskAdmission, KvCompression, PoolOptions, PrefixCacheOffload, parse_disk_admission,
+        parse_drain_on_shutdown, parse_max_age,
         parse_pool_address, parse_size,
     },
     runtime_core::{KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
@@ -1572,6 +1573,10 @@ pub struct ServingOptions {
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Prefix cache options")]
     pub prefix_cache_disk_limit: Option<u64>,
 
+    /// NVMe spill admission policy for two-tier DRAM+disk caches: reused or always [default: prefix_cache.disk_admission, else reused].
+    #[arg(long, value_name = "reused|always", value_parser = parse_disk_admission, help_heading = "Prefix cache options")]
+    pub prefix_cache_disk_admission: Option<DiskAdmission>,
+
     /// Drain DRAM to local disk or the pool at shutdown. Use 90s or 2m to limit the drain, or off to disable it [default: prefix_cache.drain_on_shutdown, else off].
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "on",
         value_name = "DURATION|on|off", value_parser = parse_drain_on_shutdown, help_heading = "Prefix cache options")]
@@ -1764,6 +1769,7 @@ impl Run {
                 prefix_cache_background_batch_bytes: None,
                 prefix_cache_disk: None,
                 prefix_cache_disk_limit: None,
+                prefix_cache_disk_admission: None,
                 prefix_cache_drain_on_shutdown: None,
                 prefix_cache_max_age: None,
                 prefix_cache_pool: None,
@@ -1911,6 +1917,9 @@ impl ServingOptions {
         if let Some(bytes) = self.prefix_cache_disk_limit {
             options.extend(["--prefix-cache-disk-limit".into(), bytes.to_string()]);
         }
+        if let Some(admission) = self.prefix_cache_disk_admission {
+            options.extend(["--prefix-cache-disk-admission".into(), admission.to_string()]);
+        }
         if let Some(timeout) = self.prefix_cache_drain_on_shutdown {
             let value = match timeout {
                 std::time::Duration::MAX => "on".into(),
@@ -1974,6 +1983,7 @@ impl ServingOptions {
                 memory_bytes: self.prefix_cache_memory,
                 disk: self.prefix_cache_disk.clone(),
                 disk_limit: self.prefix_cache_disk_limit,
+                disk_admission: self.prefix_cache_disk_admission.unwrap_or_default(),
                 drain_on_shutdown: self.prefix_cache_drain_on_shutdown.unwrap_or_default(),
                 max_age: self.prefix_cache_max_age.unwrap_or_default(),
                 pool: self.prefix_cache_pool.clone().map(|address| PoolOptions {
@@ -2550,6 +2560,7 @@ mod tests {
                 memory_bytes: Some(3 << 29),
                 disk: Some(PathBuf::from("prefixes")),
                 disk_limit: Some(0),
+                disk_admission: Default::default(),
                 drain_on_shutdown: std::time::Duration::ZERO,
                 max_age: std::time::Duration::ZERO,
                 pool: None,

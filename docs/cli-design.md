@@ -349,6 +349,7 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,
   `--prefix-cache-memory`, `--prefix-cache-background-batch-bytes` (`1M..=16M`,
   default `4M`), `--prefix-cache-disk`, `--prefix-cache-disk-limit`,
+  `--prefix-cache-disk-admission reused|always` (default `reused`),
   `--prefix-cache-max-age`, and `--prefix-cache-drain-on-shutdown[=VAL]` (bare
   means `on`; value requires `=`). `--prefix-cache-pool ADDRESS` accepts
   `unix:PATH`, `HOST:PORT`, or `tls:HOST:PORT` (bracketed IPv6);

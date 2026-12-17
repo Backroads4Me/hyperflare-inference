@@ -77,6 +77,9 @@ pub struct Location {
     pub memory: Option<Arc<Extent>>,
     pub disk: Option<Arc<DiskExtent>>,
     pub durable: bool,
+    /// Whether this record is admitted to NVMe write-back under `Config::disk_admission`.
+    /// When false, unpinned childless arena copies evict cleanly without writing to NVMe.
+    pub admitted_to_disk: bool,
     pub invalidated: bool,
     pub writing: bool,
     /// The disk job currently transforming these bytes, so a stale completion is ignored.
@@ -531,6 +534,8 @@ pub struct Metrics {
     pub gets_ok: u64,
     pub gets_error: u64,
     pub evictions: u64,
+    pub disk_admission_evicted: u64,
+    pub disk_admission_promoted: u64,
     pub expired: [u64; 2],
     pub compactions: u64,
     record_actions: HashMap<(CaptureRole, &'static str), (u64, u64)>,
@@ -839,6 +844,7 @@ impl Store {
                             memory: None,
                             disk: Some(extent),
                             durable: false,
+                            admitted_to_disk: true,
                             invalidated: false,
                             writing: false,
                             job: None,
@@ -1175,11 +1181,31 @@ impl Store {
         count
     }
 
-    fn reused(&mut self, id: NamespaceId, key: Key) {
+    fn touch_lru(&mut self, id: NamespaceId, key: Key) {
         self.clock += 1;
         let namespace = self.namespaces.get_mut(&id).unwrap();
         namespace.tree.access_at(&key, self.clock);
         namespace.tree.touch_ancestors(&key);
+    }
+
+    fn admit_to_disk(&mut self, id: NamespaceId, key: Key) {
+        let mut cursor = Some(key);
+        let namespace = self.namespaces.get_mut(&id).unwrap();
+        while let Some(current) = cursor {
+            let Some(node) = namespace.tree.node_mut(&current) else {
+                break;
+            };
+            if !node.location.admitted_to_disk {
+                node.location.admitted_to_disk = true;
+                self.metrics.disk_admission_promoted += 1;
+            }
+            cursor = node.parent;
+        }
+    }
+
+    fn reused(&mut self, id: NamespaceId, key: Key) {
+        self.touch_lru(id, key);
+        self.admit_to_disk(id, key);
     }
 
     pub fn snapshot(&self, id: NamespaceId) -> Option<Vec<EntryData>> {
@@ -1680,7 +1706,12 @@ impl Store {
             }
         }
         victims.sort_by_key(|&(id, key, ..)| {
-            (self.namespaces[&id].tree[&key].accessed(), key.consumed_tokens)
+            let node = &self.namespaces[&id].tree[&key];
+            (
+                u8::from(node.location.admitted_to_disk),
+                node.accessed(),
+                key.consumed_tokens,
+            )
         });
         victims
     }
@@ -1712,6 +1743,7 @@ impl Store {
         for _ in 0..idle {
             let Some((id, key)) = self.oldest(|id, node| {
                 node.location.memory.is_some()
+                    && node.location.admitted_to_disk
                     && !node.location.durable
                     && !self.writeback.contains(&(id, node.key))
                     && self.writable_ancestor(id, node.key, false).is_some()
@@ -2423,7 +2455,8 @@ impl Store {
     }
 
     /// Shared eligibility for reclaiming an arena extent. A rooted manager may
-    /// only drop records that have a disk copy; a rootless one may drop true
+    /// drop records that have a disk copy or un-admitted 0-hit leaves that are
+    /// held out of NVMe by `DiskAdmission::Reused`; a rootless one may drop true
     /// leaves outright.
     fn memory_evictable(
         node: &flare_selene::shared::index::Node<Location>,
@@ -2431,7 +2464,7 @@ impl Store {
     ) -> bool {
         node.location.memory.is_some()
             && if require_durable {
-                node.location.durable
+                node.location.durable || (!node.location.admitted_to_disk && node.children() == 0)
             } else {
                 node.children() == 0
             }
@@ -2466,8 +2499,12 @@ impl Store {
             self.release_arena(id, key);
             return true;
         }
+        let unadmitted = !node.location.admitted_to_disk;
         let removed = self.evict_accounted(id, key);
         self.metrics.evictions += removed;
+        if unadmitted {
+            self.metrics.disk_admission_evicted += removed;
+        }
         removed != 0
     }
 
@@ -3450,11 +3487,31 @@ impl Store {
             action.0 += 1;
             action.1 += record_bytes;
         }
+        let has_endpoint_ancestor = {
+            let tree = &self.namespaces[&id].tree;
+            let mut cursor = header.parent;
+            let mut found = false;
+            while let Some(ancestor) = cursor {
+                let Some(node) = tree.node(&ancestor) else {
+                    break;
+                };
+                if node.location.header.capture_role() == CaptureRole::Endpoint {
+                    found = true;
+                    break;
+                }
+                cursor = node.parent;
+            }
+            found
+        };
+        let admitted_to_disk = self.config.disk_admission == flare_selene::DiskAdmission::Always
+            || disk.is_some()
+            || has_endpoint_ancestor;
         let location = Location {
             header: header.clone(),
             memory,
             disk,
             durable: false,
+            admitted_to_disk,
             invalidated: false,
             writing: false,
             job: None,
@@ -3475,6 +3532,8 @@ impl Store {
                         .reparent_to_root(&key, header.tail_pages as usize);
                 }
                 let node = namespace.tree.node_mut(&key).unwrap();
+                let mut location = location;
+                location.admitted_to_disk |= node.location.admitted_to_disk;
                 let old = std::mem::replace(&mut node.location, location);
                 rescan = old.durable;
                 node.row = row;
@@ -3527,7 +3586,16 @@ impl Store {
                 }));
             }
         }
-        self.reused(id, key);
+        self.touch_lru(id, key);
+        if let Some(parent) = header.parent {
+            let parent_forked = self.namespaces[&id]
+                .tree
+                .node(&parent)
+                .is_some_and(|n| n.children() >= 2);
+            if admitted_to_disk || parent_forked {
+                self.admit_to_disk(id, parent);
+            }
+        }
         self.charged = self.charged.saturating_sub(reservation) + bytes;
         self.refresh_durability(id, (!rescan).then_some(key));
         let mut ancestor = header.parent;
@@ -5141,7 +5209,11 @@ impl Store {
                 if let Some(node) = ns
                     .tree
                     .node(key)
-                    .filter(|n| n.row && !self.has_dead_ancestor(id, *key))
+                    .filter(|n| {
+                        n.row
+                            && n.location.admitted_to_disk
+                            && !self.has_dead_ancestor(id, *key)
+                    })
                 {
                     let interior_endpoint = node.location.header.capture_role()
                         == CaptureRole::Endpoint
@@ -5162,7 +5234,11 @@ impl Store {
             for key in ns
                 .undurable
                 .iter()
-                .filter(|k| ns.tree.node(k).is_some_and(|n| n.row))
+                .filter(|k| {
+                    ns.tree
+                        .node(k)
+                        .is_some_and(|n| n.row && n.location.admitted_to_disk)
+                })
             {
                 let mut next = Some(*key);
                 while let Some(k) = next {
@@ -5294,6 +5370,14 @@ impl Store {
             ),
             ("put_coalesced_total", self.metrics.put_coalesced),
             ("evictions_total", self.metrics.evictions),
+            (
+                "disk_admission_evicted_total",
+                self.metrics.disk_admission_evicted,
+            ),
+            (
+                "disk_admission_promoted_total",
+                self.metrics.disk_admission_promoted,
+            ),
             ("compactions_total", self.metrics.compactions),
             ("nvme_bytes_total", self.metrics.nvme_bytes),
             ("nvme_read_bytes_total", self.metrics.nvme_read_bytes),
@@ -6539,6 +6623,7 @@ mod tests {
                 memory: None,
                 disk: Some(prior_disk),
                 durable: true,
+                admitted_to_disk: true,
                 invalidated: false,
                 writing: false,
                 job: None,
@@ -6695,6 +6780,7 @@ mod tests {
                     memory: Some(Arc::new(extent)),
                     disk: None,
                     durable: false,
+                    admitted_to_disk: true,
                     invalidated: false,
                     writing: false,
                     job: None,
@@ -7555,6 +7641,7 @@ mod tests {
                     memory: None,
                     disk: None,
                     durable: false,
+                    admitted_to_disk: true,
                     invalidated: false,
                     writing: false,
                     job: None,
@@ -7583,6 +7670,7 @@ mod tests {
                 memory: None,
                 disk: if on_disk { extent() } else { None },
                 durable: false,
+                admitted_to_disk: true,
                 invalidated: false,
                 writing: false,
                 job: None,
@@ -8363,6 +8451,7 @@ mod tests {
                     memory: Some(extent),
                     disk: None,
                     durable: false,
+                    admitted_to_disk: true,
                     invalidated: false,
                     writing: false,
                     job: None,
@@ -8412,6 +8501,7 @@ mod tests {
                 memory: None,
                 disk: Some(Arc::new(DiskExtent::new(base.join(format!("old-{}", key.digest[0]))))),
                 durable: false,
+                admitted_to_disk: true,
                 invalidated: false,
                 writing: false,
                 job: None,
@@ -8658,6 +8748,7 @@ mod tests {
                     memory: Some(extent),
                     disk: None,
                     durable: false,
+                    admitted_to_disk: true,
                     invalidated: false,
                     writing: false,
                     job: None,
@@ -8879,6 +8970,7 @@ mod tests {
                         memory: Some(extent),
                         disk: None,
                         durable: false,
+                        admitted_to_disk: true,
                         invalidated: false,
                         writing: false,
                         job: None,
@@ -10827,6 +10919,7 @@ mod tests {
             memory,
             disk: None,
             durable: false,
+            admitted_to_disk: true,
             invalidated: false,
             writing: false,
             job: None,
@@ -12817,5 +12910,68 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&shm_dir);
         let _ = fs::remove_file(&shm_lock);
+    }
+
+    #[test]
+    fn disk_admission_reused_prioritizes_unadmitted_arena_eviction_and_promotes_on_reuse() {
+        let mut store = RootTestStore::new("disk-admission-reused", 1 << 20);
+        let s = store.store.as_mut().unwrap();
+        s.config.disk_admission = flare_selene::DiskAdmission::Reused;
+        let value = descriptor();
+        let id = s.register_namespace(value.clone()).unwrap();
+
+        let key_durable = Key {
+            consumed_tokens: 64,
+            digest: [0x11; 16],
+        };
+        let key_batch = Key {
+            consumed_tokens: 64,
+            digest: [0x22; 16],
+        };
+        let h_durable = crate::record::new_header(&value, key_durable, None, [1; 16], 1).unwrap();
+        let h_batch = crate::record::new_header(&value, key_batch, None, [2; 16], 1).unwrap();
+        let ext_batch = Arc::new(s.memory.allocate(h_batch.length_with_row() as usize).unwrap());
+
+        // Insert older already-durable record on disk+RAM, then newer un-admitted 0-hit batch leaf.
+        insert_durable_node(
+            s,
+            id,
+            &value,
+            key_durable,
+            h_durable.length_with_row() as usize,
+            None,
+        );
+        let mut loc_batch = test_location(h_batch, Some(ext_batch), 4096);
+        loc_batch.durable = false;
+        loc_batch.admitted_to_disk = false;
+
+        s.namespaces
+            .get_mut(&id)
+            .unwrap()
+            .tree
+            .insert(key_batch, None, [2; 16], 1, true, true, loc_batch)
+            .unwrap();
+        s.touch_lru(id, key_batch);
+        s.refresh_durability(id, None);
+
+        // Un-admitted batch record is excluded from dirty writeback and shutdown flush,
+        // and ranks ahead of older durable records in clean_arena_victims().
+        assert!(s.shutdown_targets().iter().all(|q| q.is_empty()));
+        let victims = s.clean_arena_victims();
+        assert_eq!(victims.len(), 2);
+        assert_eq!(
+            victims[0].1, key_batch,
+            "un-admitted 0-hit batch leaf must evict ahead of warm durable record"
+        );
+        assert_eq!(victims[1].1, key_durable);
+
+        // A reuse hit (`Get` / duplicate `Put`) promotes key_batch to NVMe write-back eligibility.
+        s.reused(id, key_batch);
+        assert!(s.namespaces[&id].tree[&key_batch].location.admitted_to_disk);
+        assert_eq!(s.metrics.disk_admission_promoted, 1);
+        assert_eq!(
+            s.shutdown_targets().iter().map(VecDeque::len).sum::<usize>(),
+            1
+        );
     }
 }

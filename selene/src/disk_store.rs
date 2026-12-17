@@ -8627,6 +8627,7 @@ mod tests {
                                 MemoryStore::new_flat(IDENTITY, pool.clone(), memory_copies)
                                     .unwrap();
                             let mut store = CompositeStore::new(memory, disk).unwrap();
+                            store.disk_admission = crate::DiskAdmission::Always;
                             store.drain_on_shutdown = Duration::from_secs(5);
                             Box::new(store)
                         } else {

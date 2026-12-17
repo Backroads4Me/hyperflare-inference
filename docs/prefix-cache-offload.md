@@ -420,13 +420,29 @@ contiguous VMA before CUDA registration.
 
 - **Crash and `SIGKILL` durability.** Publication and GPU-to-RAM copies do not
   imply disk durability; only temp files renamed into place survive a crash or
-  `SIGKILL` (idle waiting does not flush RAM-only records). Records passing the
-  disk write-profitability gate reserve disk budget (or park with uncharged
-  metadata on reservation failure) and commit under pressure, enabled shutdown
-  drain, or protected recapture; records failing the gate stay uncharged unless
-  promoted by fork deduplication. When `prefill_saved_ns == 0` (cold unpriced
-  paths or scanned records after restart), the write-profitability gate fails
-  open until republished.
+  `SIGKILL` (idle waiting does not flush RAM-only records). Records passing both
+  the disk write-profitability gate and the NVMe disk admission filter reserve
+  disk budget (or park with uncharged metadata on reservation failure) and
+  commit under pressure, enabled shutdown drain, or protected recapture; records
+  failing either gate stay uncharged in DRAM (`dram_only`). When
+  `prefill_saved_ns == 0` (cold unpriced paths or scanned records after
+  restart), the write-profitability gate fails open until republished.
+- **NVMe disk admission filter (`--prefix-cache-disk-admission reused|always`,
+  `[prefix_cache] disk_admission`, `selene-manager --disk-admission`).** Defaults
+  to `reused` across two-tier DRAM+NVMe stores (`CompositeStore` and rooted
+  `selene-manager`; no-op in disk-only or rootless RAM-only configurations).
+  Under `reused`, a new record is admitted to NVMe write-back immediately only
+  when cross-request reuse has already been observed (`PublishedCheckpoint.reused`),
+  when it extends a completed `CaptureRole::Endpoint` ancestor (turn 2+ of a
+  multi-turn conversation, even across intermediate `Message` checkpoints), or
+  when it streams directly past DRAM. Un-reused
+  roots and leaves under `Message`/`Anchor` boundaries stay in DRAM as clean
+  ephemeral entries, are reclaimed ahead of warm durable DRAM copies under
+  memory pressure, are skipped on shutdown drain, and promote to NVMe
+  write-back on a cross-request admission hit (`record_reuse_hit`), DRAM/pool
+  restore (`fetch`/`Get`), duplicate publication (`Present`), or fork
+  deduplication. Setting `always` restores eager admission for every
+  profitable record.
 - **Shutdown drain (`--prefix-cache-drain-on-shutdown[=DURATION]`).** Off by
   default. Saves parked DRAM records to local disk (recent endpoints first after
   required ancestors) or to the pool when DRAM feeds the manager directly,

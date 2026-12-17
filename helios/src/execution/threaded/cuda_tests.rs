@@ -1707,6 +1707,7 @@ DONE:
                 tail_pages: 1,
                 slot: StateSlotId(1),
                 prefill_saved_ns: 0,
+                reused: false,
             };
             assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
             match wait_store_event(&mut store) {

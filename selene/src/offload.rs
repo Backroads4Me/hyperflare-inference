@@ -67,6 +67,42 @@ impl std::fmt::Display for KvCompression {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiskAdmission {
+    /// Hold new non-continuation records in DRAM until reused (admission hit,
+    /// host restore, duplicate publication, or fork deduplication) before
+    /// admitting them to NVMe write-back. Records whose parent is a completed
+    /// `CaptureRole::Endpoint` (multi-turn continuations) are admitted immediately.
+    #[default]
+    Reused,
+    /// Admit every record passing write-profitability directly to NVMe spill.
+    Always,
+}
+
+impl std::str::FromStr for DiskAdmission {
+    type Err = &'static str;
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "reused" => Ok(Self::Reused),
+            "always" => Ok(Self::Always),
+            _ => Err("expected reused or always"),
+        }
+    }
+}
+
+impl std::fmt::Display for DiskAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Reused => "reused",
+            Self::Always => "always",
+        })
+    }
+}
+
+pub fn parse_disk_admission(value: &str) -> std::result::Result<DiskAdmission, &'static str> {
+    value.parse()
+}
+
 /// Offload settings as the command line and configuration file supply them.
 /// `None` selects the default: no memory store and no disk store until the
 /// isolation measurements in `docs/prefix-cache-offload.md` enable derived
@@ -82,6 +118,8 @@ pub struct PrefixCacheOffload {
     pub disk: Option<PathBuf>,
     /// Bytes of record files kept on disk; zero selects no disk store.
     pub disk_limit: Option<u64>,
+    /// NVMe spill admission policy for two-tier DRAM+disk stores (`Reused` by default).
+    pub disk_admission: DiskAdmission,
     /// Zero disables shutdown persistence; MAX drains without a time limit.
     pub drain_on_shutdown: Duration,
     pub max_age: Duration,
@@ -409,6 +447,7 @@ pub struct Prepared {
     pub shard_packed: std::collections::HashMap<crate::PrefixKey, crate::shared::packed::ShardPacked>,
     pub(crate) pool_joined: bool,
     pub pool: Option<pool::PreparedPool>,
+    pub disk_admission: DiskAdmission,
     pub drain_on_shutdown: Duration,
     pub max_age: Duration,
     pub timings: PrepareTimings,
@@ -749,6 +788,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     let effective = PrefixCacheOffload {
         disk: directory.clone(),
         disk_limit: Some(disk_limit),
+        disk_admission: Default::default(),
         ..options.clone()
     };
     let sized_concurrency = if integrated { 1 } else { max_active };
@@ -860,6 +900,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     }
     Ok(Preparation::Store(Box::new(Prepared {
         inputs,
+        disk_admission: options.disk_admission,
         drain_on_shutdown: options.drain_on_shutdown,
         max_age: options.max_age,
         disk_budget,
@@ -908,6 +949,7 @@ fn free_space(path: &std::path::Path) -> Result<u64> {
 pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn HostStore>> {
     let Prepared {
         inputs: _,
+        disk_admission,
         drain_on_shutdown,
         max_age,
         disk_budget,
@@ -984,6 +1026,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
     let local: Option<Box<dyn crate::store::TierStore>> = match (memory, disk) {
         (Some(memory), Some(disk)) => {
             let mut store = composite::CompositeStore::new(memory, disk)?;
+            store.disk_admission = disk_admission;
             store.drain_on_shutdown = drain_on_shutdown;
             Some(Box::new(store))
         }

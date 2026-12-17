@@ -45,6 +45,7 @@ mod vocab;
 pub use copier::{CLOSE_TIMEOUT, Direction, Job, PageCopier, QUEUE_DEPTH, Reply, SharedCopier};
 pub use error::{Error, Result};
 pub use geometry::{CacheGeometry, Layout, Plane};
+pub use offload::DiskAdmission;
 pub use registrar::{HostRegistrar, Registration, SplitMapping};
 pub use store::{
     ExportChain, ExportId, ExportNode, ExportRefusal, HostHit, HostStore, INITIAL_MEMORY_RATE,

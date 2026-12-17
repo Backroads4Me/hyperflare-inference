@@ -1291,6 +1291,7 @@ mod tests {
             tail_pages: 1,
             slot: crate::StateSlotId(1),
             prefill_saved_ns: 5_000, // unprofitable: transfer ~4 us >= 2.5 us
+            reused: false,
         };
         let child_cp = crate::PublishedCheckpoint {
             capture_role: crate::CaptureRole::Endpoint,
@@ -1302,6 +1303,7 @@ mod tests {
             tail_pages: 2,
             slot: crate::StateSlotId(2),
             prefill_saved_ns: 50_000_000, // profitable
+            reused: false,
         };
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3286,6 +3288,7 @@ mod tests {
             tail_pages: 1,
             slot: crate::StateSlotId(1),
             prefill_saved_ns: 1_000_000, // 1 ms -> unprofitable at 1 MB/s (~12 ms transfer)
+            reused: false,
         };
         let child_cp = crate::PublishedCheckpoint {
             capture_role: crate::CaptureRole::Endpoint,
@@ -3297,6 +3300,7 @@ mod tests {
             tail_pages: 1,
             slot: crate::StateSlotId(2),
             prefill_saved_ns: 1_000_000_000, // 1 s -> profitable
+            reused: false,
         };
         let leaf_cp = crate::PublishedCheckpoint {
             capture_role: crate::CaptureRole::Endpoint,
@@ -3308,6 +3312,7 @@ mod tests {
             tail_pages: 1,
             slot: crate::StateSlotId(3),
             prefill_saved_ns: 1_000_000, // 1 ms -> unprofitable leaf
+            reused: false,
         };
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3473,6 +3478,7 @@ mod tests {
             tail_pages: 1,
             slot: crate::StateSlotId(1),
             prefill_saved_ns: 1_000_000, // unprofitable
+            reused: false,
         };
         let b_cp = crate::PublishedCheckpoint {
             capture_role: crate::CaptureRole::Endpoint,
@@ -3484,6 +3490,7 @@ mod tests {
             tail_pages: 1,
             slot: crate::StateSlotId(2),
             prefill_saved_ns: 1_000_000_000, // profitable
+            reused: false,
         };
         let c_cp = crate::PublishedCheckpoint {
             capture_role: crate::CaptureRole::Endpoint,
@@ -3495,6 +3502,7 @@ mod tests {
             tail_pages: 1,
             slot: crate::StateSlotId(3),
             prefill_saved_ns: 1_000_000_000, // profitable
+            reused: false,
         };
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3718,6 +3726,7 @@ mod tests {
                 tail_pages: 1,
                 slot: crate::StateSlotId(1),
                 prefill_saved_ns: 1_000_000, // unprofitable
+                reused: false,
             };
             let b_cp = crate::PublishedCheckpoint {
                 capture_role: crate::CaptureRole::Endpoint,
@@ -3729,6 +3738,7 @@ mod tests {
                 tail_pages: 1,
                 slot: crate::StateSlotId(2),
                 prefill_saved_ns: 1_000_000_000, // profitable
+                reused: false,
             };
 
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -3805,6 +3815,7 @@ mod tests {
                 tail_pages: 1,
                 slot: crate::StateSlotId(1),
                 prefill_saved_ns: 1_000_000, // unprofitable
+                reused: false,
             };
             let b_cp = crate::PublishedCheckpoint {
                 capture_role: crate::CaptureRole::Endpoint,
@@ -3816,6 +3827,7 @@ mod tests {
                 tail_pages: 1,
                 slot: crate::StateSlotId(2),
                 prefill_saved_ns: 1_000_000_000, // profitable
+                reused: false,
             };
 
             let deadline = Instant::now() + Duration::from_secs(5);

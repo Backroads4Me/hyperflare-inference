@@ -2208,6 +2208,7 @@ mod tests {
         )
         .unwrap();
         let mut store = CompositeStore::new(memory, disk).unwrap();
+        store.disk_admission = flare_selene::DiskAdmission::Always;
 
         let mut hist_a = TestHistory::new([0x7b; 32]);
         hist_a.append(&(1..=128u32).collect::<Vec<_>>(), &[]).unwrap();
