@@ -386,33 +386,13 @@ fn download_for_model_at(
                 )
                 .into());
             }
-            let source = if gpu_count == 0
-                && options.tensor_parallel.is_empty()
-                && options.auto_gpu_count.is_some_and(|n| n > 0)
-            {
-                crate::cache_support::select_bound_core_source_for_host(
-                    metadata,
-                    expected_envelope,
-                    &resolved.profiles,
-                    &[],
-                    options.auto_gpu_count.unwrap_or(0),
-                    options.rank,
-                )
-            } else {
-                let sizes = crate::cache_support::requested_tensor_parallel(
-                    &options.tensor_parallel,
-                    gpu_count,
-                )
-                .map_err(|error| error.to_string())?;
-                crate::cache_support::select_bound_core_source_with_rank(
-                    metadata,
-                    expected_envelope,
-                    &resolved.profiles,
-                    &sizes,
-                    options.rank,
-                )
-            }
-            .map_err(|error| error.to_string())?;
+            let source = select_bound_core_source_for_options(
+                metadata,
+                expected_envelope,
+                &resolved.profiles,
+                options,
+                gpu_count,
+            )?;
             let store = flare_helios::core::cache::Root::open(&model_root)?;
             store.check_ready_installed(&entry, &source)?;
             if select_default {
@@ -2577,6 +2557,41 @@ fn authenticated_source(
     source_envelope_and_sizes(&source)
 }
 
+fn select_bound_core_source_for_options(
+    metadata: flare_helios::core::reader::Metadata,
+    expected_envelope: [u8; 32],
+    publishers: &[flare_helios::runtime_core::Publisher],
+    options: &HubOptions,
+    gpu_count: usize,
+) -> Result<flare_helios::core::cache::CoreSource<'static>> {
+    if gpu_count == 0
+        && options.tensor_parallel.is_empty()
+        && options.auto_gpu_count.is_some_and(|n| n > 0)
+    {
+        crate::cache_support::select_bound_core_source_for_host(
+            metadata,
+            expected_envelope,
+            publishers,
+            &[],
+            options.auto_gpu_count.unwrap_or(0),
+            options.rank,
+        )
+        .map_err(|error| error.to_string().into())
+    } else {
+        let sizes =
+            crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
+                .map_err(|error| error.to_string())?;
+        crate::cache_support::select_bound_core_source_with_rank(
+            metadata,
+            expected_envelope,
+            publishers,
+            &sizes,
+            options.rank,
+        )
+        .map_err(|error| error.to_string().into())
+    }
+}
+
 fn select_source_for_options(
     metadata: flare_helios::core::reader::Metadata,
     publishers: &[flare_helios::runtime_core::Publisher],
@@ -3217,12 +3232,12 @@ fn warm_entry_for_commit(
             }) {
                 continue;
             }
-            let Ok(source) = crate::cache_support::select_bound_core_source_with_rank(
+            let Ok(source) = select_bound_core_source_for_options(
                 metadata,
                 expected_envelope,
                 &publishers,
-                &sizes,
-                options.rank,
+                options,
+                gpu_count,
             ) else {
                 continue;
             };
@@ -6921,6 +6936,38 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(origin.sizes, vec![2]);
+
+        // Repeat acquisition with the same `auto_gpu_count` must hit `warm_entry_for_commit`
+        // without re-downloading primary or companion files.
+        let mut warm_routes = core_routes(source_root, "sel/auto", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp4", "gb202-tp3"] {
+            warm_routes = warm_routes.document(
+                format!("/api/models/sel/auto/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (warm_endpoint, warm_worker, warm_log) = mock_hub_counted(warm_routes);
+        let warm_entry = download_with_token_at(
+            &warm_endpoint,
+            "sel/auto",
+            &options,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        warm_worker.join().unwrap();
+        assert_eq!(warm_entry.id(), entry.id());
+        let warm_seen = warm_log.lock().unwrap();
+        assert!(
+            warm_seen.files.is_empty(),
+            "warm multi-TP auto_gpu_count hit should not re-download core files: {:?}",
+            warm_seen.files
+        );
     }
 
     #[test]

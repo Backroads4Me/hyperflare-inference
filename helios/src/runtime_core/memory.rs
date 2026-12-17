@@ -967,6 +967,196 @@ pub(super) fn host_vmm_supported_for_cores(
         })
 }
 
+struct CollectedDevicePoolBounds {
+    align: u64,
+    per_rank: Vec<(u64, u64)>,
+}
+
+struct LocalDevicePools {
+    sizes: Vec<u64>,
+    alignments: Vec<u64>,
+    minimums: Vec<u64>,
+}
+
+enum DevicePoolFitError {
+    Insufficient {
+        pool_name: String,
+        min_pool: u64,
+        chosen: u64,
+    },
+    Fatal(crate::Error),
+}
+
+fn collect_device_pool_bounds(
+    cores: &[Core],
+    device_pool_names: &[String],
+) -> Result<Vec<CollectedDevicePoolBounds>> {
+    let mut per_pool_bounds = Vec::with_capacity(device_pool_names.len());
+    for pool_name in device_pool_names {
+        let mut pool_align = 0u64;
+        let mut per_rank = Vec::with_capacity(cores.len());
+        for core in cores {
+            let alloc = core
+                .allocations
+                .iter()
+                .find(|a| a.name == *pool_name)
+                .ok_or_else(|| invalid("rank lacks matching device pool allocation"))?;
+            let sizing = alloc.sizing.as_ref().unwrap();
+            let align = alloc.alignment as u64;
+            if pool_align == 0 {
+                pool_align = align;
+            } else if pool_align != align {
+                return Err(invalid("ranks disagree on device pool allocation alignment"));
+            }
+            let (min_pool, max_pool) = crate::core::schema::sizing_bounds_bytes(
+                sizing.unit_bytes,
+                sizing.minimum,
+                sizing.maximum,
+                align,
+            )
+            .ok_or_else(|| invalid("device pool extent overflow"))?;
+            per_rank.push((min_pool, max_pool));
+        }
+        per_pool_bounds.push(CollectedDevicePoolBounds {
+            align: pool_align,
+            per_rank,
+        });
+    }
+    Ok(per_pool_bounds)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_preferred_kv_reserve(
+    cores: &[Core],
+    available: &[u64],
+    min_pool_reserve: &[u64],
+    min_kv_reserve: &[u64],
+    active: u64,
+    width: u64,
+    page_tokens: u64,
+    logical_page_tokens: u64,
+    minimum_pages: u64,
+    ceiling: Option<PageLimit>,
+    preferred_tokens: Option<u64>,
+    capture_cost: impl Fn(usize, u64) -> Option<u64>,
+) -> Result<Vec<u64>> {
+    let Some(tokens) = preferred_tokens else {
+        return Ok(min_kv_reserve.to_vec());
+    };
+    let budgets: Vec<_> = available
+        .iter()
+        .zip(min_pool_reserve)
+        .map(|(avail, pools)| avail.saturating_sub(*pools))
+        .collect();
+    let maximum = tokens
+        .div_ceil(logical_page_tokens.max(1))
+        .min(ceiling.map_or(u64::MAX, |limit| limit.maximum))
+        .max(minimum_pages);
+    if budgets
+        .iter()
+        .zip(min_kv_reserve)
+        .all(|(avail, min)| avail >= min)
+    {
+        preferred_kv_reserve(
+            cores,
+            &budgets,
+            active,
+            width,
+            page_tokens,
+            PageLimit {
+                minimum: minimum_pages,
+                maximum,
+            },
+            capture_cost,
+        )
+    } else {
+        Ok(min_kv_reserve.to_vec())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn size_local_device_pools(
+    device_pool_names: &[String],
+    per_pool_bounds: &[CollectedDevicePoolBounds],
+    available: &[u64],
+    device_totals: &[u64],
+    min_kv_reserve: &[u64],
+    preferred_reserve: &[u64],
+    desired_l0_kv_reserve: Option<&[u64]>,
+    pinned_tokens_floor: Option<&[u64]>,
+    pool_vram_limit: Option<super::PoolMemoryLimit>,
+) -> std::result::Result<LocalDevicePools, DevicePoolFitError> {
+    let mut remaining_for_pools = available.to_vec();
+    let mut sizes = Vec::with_capacity(device_pool_names.len());
+    let mut alignments = Vec::with_capacity(device_pool_names.len());
+    let mut minimums = Vec::with_capacity(device_pool_names.len());
+    for (pool_idx, (pool_name, pool_bounds)) in
+        device_pool_names.iter().zip(per_pool_bounds).enumerate()
+    {
+        let mut local_min = u64::MAX;
+        let mut pool_min_bytes = 0u64;
+        for (idx, &(min_pool, max_pool)) in pool_bounds.per_rank.iter().enumerate() {
+            let later_min_pools: u64 =
+                per_pool_bounds[pool_idx + 1..]
+                    .iter()
+                    .try_fold(0u64, |acc, later| {
+                        acc.checked_add(later.per_rank[idx].0).ok_or_else(|| {
+                            DevicePoolFitError::Fatal(invalid(
+                                "minimum device pool footprint overflow",
+                            ))
+                        })
+                    })?;
+            pool_min_bytes = pool_min_bytes.max(min_pool);
+            let mut kv_target = preferred_reserve[idx].max(min_kv_reserve[idx]);
+            if let Some(desired_l0) = desired_l0_kv_reserve {
+                // Bound L0 KV reserve above `min_kv_reserve` to at most half of surplus VRAM
+                // so smaller discrete GPUs running pooled cores keep expert-cache capacity.
+                let surplus = remaining_for_pools[idx]
+                    .saturating_sub(min_pool.saturating_add(later_min_pools))
+                    .saturating_sub(min_kv_reserve[idx]);
+                let capped_l0 =
+                    desired_l0[idx].min(min_kv_reserve[idx].saturating_add(surplus / 2));
+                kv_target = kv_target.max(capped_l0);
+            }
+            if let Some(pinned) = pinned_tokens_floor {
+                kv_target = kv_target.max(pinned[idx]);
+            }
+            let total = device_totals.get(idx).copied().unwrap_or(available[idx]);
+            let chosen = size_device_pool_step(
+                remaining_for_pools[idx],
+                min_kv_reserve[idx],
+                kv_target,
+                later_min_pools,
+                total,
+                min_pool,
+                max_pool,
+                pool_bounds.align,
+                pool_vram_limit,
+            )
+            .map_err(|chosen| DevicePoolFitError::Insufficient {
+                pool_name: pool_name.clone(),
+                min_pool,
+                chosen,
+            })?;
+            local_min = local_min.min(chosen);
+        }
+        if local_min == u64::MAX {
+            local_min = 0;
+        }
+        for rem in &mut remaining_for_pools {
+            *rem = rem.saturating_sub(local_min);
+        }
+        sizes.push(local_min);
+        alignments.push(pool_bounds.align);
+        minimums.push(pool_min_bytes);
+    }
+    Ok(LocalDevicePools {
+        sizes,
+        alignments,
+        minimums,
+    })
+}
+
 /// Estimate post-pool per-rank device VRAM KV page capacity after unspilled `async_transfers`
 /// device reserves and `Capacity::DEVICE_POOL` growth (under `preferred_kv_tokens` and
 /// `pool_vram_limit`), so guarded `KvCacheExtend::Auto` and the discrete host-RAM waterfall
@@ -1054,98 +1244,44 @@ pub(super) fn estimate_post_pool_vram_kv_pages(
         }
     }
     if !device_pool_names.is_empty() {
-        let mut per_pool_bounds: Vec<(u64, Vec<(u64, u64)>)> =
-            Vec::with_capacity(device_pool_names.len());
-        for pool_name in &device_pool_names {
-            let mut pool_align = 0u64;
-            let mut bounds = Vec::with_capacity(cores.len());
-            for core in cores.iter() {
-                let Some(alloc) = core.allocations.iter().find(|a| a.name == *pool_name) else {
-                    return Ok(0);
-                };
-                let sizing = alloc.sizing.as_ref().unwrap();
-                let align = alloc.alignment as u64;
-                if pool_align == 0 {
-                    pool_align = align;
-                }
-                let (min_pool, max_pool) = crate::core::schema::sizing_bounds_bytes(
-                    sizing.unit_bytes,
-                    sizing.minimum,
-                    sizing.maximum,
-                    align,
-                )
-                .ok_or_else(|| invalid("device pool extent overflow"))?;
-                bounds.push((min_pool, max_pool));
-            }
-            per_pool_bounds.push((pool_align, bounds));
-        }
-        let preferred_tokens = preferred_kv_tokens(options, true);
-        let preferred_reserve = if let Some(tokens) = preferred_tokens {
-            let budgets: Vec<_> = est_avail
-                .iter()
-                .zip(&min_pool_reserve)
-                .map(|(avail, pools)| avail.saturating_sub(*pools))
-                .collect();
-            let maximum = tokens
-                .div_ceil(logical_page_tokens.max(1))
-                .min(ceiling.map_or(u64::MAX, |limit| limit.maximum))
-                .max(minimum_pages);
-            if budgets
-                .iter()
-                .zip(&min_kv_reserve)
-                .all(|(avail, min)| avail >= min)
-            {
-                preferred_kv_reserve(
-                    cores,
-                    &budgets,
-                    active,
-                    width,
-                    page_tokens,
-                    PageLimit {
-                        minimum: minimum_pages,
-                        maximum,
-                    },
-                    |_, _| Some(0),
-                )
-                .unwrap_or_else(|_| min_kv_reserve.clone())
-            } else {
-                min_kv_reserve.clone()
-            }
-        } else {
-            min_kv_reserve.clone()
+        let Ok(per_pool_bounds) = collect_device_pool_bounds(cores, &device_pool_names) else {
+            return Ok(0);
         };
-        let mut remaining_for_pools = est_avail.clone();
-        for (pool_idx, (pool_align, bounds)) in per_pool_bounds.iter().enumerate() {
-            let mut local_min = u64::MAX;
-            for (idx, &(min_pool, max_pool)) in bounds.iter().enumerate() {
-                let later_min_pools: u64 = per_pool_bounds[pool_idx + 1..]
-                    .iter()
-                    .fold(0u64, |acc, (_, later)| acc.saturating_add(later[idx].0));
-                let total = device_totals.get(idx).copied().unwrap_or(est_avail[idx]);
-                let Ok(chosen) = size_device_pool_step(
-                    remaining_for_pools[idx],
-                    min_kv_reserve[idx],
-                    preferred_reserve[idx].max(min_kv_reserve[idx]),
-                    later_min_pools,
-                    total,
-                    min_pool,
-                    max_pool,
-                    *pool_align,
-                    options.pool_vram_limit,
-                ) else {
-                    return Ok(0);
-                };
-                local_min = local_min.min(chosen);
-            }
-            if local_min == u64::MAX {
-                local_min = 0;
-            }
-            for rem in &mut remaining_for_pools {
-                *rem = rem.saturating_sub(local_min);
-            }
-            for avail in &mut est_avail {
-                *avail = avail.saturating_sub(local_min);
-            }
+        let preferred_tokens = preferred_kv_tokens(options, true);
+        let preferred_reserve = compute_preferred_kv_reserve(
+            cores,
+            &est_avail,
+            &min_pool_reserve,
+            &min_kv_reserve,
+            active,
+            width,
+            page_tokens,
+            logical_page_tokens,
+            minimum_pages,
+            ceiling,
+            preferred_tokens,
+            |_, _| Some(0),
+        )
+        .unwrap_or_else(|_| min_kv_reserve.clone());
+        let Ok(pools) = size_local_device_pools(
+            &device_pool_names,
+            &per_pool_bounds,
+            &est_avail,
+            device_totals,
+            &min_kv_reserve,
+            &preferred_reserve,
+            None,
+            None,
+            options.pool_vram_limit,
+        ) else {
+            return Ok(0);
+        };
+        let total_pools: u64 = pools
+            .sizes
+            .iter()
+            .fold(0u64, |acc, &pool| acc.saturating_add(pool));
+        for avail in &mut est_avail {
+            *avail = avail.saturating_sub(total_pools);
         }
     }
     Ok(
@@ -2068,7 +2204,6 @@ impl MinCacheRequirement {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn min_cache_requirement(
     mode: KvCacheLimit,
     integrated: bool,
@@ -2177,23 +2312,6 @@ impl EmbeddingHostMemory {
     }
 }
 
-/// Decide whether disk-backed Engram row-cache allocation should wait until
-/// after GPU cache and async-transfer allocations complete.
-///
-/// On unified-memory GPUs where CPU and GPU share one physical DRAM pool,
-/// pre-faulting an anonymous `RowCache` before `Allocate cache` (`cuMemAlloc`)
-/// lowers `MemFree` ahead of unswappable GPU allocations and exposes the cache
-/// to Linux direct-reclaim swap-out.
-#[cfg(test)]
-pub(super) fn should_defer_engram_row_cache(
-    has_tables: bool,
-    any_integrated: bool,
-    storage: crate::engram::Storage,
-    cache_bytes: u64,
-) -> bool {
-    has_tables && any_integrated && storage.uses_disk_cache() && cache_bytes != 0
-}
-
 /// Resolve the integrated-GPU `loaded` footprint and `future` reservation when
 /// `embedding` may defer part of its host allocation until after cache sizing.
 pub(super) fn integrated_cache_accounting(
@@ -2226,33 +2344,6 @@ impl EngramHostPlan {
             }
         }
     }
-}
-
-/// Compute total host memory required by Engram embedding tables on one host under `options`.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn plan_engram_host_memory(
-    has_tables: bool,
-    has_scale_planes: bool,
-    weight_bytes: u64,
-    scale_bytes: u64,
-    staging_bytes: u64,
-    prefetch_queue_bytes: u64,
-    integrated: bool,
-    options: &LoadOptions,
-) -> Result<EngramHostPlan> {
-    plan_engram_host_memory_with_budget(
-        has_tables,
-        has_scale_planes,
-        weight_bytes,
-        scale_bytes,
-        0,
-        staging_bytes,
-        prefetch_queue_bytes,
-        integrated,
-        None,
-        options,
-    )
 }
 
 /// Convert a policy-resolved [`super::policy::ResolvedEmbeddingPlan`] into a concrete
@@ -2391,12 +2482,25 @@ pub(super) fn refine_hybrid_engram_plan(
     } else {
         options.embedding_cache_bytes(true, integrated)
     };
+    let max_disk_row_cache_bytes = if storage == crate::engram::Storage::Hybrid
+        && options.embedding_table_storage.is_none()
+        && options.embedding_table_cache_bytes.is_none()
+    {
+        Some(if integrated {
+            super::policy::DEFAULT_UNIFIED_EMBEDDING_CACHE_CAP
+        } else {
+            super::policy::DEFAULT_DISCRETE_EMBEDDING_CACHE_CAP
+        })
+    } else {
+        None
+    };
     let planned = crate::engram::plan_groups_storage(
         engram_groups,
         engram_tokens,
         storage,
         loader_cache_budget,
         plan.resident_scales,
+        max_disk_row_cache_bytes,
     )?;
     if storage != crate::engram::Storage::Hybrid {
         return Ok((
@@ -2405,6 +2509,9 @@ pub(super) fn refine_hybrid_engram_plan(
             planned.total_tables,
             planned.group_plans,
         ));
+    }
+    if options.embedding_table_storage.is_none() && planned.resident_tables == 0 {
+        plan.storage = crate::engram::Storage::Disk;
     }
     let mut prefetch_queue_bytes = 0u64;
     if planned.cache_bytes != 0 && !options.no_embedding_table_prefetch {
@@ -2424,7 +2531,7 @@ pub(super) fn refine_hybrid_engram_plan(
     plan.cache_bytes = planned.cache_bytes;
     plan.prefetch_enabled = prefetch_enabled;
     plan.prefetch_queue_bytes = prefetch_queue_bytes;
-    plan.defer_row_cache = integrated && storage.uses_disk_cache() && planned.cache_bytes != 0;
+    plan.defer_row_cache = integrated && plan.storage.uses_disk_cache() && planned.cache_bytes != 0;
     plan.total_bytes = plan
         .resident_bytes
         .checked_add(plan.staging_bytes)
@@ -3856,37 +3963,7 @@ impl NativeModel {
         let mut agreed_pools = Vec::new();
         let mut device_pool_integrated_bytes = 0u64;
         if !device_pool_names.is_empty() {
-            let mut per_pool_bounds: Vec<(u64, Vec<(u64, u64)>)> =
-                Vec::with_capacity(device_pool_names.len());
-            for pool_name in &device_pool_names {
-                let mut pool_align = 0u64;
-                let mut bounds = Vec::with_capacity(cores.len());
-                for core in cores.iter() {
-                    let alloc = core
-                        .allocations
-                        .iter()
-                        .find(|a| a.name == *pool_name)
-                        .ok_or_else(|| invalid("rank lacks matching device pool allocation"))?;
-                    let sizing = alloc.sizing.as_ref().unwrap();
-                    let align = alloc.alignment as u64;
-                    if pool_align == 0 {
-                        pool_align = align;
-                    } else if pool_align != align {
-                        return Err(invalid(
-                            "ranks disagree on device pool allocation alignment",
-                        ));
-                    }
-                    let (min_pool, max_pool) = crate::core::schema::sizing_bounds_bytes(
-                        sizing.unit_bytes,
-                        sizing.minimum,
-                        sizing.maximum,
-                        align,
-                    )
-                    .ok_or_else(|| invalid("device pool extent overflow"))?;
-                    bounds.push((min_pool, max_pool));
-                }
-                per_pool_bounds.push((pool_align, bounds));
-            }
+            let per_pool_bounds = collect_device_pool_bounds(cores, &device_pool_names)?;
             let integrated_min = self
                 .ranks
                 .iter()
@@ -3894,43 +3971,20 @@ impl NativeModel {
                 .filter(|(rank, _)| rank.integrated)
                 .fold(0u64, |total, (_, &bytes)| total.saturating_add(bytes));
             let pool_host_free = capture_host_free(integrated_min)?;
-            let preferred_reserve = if let Some(tokens) = preferred_tokens {
-                let budgets: Vec<_> = available
-                    .iter()
-                    .zip(&min_pool_reserve)
-                    .map(|(avail, pools)| avail.saturating_sub(*pools))
-                    .collect();
-                let logical_page_tokens = contract.cache.page_tokens as u64;
-                let maximum = tokens
-                    .div_ceil(logical_page_tokens)
-                    .min(ceiling.map_or(u64::MAX, |limit| limit.maximum))
-                    .max(minimum_pages);
-                // Keep the normal mandatory-footprint error when even the pool minima cannot fit.
-                if budgets
-                    .iter()
-                    .zip(&min_kv_reserve)
-                    .all(|(avail, min)| avail >= min)
-                {
-                    preferred_kv_reserve(
-                        cores,
-                        &budgets,
-                        active as u64,
-                        width,
-                        page_tokens,
-                        PageLimit {
-                            minimum: minimum_pages,
-                            maximum,
-                        },
-                        |rank, pages| {
-                            capture_cost(self.ranks[rank].integrated, pages, pool_host_free)
-                        },
-                    )?
-                } else {
-                    min_kv_reserve.clone()
-                }
-            } else {
-                min_kv_reserve.clone()
-            };
+            let preferred_reserve = compute_preferred_kv_reserve(
+                cores,
+                &available,
+                &min_pool_reserve,
+                &min_kv_reserve,
+                active as u64,
+                width,
+                page_tokens,
+                contract.cache.page_tokens as u64,
+                minimum_pages,
+                ceiling,
+                preferred_tokens,
+                |rank, pages| capture_cost(self.ranks[rank].integrated, pages, pool_host_free),
+            )?;
             let pinned_tokens_floor = if zero_kv {
                 vec![0; cores.len()]
             } else {
@@ -3949,68 +4003,39 @@ impl NativeModel {
                     },
                 )?
             };
-            let mut remaining_for_pools = available.clone();
-            let mut local_pools = Vec::with_capacity(device_pool_names.len());
-            let mut pool_alignments = Vec::with_capacity(device_pool_names.len());
-            let mut pool_minimums = Vec::with_capacity(device_pool_names.len());
-            for (pool_idx, (pool_name, (pool_align, bounds))) in
-                device_pool_names.iter().zip(&per_pool_bounds).enumerate()
-            {
-                let mut local_min = u64::MAX;
-                let mut pool_min_bytes = 0u64;
-                for (idx, &(min_pool, max_pool)) in bounds.iter().enumerate() {
-                    let later_min_pools: u64 = per_pool_bounds[pool_idx + 1..]
-                        .iter()
-                        .try_fold(0u64, |acc, (_, later)| {
-                            acc.checked_add(later[idx].0)
-                                .ok_or_else(|| invalid("minimum device pool footprint overflow"))
-                        })?;
-                    pool_min_bytes = pool_min_bytes.max(min_pool);
-                    // Bound L0 KV reserve above `min_kv_reserve` to at most half of surplus VRAM
-                    // so smaller discrete GPUs running pooled cores keep expert-cache capacity.
-                    let surplus = remaining_for_pools[idx]
-                        .saturating_sub(min_pool.saturating_add(later_min_pools))
-                        .saturating_sub(min_kv_reserve[idx]);
-                    let capped_l0 = desired_l0_kv_reserve[idx]
-                        .min(min_kv_reserve[idx].saturating_add(surplus / 2));
-                    let kv_floor = capped_l0.max(min_kv_reserve[idx]);
-                    let chosen = match size_device_pool_step(
-                        remaining_for_pools[idx],
-                        min_kv_reserve[idx],
-                        preferred_reserve[idx]
-                            .max(kv_floor)
-                            .max(pinned_tokens_floor[idx]),
-                        later_min_pools,
-                        observations[idx].total,
-                        min_pool,
-                        max_pool,
-                        *pool_align,
-                        options.pool_vram_limit,
-                    ) {
-                        Ok(chosen) => chosen,
-                        Err(_) if can_decline_locally => {
-                            return Ok(CacheSizing::CandidateFits(false));
-                        }
-                        Err(chosen) => {
-                            return Err(invalid(format!(
-                                "device pool {pool_name} requires at least {} MiB, but only {} MiB are available",
-                                min_pool >> 20,
-                                chosen >> 20,
-                            )));
-                        }
-                    };
-                    local_min = local_min.min(chosen);
+            let device_totals: Vec<u64> = observations.iter().map(|obs| obs.total).collect();
+            let LocalDevicePools {
+                sizes: local_pools,
+                alignments: pool_alignments,
+                minimums: pool_minimums,
+            } = match size_local_device_pools(
+                &device_pool_names,
+                &per_pool_bounds,
+                &available,
+                &device_totals,
+                &min_kv_reserve,
+                &preferred_reserve,
+                Some(&desired_l0_kv_reserve),
+                Some(&pinned_tokens_floor),
+                options.pool_vram_limit,
+            ) {
+                Ok(pools) => pools,
+                Err(DevicePoolFitError::Insufficient { .. }) if can_decline_locally => {
+                    return Ok(CacheSizing::CandidateFits(false));
                 }
-                if local_min == u64::MAX {
-                    local_min = 0;
+                Err(DevicePoolFitError::Insufficient {
+                    pool_name,
+                    min_pool,
+                    chosen,
+                }) => {
+                    return Err(invalid(format!(
+                        "device pool {pool_name} requires at least {} MiB, but only {} MiB are available",
+                        min_pool >> 20,
+                        chosen >> 20,
+                    )));
                 }
-                for rem in &mut remaining_for_pools {
-                    *rem = rem.saturating_sub(local_min);
-                }
-                local_pools.push(local_min);
-                pool_alignments.push(*pool_align);
-                pool_minimums.push(pool_min_bytes);
-            }
+                Err(DevicePoolFitError::Fatal(err)) => return Err(err),
+            };
             agreed_pools = if probe {
                 local_pools.clone()
             } else {
@@ -6166,67 +6191,44 @@ SwapTotal:              0 kB
 
     #[test]
     fn deferred_engram_row_cache_policy_and_integrated_budget_equivalence() {
-        assert!(should_defer_engram_row_cache(
-            true,
-            true,
-            crate::engram::Storage::Disk,
-            22 << 30,
-        ));
-        assert!(!should_defer_engram_row_cache(
-            false,
-            true,
-            crate::engram::Storage::Disk,
-            22 << 30,
-        ));
-        assert!(!should_defer_engram_row_cache(
-            true,
-            false,
-            crate::engram::Storage::Disk,
-            22 << 30,
-        ));
-        assert!(!should_defer_engram_row_cache(
-            true,
-            true,
-            crate::engram::Storage::Ram,
-            22 << 30,
-        ));
-        assert!(!should_defer_engram_row_cache(
-            true,
-            true,
-            crate::engram::Storage::Disk,
-            0,
-        ));
-        assert!(should_defer_engram_row_cache(
-            true,
-            true,
-            crate::engram::Storage::Hybrid,
-            22 << 30,
-        ));
-        assert!(!should_defer_engram_row_cache(
-            true,
-            true,
-            crate::engram::Storage::Hybrid,
-            0,
-        ));
-        assert!(!should_defer_engram_row_cache(
-            true,
-            false,
-            crate::engram::Storage::Hybrid,
-            22 << 30,
-        ));
+        let defer = |has_tables, integrated, storage, cache_bytes| {
+            super::super::policy::resolve_auto_embedding_plan(
+                super::super::policy::EmbeddingProfile {
+                    has_tables,
+                    ..Default::default()
+                },
+                0,
+                integrated,
+                Some(storage),
+                Some(cache_bytes),
+                None,
+                false,
+            )
+            .defer_row_cache
+        };
+        assert!(defer(true, true, crate::engram::Storage::Disk, 22 << 30));
+        assert!(!defer(false, true, crate::engram::Storage::Disk, 22 << 30));
+        assert!(!defer(true, false, crate::engram::Storage::Disk, 22 << 30));
+        assert!(!defer(true, true, crate::engram::Storage::Ram, 22 << 30));
+        assert!(!defer(true, true, crate::engram::Storage::Disk, 0));
+        assert!(defer(true, true, crate::engram::Storage::Hybrid, 22 << 30));
+        assert!(!defer(true, true, crate::engram::Storage::Hybrid, 0));
+        assert!(!defer(true, false, crate::engram::Storage::Hybrid, 22 << 30));
 
         let mut options = LoadOptions::default();
         options.embedding_table_storage = Some(crate::engram::Storage::Disk);
         options.embedding_table_resident_scales = Some(true);
         options.embedding_table_cache_bytes = Some(22 << 30);
-        let plan = plan_engram_host_memory(
+        let plan = plan_engram_host_memory_with_budget(
             true,
             true,
             31 << 30,
             2 << 30,
+            0,
             128 << 20,
             16 << 20,
             true,
+            None,
             &options,
         )
         .unwrap();
@@ -6321,19 +6323,21 @@ SwapTotal:              0 kB
         assert!(opts.embedding_prefetch(1 << 30));
         assert!(!opts.embedding_prefetch(0));
 
-        // 2. plan_engram_host_memory caps unused cache & prefetch when all tables fit in budget.
+        // 2. plan_engram_host_memory_with_budget caps unused cache & prefetch when all tables fit.
         let mut fit_opts = LoadOptions::default();
         fit_opts.embedding_table_storage = Some(Storage::Hybrid);
         fit_opts.embedding_table_resident_scales = Some(true);
         fit_opts.embedding_table_cache_bytes = Some(24 << 30);
-        let all_fit = plan_engram_host_memory(
+        let all_fit = plan_engram_host_memory_with_budget(
             true,
             true,
             10 << 30,
             1 << 30,
+            0,
             64 << 20,
             8 << 20,
             true,
+            None,
             &fit_opts,
         )
         .unwrap();
@@ -6373,14 +6377,16 @@ SwapTotal:              0 kB
         p_opts.embedding_table_storage = Some(Storage::Hybrid);
         p_opts.embedding_table_resident_scales = Some(true);
         p_opts.embedding_table_cache_bytes = Some(150 << 20);
-        let base = plan_engram_host_memory(
+        let base = plan_engram_host_memory_with_budget(
             true,
             true,
             300 << 20,
             15 << 20,
+            0,
             4 << 20,
             2 * 64 * 8,
             true,
+            None,
             &p_opts,
         )
         .unwrap();
@@ -6398,14 +6404,16 @@ SwapTotal:              0 kB
         // Sub-minimum post-promotion leftover (1024 B over L1 weights) must clamp L14 to uncached
         // disk (`cache_bytes == 0`, `prefetch_enabled == false`, `prefetch_queue_bytes == 0`).
         p_opts.embedding_table_cache_bytes = Some((100 << 20) + 1024);
-        let base_tiny_left = plan_engram_host_memory(
+        let base_tiny_left = plan_engram_host_memory_with_budget(
             true,
             true,
             300 << 20,
             15 << 20,
+            0,
             4 << 20,
             2 * 64 * 8,
             true,
+            None,
             &p_opts,
         )
         .unwrap();
@@ -6429,14 +6437,16 @@ SwapTotal:              0 kB
         // Partial promotion with resident_scales=false: weight + scale count against budget.
         p_opts.embedding_table_resident_scales = Some(false);
         p_opts.embedding_table_cache_bytes = Some(102 << 20);
-        let base_no_rs = plan_engram_host_memory(
+        let base_no_rs = plan_engram_host_memory_with_budget(
             true,
             true,
             300 << 20,
             15 << 20,
+            0,
             4 << 20,
             2 * 64 * 8,
             true,
+            None,
             &p_opts,
         )
         .unwrap();
@@ -6456,14 +6466,16 @@ SwapTotal:              0 kB
         // ranks (200 MiB total, zero TP stragglers) and splits leftover 50 MiB across L14 shards.
         p_opts.embedding_table_resident_scales = Some(true);
         p_opts.embedding_table_cache_bytes = Some(250 << 20);
-        let base_2g_partial = plan_engram_host_memory(
+        let base_2g_partial = plan_engram_host_memory_with_budget(
             true,
             true,
             600 << 20,
             30 << 20,
+            0,
             8 << 20,
             4 * 64 * 8,
             true,
+            None,
             &p_opts,
         )
         .unwrap();
@@ -6482,14 +6494,16 @@ SwapTotal:              0 kB
 
         // All-promoted across 2 groups zeroes disk cache & prefetch.
         p_opts.embedding_table_cache_bytes = Some(700 << 20);
-        let base_2g = plan_engram_host_memory(
+        let base_2g = plan_engram_host_memory_with_budget(
             true,
             true,
             600 << 20,
             30 << 20,
+            0,
             8 << 20,
             4 * 64 * 8,
             true,
+            None,
             &p_opts,
         )
         .unwrap();
@@ -6503,7 +6517,7 @@ SwapTotal:              0 kB
 
         // Asymmetric multi-group case where aggregate budget == aggregate weights:
         // global atomic promotion strands zero surplus and agrees identically with
-        // `plan_engram_host_memory`'s `hybrid_all_fit` estimate.
+        // `plan_engram_host_memory_with_budget`'s `hybrid_all_fit` estimate.
         let small_group = (
             Index {
                 tables: vec![make_table(1, 100 << 20, 5 << 20)],
@@ -6518,14 +6532,16 @@ SwapTotal:              0 kB
         );
         p_opts.embedding_table_resident_scales = Some(true);
         p_opts.embedding_table_cache_bytes = Some(400 << 20);
-        let base_asym = plan_engram_host_memory(
+        let base_asym = plan_engram_host_memory_with_budget(
             true,
             true,
             400 << 20,
             20 << 20,
+            0,
             8 << 20,
             2 * 64 * 8,
             true,
+            None,
             &p_opts,
         )
         .unwrap();
@@ -6535,6 +6551,140 @@ SwapTotal:              0 kB
             refine_hybrid_engram_plan(base_asym, &asym_groups, &[64, 64], true, &p_opts).unwrap();
         assert_eq!((res_asym, tot_asym), (2, 2));
         assert_eq!(refined_asym, base_asym);
+
+        // 4. Auto-Hybrid caps leftover disk RowCache to default_cap (4 GiB discrete / 1 GiB
+        //    unified), computes logical-group promotion size across sharded TP groups, and
+        //    demotes to Disk if zero tables promote.
+        let gib = 1usize << 30;
+        let auto_group = (
+            Index {
+                tables: vec![
+                    make_table(1, 10 * gib, 128 << 20),
+                    make_table(14, 120 * gib, 512 << 20),
+                ],
+            },
+            vec![0usize],
+        );
+        let auto_opts = LoadOptions::default();
+        let smallest_disc = crate::engram::smallest_logical_table_promo_bytes(
+            std::slice::from_ref(&auto_group),
+            true,
+        )
+        .unwrap();
+        assert_eq!(smallest_disc, 10 << 30);
+        let base_disc = plan_engram_host_memory_with_budget(
+            true,
+            true,
+            130 << 30,
+            640 << 20,
+            smallest_disc,
+            64 << 20,
+            2 * 64 * 8,
+            false,
+            Some(100 << 30),
+            &auto_opts,
+        )
+        .unwrap();
+        assert_eq!(base_disc.storage, Storage::Hybrid);
+        let (ref_disc, res_disc, tot_disc, _) = refine_hybrid_engram_plan(
+            base_disc,
+            std::slice::from_ref(&auto_group),
+            &[64],
+            false,
+            &auto_opts,
+        )
+        .unwrap();
+        assert_eq!((res_disc, tot_disc), (1, 2));
+        assert_eq!(ref_disc.storage, Storage::Hybrid);
+        // Leftover ~89 GiB after promoting 10 GiB table must clamp to 4 GiB discrete RowCache cap.
+        assert_eq!(ref_disc.cache_bytes, 4 << 30);
+
+        // Unified memory auto-Hybrid: 20 GiB surplus, tables [15 GiB + 512 MiB scales, 25 GiB + 512 MiB].
+        let unified_group = (
+            Index {
+                tables: vec![
+                    make_table(1, 15 * gib, 512 << 20),
+                    make_table(14, 25 * gib, 512 << 20),
+                ],
+            },
+            vec![0usize],
+        );
+        let smallest_uni = crate::engram::smallest_logical_table_promo_bytes(
+            std::slice::from_ref(&unified_group),
+            false,
+        )
+        .unwrap();
+        assert_eq!(smallest_uni, (15 << 30) + (512 << 20));
+        let base_uni = plan_engram_host_memory_with_budget(
+            true,
+            true,
+            40 << 30,
+            1 << 30,
+            smallest_uni,
+            64 << 20,
+            2 * 64 * 8,
+            true,
+            Some(20 << 30),
+            &auto_opts,
+        )
+        .unwrap();
+        assert_eq!(base_uni.storage, Storage::Hybrid);
+        let (ref_uni, res_uni, _, _) = refine_hybrid_engram_plan(
+            base_uni,
+            std::slice::from_ref(&unified_group),
+            &[64],
+            true,
+            &auto_opts,
+        )
+        .unwrap();
+        assert_eq!(res_uni, 1);
+        assert_eq!(ref_uni.storage, Storage::Hybrid);
+        // Leftover ~4.4 GiB after promoting 15.5 GiB logical table clamps to 1 GiB unified cap.
+        assert_eq!(ref_uni.cache_bytes, 1 << 30);
+
+        // Sharded TP4 logical group: 4 shards x 2 GiB = 8 GiB logical table (not 2 GiB per shard).
+        let shard = (
+            Index {
+                tables: vec![make_table(1, 2 * gib, 128 << 20)],
+            },
+            vec![0usize],
+        );
+        let tp4_groups = vec![shard.clone(), shard.clone(), shard.clone(), shard];
+        assert_eq!(
+            crate::engram::smallest_logical_table_promo_bytes(&tp4_groups, true).unwrap(),
+            8 << 30
+        );
+        assert_eq!(
+            crate::engram::smallest_logical_table_promo_bytes(&tp4_groups, false).unwrap(),
+            (8 << 30) + (512 << 20)
+        );
+        // If auto-Hybrid is ever handed a budget below every logical table (e.g. 7 GiB < 8 GiB),
+        // refine_hybrid_engram_plan demotes to Disk and caps RowCache at 4 GiB.
+        let base_under = plan_engram_host_memory_with_budget(
+            true,
+            true,
+            8 << 30,
+            512 << 20,
+            2 << 30, // deliberately smaller than 8 GiB logical table to test demotion guard
+            64 << 20,
+            4 * 64 * 8,
+            false,
+            Some(7 << 30),
+            &auto_opts,
+        )
+        .unwrap();
+        assert_eq!(base_under.storage, Storage::Hybrid);
+        let (ref_under, res_under, _, _) = refine_hybrid_engram_plan(
+            base_under,
+            &tp4_groups,
+            &[64, 64, 64, 64],
+            false,
+            &auto_opts,
+        )
+        .unwrap();
+        assert_eq!(res_under, 0);
+        assert_eq!(ref_under.storage, Storage::Disk);
+        assert_eq!(ref_under.cache_bytes, 4 << 30);
     }
 
     #[test]

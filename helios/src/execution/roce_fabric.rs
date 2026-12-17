@@ -1421,14 +1421,16 @@ pub fn infer_shape(
     if world < 2 {
         return Ok(Shape::Mesh);
     }
-    let rails = serving_rails(endpoints).max(1);
+    if endpoints.iter().any(Vec::is_empty) {
+        return Err(failure("every rank needs at least one RoCE device"));
+    }
+    let rails = serving_rails(endpoints);
+    let planner = Planner::new(endpoints, rails, links)?;
     let mut reachable = vec![vec![false; world]; world];
-    if let Ok(planner) = Planner::new(endpoints, rails, links) {
-        for (u, row) in reachable.iter_mut().enumerate() {
-            for (v, cell) in row.iter_mut().enumerate() {
-                if u == v || planner.peer(u, v).is_ok() {
-                    *cell = true;
-                }
+    for (u, row) in reachable.iter_mut().enumerate() {
+        for (v, cell) in row.iter_mut().enumerate() {
+            if u == v || planner.peer(u, v).is_ok() {
+                *cell = true;
             }
         }
     }
@@ -3378,6 +3380,23 @@ mod tests {
         assert_eq!(
             infer_shape(&endpoints, Links::All, false, None).unwrap(),
             Shape::Ring
+        );
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn infer_shape_propagates_empty_rank_device_error() {
+        let ep = Endpoint {
+            name: "r0d0".into(),
+            ipv4: Some((Ipv4Addr::new(10, 0, 0, 1), 24)),
+            ..Endpoint::default()
+        };
+        let err = infer_shape(&[vec![ep], Vec::new()], Links::All, false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("every rank needs at least one RoCE device"),
+            "{err}"
         );
     }
 }

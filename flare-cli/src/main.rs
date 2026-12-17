@@ -568,6 +568,45 @@ fn resolve_core_gpus(
     }
 }
 
+fn placement_min_per_gpu_bytes(
+    caps: &flare_helios::runtime_core::DeploymentCapabilities,
+    load_options: &flare_helios::runtime_core::LoadOptions,
+    integrated: bool,
+    host_snap: flare_helios::runtime_core::MemorySnapshot,
+    fallback_fixed_bytes: u64,
+) -> u64 {
+    // Match `DeploymentCapabilities::check_feasibility`: when `--max-concurrency` is omitted,
+    // the loader fits automatic concurrency progressively against live memory, so placement
+    // requires only the single-request footprint unless the operator requested an explicit
+    // concurrency floor.
+    let placement_options = if load_options.max_concurrency.is_none() && caps.max_active > 1 {
+        flare_helios::runtime_core::LoadOptions {
+            max_concurrency: Some(1),
+            ..load_options.clone()
+        }
+    } else {
+        load_options.clone()
+    };
+    let total_fixed_mapped_host: u64 = caps
+        .ranks
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.fixed_mapped_host_bytes));
+    caps.ranks
+        .iter()
+        .try_fold(0u64, |acc, rank| {
+            caps.min_rank_device_bytes(
+                rank,
+                &placement_options,
+                integrated,
+                caps.ranks.len(),
+                total_fixed_mapped_host,
+                host_snap,
+            )
+            .map(|bytes| acc.max(bytes))
+        })
+        .unwrap_or(fallback_fixed_bytes)
+}
+
 fn configure_core_devices(
     args: &mut cli::Run,
     core: &flare_helios::runtime_core::AuthorizedCore,
@@ -589,27 +628,15 @@ fn configure_core_devices(
                             .filter(|g| g.architecture == caps.architecture)
                             .any(|g| g.integrated)
                     });
-                    let total_fixed_mapped_host: u64 = caps
-                        .ranks
-                        .iter()
-                        .fold(0u64, |acc, r| acc.saturating_add(r.fixed_mapped_host_bytes));
                     let host_snap =
                         flare_helios::runtime_core::host_ram_bytes().unwrap_or_default();
-                    let min_bytes = caps
-                        .ranks
-                        .iter()
-                        .try_fold(0u64, |acc, rank| {
-                            caps.min_rank_device_bytes(
-                                rank,
-                                &load_options,
-                                integrated,
-                                caps.ranks.len(),
-                                total_fixed_mapped_host,
-                                host_snap,
-                            )
-                            .map(|bytes| acc.max(bytes))
-                        })
-                        .unwrap_or(fallback_fixed_bytes);
+                    let min_bytes = placement_min_per_gpu_bytes(
+                        &caps,
+                        &load_options,
+                        integrated,
+                        host_snap,
+                        fallback_fixed_bytes,
+                    );
                     let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
                     (is_resident, min_bytes)
                 }
@@ -1447,5 +1474,132 @@ mod tests {
 
         // Without probed topology, fall back to 0..local_ranks.
         assert_eq!(super::resolve_core_gpus(None, None, None, 2).unwrap(), vec![0, 1]);
+    }
+
+    #[test]
+    fn placement_allows_automatic_concurrency_step_down_on_tight_gpu_and_enforces_explicit() {
+        use flare_helios::runtime_core::{
+            DeploymentCapabilities, EngramMemoryProfile, EngramRankBytes, KvPlaneBounds,
+            LoadOptions, MemorySnapshot, RankMemoryProfile,
+            policy::{DeploymentCandidate, GpuTopology, VisibleGpu},
+        };
+
+        let mib = 1u64 << 20;
+        let gib = 1u64 << 30;
+        // 54 GiB fixed weights, 16-slot max_active, 64-token pages @ 4 MiB/page:
+        // - 16-slot progressive KV floor = 2,048 pages = 8 GiB -> 62+ GiB > 60 GiB free
+        // - 1-slot KV floor = 128 pages = 512 MiB -> ~55 GiB <= 60 GiB free
+        let caps = DeploymentCapabilities {
+            index: 0,
+            deployment_id: "spark-tp1".into(),
+            hardware_identity: "gb10".into(),
+            architecture: [12, 1],
+            tensor_parallel: 1,
+            cluster_world: None,
+            has_device_pool: false,
+            has_async_transfers: false,
+            has_external_extents: false,
+            has_mapped_host_weights: false,
+            max_active: 16,
+            speculative_widths: Vec::new(),
+            max_draft_tokens: 0,
+            has_decode_graph: true,
+            spec_state_rows_per_request: 1,
+            plain_state_rows_per_request: 1,
+            spec_draft_page_offset: 0,
+            plain_draft_page_offset: 0,
+            max_sequence_tokens: 131_072,
+            page_tokens: 64,
+            logical_page_tokens: 64,
+            reserve_bytes: 0,
+            engram: EngramMemoryProfile::default(),
+            input_window_bytes: 0,
+            source_window_bytes: 0,
+            has_codec_layout: false,
+            has_gpu_codec_module: false,
+            ranks: vec![RankMemoryProfile {
+                rank: 0,
+                fixed_device_bytes: 54 * gib,
+                fixed_mapped_host_bytes: 0,
+                uses_tma: false,
+                device_pools: Vec::new(),
+                kv_planes: vec![KvPlaneBounds {
+                    name: "kv".into(),
+                    unit_bytes: 4 * mib,
+                    alignment: 2 * mib,
+                    maximum: 65_536,
+                    pin_in_device: false,
+                }],
+                state_row_name: String::new(),
+                state_row_unit_bytes: 0,
+                state_row_alignment: 0,
+                state_row_maximum: 0,
+                codec_fields: Vec::new(),
+                async_channels: Vec::new(),
+                has_external_extents: false,
+                engram: EngramRankBytes::default(),
+            }],
+        };
+        let host = MemorySnapshot {
+            free: 60 * gib,
+            total: 64 * gib,
+        };
+        let topo = GpuTopology {
+            gpus: vec![VisibleGpu {
+                ordinal: 0,
+                architecture: [12, 1],
+                platform: Some("gb10"),
+                integrated: true,
+                total_bytes: 64 * gib,
+                free_bytes: 60 * gib,
+            }],
+            nvlink_pairs: Vec::new(),
+        };
+
+        // Omitting `--max-concurrency` evaluates single-request minimum so loader step-down runs.
+        let auto_opts = LoadOptions::default();
+        let auto_min = super::placement_min_per_gpu_bytes(&caps, &auto_opts, true, host, 54 * gib);
+        assert!(auto_min < 60 * gib, "auto_min={auto_min}");
+        let auto_cand = DeploymentCandidate {
+            id: caps.deployment_id.clone(),
+            tensor_parallel: 1,
+            architecture: [12, 1],
+            resident: true,
+            min_per_gpu_bytes: auto_min,
+        };
+        assert_eq!(
+            super::resolve_core_gpus(Some(&topo), Some(auto_cand.clone()), None, 1).unwrap(),
+            vec![0]
+        );
+
+        // Explicit `--max-concurrency 16` requires the full 16-slot floor and fails closed.
+        let explicit_opts = LoadOptions {
+            max_concurrency: Some(16),
+            ..LoadOptions::default()
+        };
+        let explicit_min =
+            super::placement_min_per_gpu_bytes(&caps, &explicit_opts, true, host, 54 * gib);
+        assert!(explicit_min > 60 * gib, "explicit_min={explicit_min}");
+        let explicit_cand = DeploymentCandidate {
+            min_per_gpu_bytes: explicit_min,
+            ..auto_cand.clone()
+        };
+        let err = super::resolve_core_gpus(Some(&topo), Some(explicit_cand), None, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("busy"), "{err}");
+
+        // A genuinely occupied GPU below even the single-request footprint still fails closed.
+        let busy_topo = GpuTopology {
+            gpus: vec![VisibleGpu {
+                free_bytes: 40 * gib,
+                ..topo.gpus[0].clone()
+            }],
+            nvlink_pairs: Vec::new(),
+        };
+        let busy_err = super::resolve_core_gpus(Some(&busy_topo), Some(auto_cand), None, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(busy_err.contains("busy"), "{busy_err}");
     }
 }

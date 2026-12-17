@@ -7,9 +7,13 @@
 //! Pure, hardware-independent serving policy engine for zero-argument `flare run <CORE>`.
 //!
 //! Every decision in this module operates strictly on plain value types (probed hardware
-//! snapshots, core capabilities, fabric adjacency, and operator overrides) with zero CUDA,
+//! snapshots, deployment summaries, fabric adjacency, and operator overrides) with zero CUDA,
 //! NVML, filesystem, or network side effects. Runtime loaders (`helios`), the desktop library
-//! (`flare`), and the CLI (`flare-cli`) share this single source of truth.
+//! (`flare`), and the CLI (`flare-cli`) share this module for GPU subset/NVLink placement and
+//! fail-closed busy-GPU checks, Hub hardware/TP planning, KV sizing and host-RAM waterfalls,
+//! embedding tiering, sleep/wake semantics, RoCE shape inference, and Orbit targeting, while
+//! `deployment_select.rs` owns multi-deployment manifest capability and memory-feasibility
+//! selection.
 
 use crate::{
     engram::Storage,
@@ -739,7 +743,9 @@ pub fn resolve_auto_embedding_plan(
     };
 
     // 2. Hybrid if at least one complete logical table fits inside the budget.
-    let scale_budget = if !integrated && profile.has_scale_planes {
+    let hybrid_resident_scales =
+        profile.has_scale_planes && explicit_resident_scales.unwrap_or(!integrated);
+    let scale_budget = if hybrid_resident_scales {
         profile.scale_bytes
     } else {
         0
@@ -749,12 +755,10 @@ pub fn resolve_auto_embedding_plan(
     if profile.smallest_table_weight_bytes > 0
         && hybrid_usable >= profile.smallest_table_weight_bytes
     {
-        let resident_scales = profile.has_scale_planes
-            && explicit_resident_scales.unwrap_or(!integrated && budget_after_staging >= profile.scale_bytes.saturating_add(profile.smallest_table_weight_bytes));
         return ResolvedEmbeddingPlan {
             storage: Storage::Hybrid,
             cache_bytes: hybrid_usable,
-            resident_scales,
+            resident_scales: hybrid_resident_scales,
             prefetch_enabled: hybrid_usable != 0
                 && profile.has_prefetch_mailboxes
                 && !no_prefetch,
@@ -791,7 +795,8 @@ pub struct DiscreteHostMemoryRequest {
     pub host_ram_free: u64,
     pub host_ram_total: u64,
     /// Subtract Selene's scaled host OS/service reserve from `host_ram_free`.
-    /// Set `false` when the caller already applied host reserves (or `--pool-ram` opted out).
+    /// `model.rs` passes `true` for the OS-reserve-protected embedding pass, whereas `memory.rs`
+    /// passes `false` because `host_ram_free` there is already post-reserve.
     pub apply_host_reserve: bool,
     /// Optional Windows WDDM non-local pinned memory cap (`None` on Linux).
     pub wddm_non_local_budget: Option<u64>,
@@ -835,7 +840,8 @@ pub struct DiscreteHostMemoryPlan {
 
 /// Execute the deterministic discrete-GPU host-RAM waterfall:
 /// 0. Subtract fixed `MappedHost` and optional host OS reserve (bounded by WDDM non-local cap for pinned tiers).
-/// 1. Online KV extension (`auto` up to `kv_floor_pages` only when `vram_kv_pages < kv_floor_pages`;
+/// 1. Online KV extension (`auto` up to `kv_floor_pages` only when `vram_kv_pages < kv_floor_pages`,
+///    protecting up to 50% of pinned RAM for `HOST_POOL` when `HOST_POOL` is present;
 ///    `tokens` up to target tokens; `ram` splitting 50/50 ahead of `HOST_POOL` when `HOST_POOL` is
 ///    present and claiming remaining pinned RAM up to `kv_max_pages`).
 /// 2. `HOST_POOL` (`Execution.async_transfers`), bounded by remaining pinned budget.
@@ -900,15 +906,34 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
             (false, 0, req.vram_kv_pages, pinned_initial, async_consumed)
         }
         KvCacheExtend::Auto => {
-            let (active, kv_bytes, target_pages) =
-                if !req.host_vmm_supported || !req.has_spillable_kv {
-                    (false, 0, req.vram_kv_pages)
+            if !req.host_vmm_supported || !req.has_spillable_kv {
+                let async_consumed = req.async_host_pool_wanted_bytes.min(pinned_initial);
+                (false, 0, req.vram_kv_pages, pinned_initial, async_consumed)
+            } else {
+                let missing = max_extra_pages(req.kv_floor_pages);
+                if missing > 0 && req.async_host_pool_wanted_bytes > 0 {
+                    // Protect at least 50% of pinned host RAM for `HOST_POOL` on tight pooled
+                    // MoE hosts (matching `KvCacheExtend::Ram`), then let KV spill use any
+                    // remaining pinned RAM not consumed by `HOST_POOL` up to `kv_floor_pages`.
+                    let kv_share = (pinned_initial / 2)
+                        .min(missing.saturating_mul(bytes_per_page_total));
+                    let pool_budget = pinned_initial.saturating_sub(kv_share);
+                    let async_consumed = req.async_host_pool_wanted_bytes.min(pool_budget);
+                    let kv_budget = pinned_initial.saturating_sub(async_consumed);
+                    let (active, kv_bytes, target_pages) = spill_pages(missing, kv_budget);
+                    if active {
+                        (true, kv_bytes, target_pages, pool_budget, async_consumed)
+                    } else {
+                        let full_async = req.async_host_pool_wanted_bytes.min(pinned_initial);
+                        (false, 0, req.vram_kv_pages, pinned_initial, full_async)
+                    }
                 } else {
-                    spill_pages(max_extra_pages(req.kv_floor_pages), pinned_initial)
-                };
-            let pool_budget = pinned_initial.saturating_sub(kv_bytes);
-            let async_consumed = req.async_host_pool_wanted_bytes.min(pool_budget);
-            (active, kv_bytes, target_pages, pool_budget, async_consumed)
+                    let (active, kv_bytes, target_pages) = spill_pages(missing, pinned_initial);
+                    let pool_budget = pinned_initial.saturating_sub(kv_bytes);
+                    let async_consumed = req.async_host_pool_wanted_bytes.min(pool_budget);
+                    (active, kv_bytes, target_pages, pool_budget, async_consumed)
+                }
+            }
         }
         KvCacheExtend::Tokens(tokens) => {
             let (active, kv_bytes, target_pages) =
@@ -2360,5 +2385,101 @@ mod tests {
                 minimum_pages: 4 * (8_192 / 64),
             }
         );
+    }
+
+    #[test]
+    fn discrete_auto_kv_extend_preserves_half_host_pool_on_tight_pooled_hosts() {
+        // Tight WDDM/pinned budget (6 GiB), missing KV floor requires 8 GiB, HOST_POOL wants 24 GiB.
+        // Auto must protect 50% (3 GiB) for HOST_POOL rather than starving it to 0.
+        let tight = plan_discrete_host_memory(DiscreteHostMemoryRequest {
+            host_ram_free: 16 * GIB,
+            host_ram_total: 16 * GIB,
+            apply_host_reserve: false,
+            wddm_non_local_budget: Some(6 * GIB),
+            fixed_mapped_host: 0,
+            local_ranks: 1,
+            vram_kv_pages: 1_024,
+            kv_max_pages: 16_384,
+            page_width: 64,
+            kv_floor_pages: 3_072, // missing 2,048 pages * 4 MiB = 8 GiB > 6 GiB pinned
+            spillable_bytes_per_page_per_rank: 4 * MIB,
+            kv_extend_mode: KvCacheExtend::Auto,
+            host_vmm_supported: true,
+            has_spillable_kv: true,
+            async_host_pool_wanted_bytes: 24 * GIB,
+            embedding: EmbeddingProfile::default(),
+            explicit_embedding_storage: None,
+            explicit_embedding_cache_bytes: None,
+            explicit_resident_scales: None,
+            no_embedding_prefetch: false,
+        });
+        assert!(tight.kv_extend_active);
+        assert_eq!(tight.async_host_pool_budget_bytes, 3 * GIB);
+        assert_eq!(tight.kv_extend_host_bytes, 3 * GIB);
+        assert_eq!(tight.kv_extend_target_pages, 1_024 + (3 * GIB) / (4 * MIB));
+
+        // When HOST_POOL wants less than 50% (1 GiB), KV spill uses the remaining 5 GiB toward floor.
+        let small_pool = plan_discrete_host_memory(DiscreteHostMemoryRequest {
+            host_ram_free: 16 * GIB,
+            host_ram_total: 16 * GIB,
+            apply_host_reserve: false,
+            wddm_non_local_budget: Some(6 * GIB),
+            fixed_mapped_host: 0,
+            local_ranks: 1,
+            vram_kv_pages: 1_024,
+            kv_max_pages: 16_384,
+            page_width: 64,
+            kv_floor_pages: 3_072,
+            spillable_bytes_per_page_per_rank: 4 * MIB,
+            kv_extend_mode: KvCacheExtend::Auto,
+            host_vmm_supported: true,
+            has_spillable_kv: true,
+            async_host_pool_wanted_bytes: 1 * GIB,
+            embedding: EmbeddingProfile::default(),
+            explicit_embedding_storage: None,
+            explicit_embedding_cache_bytes: None,
+            explicit_resident_scales: None,
+            no_embedding_prefetch: false,
+        });
+        assert!(small_pool.kv_extend_active);
+        assert_eq!(small_pool.async_host_pool_budget_bytes, 3 * GIB);
+        assert_eq!(small_pool.kv_extend_host_bytes, 5 * GIB);
+    }
+
+    #[test]
+    fn auto_embedding_hybrid_respects_explicit_resident_scales_in_scale_budget() {
+        let profile = EmbeddingProfile {
+            has_tables: true,
+            has_scale_planes: true,
+            has_prefetch_mailboxes: true,
+            weight_bytes: 20 * GIB,
+            scale_bytes: 2 * GIB,
+            smallest_table_weight_bytes: 4 * GIB,
+            staging_and_queue_bytes: 0,
+        };
+
+        // Unified memory + explicit resident_scales = Some(true) with 5 GiB budget:
+        // deducting 2 GiB scale_bytes leaves 3 GiB < 4 GiB smallest table -> Disk (not over-budget Hybrid).
+        let unified_with_scales =
+            resolve_auto_embedding_plan(profile, 5 * GIB, true, None, None, Some(true), false);
+        assert_eq!(unified_with_scales.storage, Storage::Disk);
+        assert!(unified_with_scales.resident_scales);
+        assert_eq!(unified_with_scales.cache_bytes, 1 * GIB);
+
+        // Unified memory + explicit resident_scales = Some(true) with 7 GiB budget:
+        // deducting 2 GiB scale_bytes leaves 5 GiB >= 4 GiB -> Hybrid with cache_bytes == 5 GiB.
+        let unified_hybrid =
+            resolve_auto_embedding_plan(profile, 7 * GIB, true, None, None, Some(true), false);
+        assert_eq!(unified_hybrid.storage, Storage::Hybrid);
+        assert!(unified_hybrid.resident_scales);
+        assert_eq!(unified_hybrid.cache_bytes, 5 * GIB);
+
+        // Discrete memory + explicit resident_scales = Some(false) with 5 GiB budget:
+        // scale_budget is 0, so full 5 GiB >= 4 GiB -> Hybrid without resident scales.
+        let discrete_no_scales =
+            resolve_auto_embedding_plan(profile, 5 * GIB, false, None, None, Some(false), false);
+        assert_eq!(discrete_no_scales.storage, Storage::Hybrid);
+        assert!(!discrete_no_scales.resident_scales);
+        assert_eq!(discrete_no_scales.cache_bytes, 5 * GIB);
     }
 }

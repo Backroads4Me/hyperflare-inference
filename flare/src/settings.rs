@@ -186,7 +186,11 @@ impl Settings {
         let configuration = Configuration::load(selected, path.is_some())?;
         Self::resolve(configuration, &home, selected)
     }
-    fn resolve(configuration: Configuration, home: &Path, selected: &Path) -> Result<Self> {
+    pub(crate) fn resolve(
+        configuration: Configuration,
+        home: &Path,
+        selected: &Path,
+    ) -> Result<Self> {
         let port = configuration.server.port.map(|v| v.get()).unwrap_or(8000);
         let model_directory = configuration
             .core_cache(home)

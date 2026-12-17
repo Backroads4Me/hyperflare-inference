@@ -97,6 +97,25 @@ pub struct ProbedCapabilities {
     pub topology: Option<ProbedTopology>,
 }
 
+/// Overlay CUDA driver-reported `integrated` and memory snapshots onto a CUDA-ordered topology.
+fn overlay_device_capabilities(
+    topo: &mut flare_helios::runtime_core::policy::GpuTopology,
+    devices: &[DeviceCapability],
+) {
+    for gpu in &mut topo.gpus {
+        if let Ok(idx) = usize::try_from(gpu.ordinal)
+            && let Some(cap) = devices.get(idx)
+            && cap.architecture == gpu.architecture
+        {
+            gpu.integrated = cap.integrated;
+            if cap.integrated {
+                gpu.total_bytes = cap.memory.total;
+                gpu.free_bytes = cap.memory.free;
+            }
+        }
+    }
+}
+
 /// Probe pre-context device capabilities and host RAM in the current process.
 /// Intended for the hidden `device-capabilities` subprocess so neither NVML background threads nor
 /// early `cuInit(0)` driver state enter the parent launcher before `environment::configure`.
@@ -110,17 +129,7 @@ pub fn probe_capabilities(ordinals: &[i32]) -> ProbedCapabilities {
             .ok()
             .filter(|topo| !topo.gpus.is_empty())
             .map(|mut topo| {
-                // Overlay the CUDA driver's authoritative `CU_DEVICE_ATTRIBUTE_INTEGRATED`
-                // and memory snapshot from `visible_device_capabilities`.
-                for gpu in &mut topo.gpus {
-                    if let Some(cap) = devices.get(gpu.ordinal as usize) {
-                        gpu.integrated = cap.integrated;
-                        if cap.integrated {
-                            gpu.total_bytes = cap.memory.total;
-                            gpu.free_bytes = cap.memory.free;
-                        }
-                    }
-                }
+                overlay_device_capabilities(&mut topo, &devices);
                 ProbedTopology::from_policy(&topo)
             })
     } else {
@@ -347,5 +356,77 @@ mod tests {
             .to_string();
             assert!(timeout_err.contains("timed out"), "{timeout_err}");
         }
+    }
+
+    #[test]
+    fn overlay_device_capabilities_matches_cuda_fastest_first_order_and_guards_architecture() {
+        use flare_helios::runtime_core::policy::{GpuTopology, VisibleGpu};
+
+        // CUDA FASTEST_FIRST order: ordinal 0 is discrete SM12.0, ordinal 1 is integrated SM12.1.
+        let mut topo = GpuTopology {
+            gpus: vec![
+                VisibleGpu {
+                    ordinal: 0,
+                    architecture: [12, 0],
+                    platform: Some("gb202"),
+                    integrated: false,
+                    total_bytes: 32 << 30,
+                    free_bytes: 31 << 30,
+                },
+                VisibleGpu {
+                    ordinal: 1,
+                    architecture: [12, 1],
+                    platform: Some("gb10"),
+                    integrated: false,
+                    total_bytes: 0,
+                    free_bytes: 0,
+                },
+            ],
+            nvlink_pairs: Vec::new(),
+        };
+        let devices = vec![
+            DeviceCapability {
+                architecture: [12, 0],
+                integrated: false,
+                memory: MemorySnapshot {
+                    free: 31 << 30,
+                    total: 32 << 30,
+                },
+                multi_processor_count: Some(170),
+            },
+            DeviceCapability {
+                architecture: [12, 1],
+                integrated: true,
+                memory: MemorySnapshot {
+                    free: 112 << 30,
+                    total: 128 << 30,
+                },
+                multi_processor_count: Some(48),
+            },
+        ];
+        overlay_device_capabilities(&mut topo, &devices);
+        assert!(!topo.gpus[0].integrated);
+        assert_eq!(topo.gpus[0].total_bytes, 32 << 30);
+        assert!(topo.gpus[1].integrated);
+        assert_eq!(topo.gpus[1].total_bytes, 128 << 30);
+        assert_eq!(topo.gpus[1].free_bytes, 112 << 30);
+
+        // Even if a caller passes a mismatched device slice, architecture guard prevents stamping
+        // integrated/memory metadata onto the wrong GPU.
+        let swapped = vec![devices[1], devices[0]];
+        let mut mismatch = GpuTopology {
+            gpus: vec![VisibleGpu {
+                ordinal: 0,
+                architecture: [8, 6],
+                platform: None,
+                integrated: false,
+                total_bytes: 12 << 30,
+                free_bytes: 10 << 30,
+            }],
+            nvlink_pairs: Vec::new(),
+        };
+        overlay_device_capabilities(&mut mismatch, &swapped);
+        assert!(!mismatch.gpus[0].integrated);
+        assert_eq!(mismatch.gpus[0].total_bytes, 12 << 30);
     }
 }

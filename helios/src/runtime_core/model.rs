@@ -1302,12 +1302,12 @@ impl NativeModel {
                     .map(|rank| rank.memory_snapshot())
                     .collect::<Result<Vec<_>>>()?,
             };
-            let smallest_table_weight_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .filter_map(|table| table.planes.weights.resident_bytes().ok().map(|b| b as u64))
-                .min()
-                .unwrap_or(0);
+            let hybrid_resident_scales = has_scale_planes
+                && options
+                    .embedding_table_resident_scales
+                    .unwrap_or(!any_integrated);
+            let smallest_table_weight_bytes =
+                crate::engram::smallest_logical_table_promo_bytes(&engram, hybrid_resident_scales)?;
             let embedding_profile = super::policy::EmbeddingProfile {
                 has_tables: has_engram,
                 has_scale_planes,

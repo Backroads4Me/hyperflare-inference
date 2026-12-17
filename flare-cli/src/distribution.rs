@@ -313,6 +313,36 @@ fn root_on(
     Ok((core, membership))
 }
 
+fn resolve_distribution_shape(
+    records: &[Vec<u8>],
+    args: &Run,
+    requires_closed_ring_proxy: bool,
+    fallback_shape: crate::cluster::Shape,
+) -> Result<crate::cluster::Shape, Failure> {
+    let explicit_shape =
+        args.roce_ring || args.roce_chain || args.roce_proxy || args.roce_hairpin;
+    if explicit_shape || args.stage_only {
+        return Ok(fallback_shape);
+    }
+    let links = crate::cluster::Links::from_switch_only(args.serving.roce_switch_only);
+    let decoded: Result<Vec<_>, _> = records
+        .iter()
+        .map(|record| flare_helios::execution::roce_fabric::decode(record))
+        .collect();
+    match decoded {
+        Ok(all_eps) if all_eps.iter().all(|eps| !eps.is_empty()) => {
+            flare_helios::execution::roce_fabric::infer_shape(
+                &all_eps,
+                links,
+                requires_closed_ring_proxy,
+                None,
+            )
+            .map_err(|e| e.to_string().into())
+        }
+        _ => Ok(fallback_shape),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn root_on_with_shape(
     core: AuthorizedCore,
@@ -440,35 +470,16 @@ fn root_on_with_shape(
         let source = Source::start(files, specifications.clone(), streams)?;
         (Some(source), specifications)
     };
-    let explicit_shape =
-        args.roce_ring || args.roce_chain || args.roce_proxy || args.roce_hairpin;
-    let resolved_shape = if explicit_shape || args.stage_only {
-        effective_initial_shape(args, &core)
-    } else {
-        let links = crate::cluster::Links::from_switch_only(args.serving.roce_switch_only);
-        let decoded: Result<Vec<_>, _> = endpoints
-            .iter()
-            .map(|e| flare_helios::execution::roce_fabric::decode(&e.record))
-            .collect();
-        match decoded {
-            Ok(all_eps) if all_eps.iter().all(|eps| !eps.is_empty()) => {
-                flare_helios::execution::roce_fabric::infer_shape(
-                    &all_eps,
-                    links,
-                    runtime_core::core_requires_closed_ring_proxy(&core),
-                    None,
-                )
-                .unwrap_or_else(|_| effective_initial_shape(args, &core))
-            }
-            _ => effective_initial_shape(args, &core),
-        }
-    };
+    let endpoint_records: Vec<Vec<u8>> = endpoints.iter().map(|e| e.record.clone()).collect();
+    let resolved_shape = resolve_distribution_shape(
+        &endpoint_records,
+        args,
+        runtime_core::core_requires_closed_ring_proxy(&core),
+        effective_initial_shape(args, &core),
+    )?;
     let (plan_ring, plan_chain, _, plan_hairpin) = resolved_shape.to_flags();
     let topology = Topology::plan_shape(
-        &endpoints
-            .iter()
-            .map(|e| e.record.clone())
-            .collect::<Vec<_>>(),
+        &endpoint_records,
         &endpoints.iter().map(|e| e.port).collect::<Vec<_>>(),
         plan_ring,
         plan_chain,
@@ -4514,6 +4525,35 @@ mod tests {
             .unwrap()
             .expect("matching rank-0 slice must still resolve for rank 0");
         assert_eq!(resolved_r0.id(), entry.id());
+    }
+
+    #[test]
+    fn resolve_distribution_shape_propagates_rdma_infer_errors_instead_of_falling_back_to_mesh() {
+        // Two-rank fabric where each rank has 2 RDMA devices (serving_rails == 2), IPv4 reaches
+        // every peer on rail 0 (10.0.0.0/24), but rail 1 is on disjoint subnets so 2-rail RDMA
+        // planning fails. Distribution must fail fast rather than silently falling back to Mesh.
+        let r0 = b"r0d0 10.0.0.1/24 25g:4:4\nr0d1 10.0.1.1/24 25g:4:4\n".to_vec();
+        let r1 = b"r1d0 10.0.0.2/24 25g:4:4\nr1d1 10.0.2.2/24 25g:4:4\n".to_vec();
+        let args = crate::cli::Run::orbit_defaults();
+        let err = resolve_distribution_shape(
+            &[r0, r1],
+            &args,
+            false,
+            crate::cluster::Shape::Mesh,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.is_empty());
+
+        // Non-RDMA / empty records still use the fallback shape.
+        let fallback = resolve_distribution_shape(
+            &[Vec::new(), Vec::new()],
+            &args,
+            false,
+            crate::cluster::Shape::Mesh,
+        )
+        .unwrap();
+        assert_eq!(fallback, crate::cluster::Shape::Mesh);
     }
 
 }

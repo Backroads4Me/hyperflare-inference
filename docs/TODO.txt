@@ -179,12 +179,14 @@
     `--memory-limit`).
 
 [ ] Qualify automatic embedding-table tiering (`--embedding-table-storage auto`),
-    copy-engine background batch sizing, and RoCE ring/chain topology inference
-    across Linux discrete, Windows WDDM, DGX/RTX Spark unified memory, and
-    multi-host ring/chain hardware before removing the transitional hidden CLI
-    overrides (`--[no-]embedding-table-resident-scales`,
-    `--no-embedding-table-prefetch`, `--embedding-table-workers`,
-    `--prefix-cache-background-batch-bytes`).
+    copy-engine background batch sizing, adaptive MTP verification, and RoCE
+    ring/chain topology inference across Linux discrete, Windows WDDM, DGX/RTX
+    Spark unified memory, and multi-host ring/chain hardware before removing
+    the transitional hidden CLI overrides
+    (`--[no-]embedding-table-resident-scales`, `--no-embedding-table-prefetch`,
+    `--embedding-table-workers`, `--prefix-cache-background-batch-bytes`,
+    `--[no-]mtp-adaptive-verification`, `--roce-ring`, `--roce-chain`,
+    `--roce-proxy`, `--roce-hairpin`, `--roce-switch-only`).
 
 [ ] Qualify multi-host `--rank` + `--prefix-cache-pool` with
     `--lossless-kv-compression cpu|gpu` (both pool-only and combined with local
