@@ -184,3 +184,49 @@ def test_generic_image_and_delimited_args_protobuf_roundtrip(tmp_path):
     assert fc_decoded.tools.call_id_marker == "[CALL_ID]"
     assert fc_decoded.image_preparation == p.MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION
     assert fc_decoded.image_layout == p.ROW_BROKEN_IMAGE_LAYOUT
+
+
+def test_frontend_contract_delimited_args_validation_matches_helios():
+    base = dict(
+        assistant_marker="[/INST]",
+        message_end_markers=("</s>",),
+        prefix_boundary=None,
+    )
+    # Valid DELIMITED_ARGS_JSON without call_id_marker.
+    minimal = contract.frontend(
+        tools=p.DELIMITED_ARGS_JSON,
+        tool_open="[TOOL_CALLS]",
+        args_marker="[ARGS]",
+        reasoning_open="[THINK]",
+        reasoning_close="[/THINK]",
+        **base,
+    )
+    assert minimal["tools"]["open"] == "[TOOL_CALLS]"
+    assert minimal["tools"]["args_marker"] == "[ARGS]"
+    assert "call_id_marker" not in minimal["tools"]
+
+    invalid_cases = [
+        # DELIMITED_ARGS_JSON missing required markers or supplying tool_close.
+        dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[TOOL_CALLS]"),
+        dict(tools=p.DELIMITED_ARGS_JSON, args_marker="[ARGS]"),
+        dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[TOOL_CALLS]", args_marker="[ARGS]", tool_close="[/TOOL_CALLS]"),
+        # Colliding tool markers.
+        dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[X]", args_marker="[X]"),
+        dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[TOOL_CALLS]", args_marker="[ARGS]", call_id_marker="[TOOL_CALLS]"),
+        dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[TOOL_CALLS]", args_marker="[ARGS]", call_id_marker="[ARGS]"),
+        # Reasoning delimiters colliding with delimited-args tool markers.
+        dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[THINK]", args_marker="[ARGS]", reasoning_open="[THINK]", reasoning_close="[/THINK]"),
+        dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[TOOL_CALLS]", args_marker="[/THINK]", reasoning_open="[THINK]", reasoning_close="[/THINK]"),
+        dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[TOOL_CALLS]", args_marker="[ARGS]", call_id_marker="[THINK]", reasoning_open="[THINK]", reasoning_close="[/THINK]"),
+        # Empty or equal reasoning delimiters.
+        dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[TOOL_CALLS]", args_marker="[ARGS]", reasoning_open="", reasoning_close="[/THINK]"),
+        dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[TOOL_CALLS]", args_marker="[ARGS]", reasoning_open="[T]", reasoning_close="[T]"),
+        # Non-DELIMITED_ARGS_JSON tool kinds passing args_marker/call_id_marker or custom delimiters.
+        dict(tools=p.TAGGED_JSON, tool_open="<t>", tool_close="</t>", args_marker="<a>"),
+        dict(tools=p.TAGGED_JSON, tool_open="", tool_close=""),
+        dict(tools=p.QWEN_CODER, tool_open="[TOOL_CALLS]", args_marker="[ARGS]"),
+        dict(tools=p.QWEN_CODER, tool_open="<t>", tool_close="</t>"),
+    ]
+    for kwargs in invalid_cases:
+        with pytest.raises(ValueError):
+            contract.frontend(**base, **kwargs)

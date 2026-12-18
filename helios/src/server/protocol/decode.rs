@@ -3692,6 +3692,7 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
         std::fs::remove_dir_all(&root).unwrap();
 
         assert!(frontend.renders_json_schema());
+        assert!(frontend.renders_json_object_format());
 
         let tok = |s: &str| frontend.tokenizer().token_to_id(s).unwrap();
         let eos = tok("</s>");
@@ -3985,5 +3986,109 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
         assert_eq!(chat.rendered_prompt, responses.rendered_prompt);
         assert_eq!(chat.prompt.tokens, messages.prompt.tokens);
         assert_eq!(chat.prompt.tokens, responses.prompt.tokens);
+    }
+
+    #[test]
+    fn json_schema_only_template_retains_system_instruction_for_json_object() {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding};
+        use crate::grammar::GrammarCompiler;
+        use sha2::{Digest, Sha256};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-json-schema-only-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+
+        let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+        tokenizer
+            .add_special_tokens(["</s>"].map(|t| tokenizers::AddedToken::from(t, true)))
+            .unwrap();
+        let eos = tokenizer.token_to_id("</s>").unwrap();
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+
+        // Template renders `json_schema`, but ignores `response_format`.
+        let template = "{%- if json_schema is defined and json_schema is not none -%}<schema>{{ json_schema | tojson }}</schema>{%- endif -%}{%- for m in messages -%}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{%- mark -%}{%- endfor -%}<assistant>";
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::Jinja,
+            template_encoding: TemplateEncoding::Text,
+            eos_token_ids: vec![eos],
+            tokenizer: Default::default(),
+            image_placeholder_token_id: None,
+            image: None,
+        };
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", &tok_bytes),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", template.as_bytes())),
+            },
+            serde_json::Map::new(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(frontend.renders_json_schema());
+        assert!(!frontend.renders_json_object_format());
+
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.eos_token_ids = vec![eos];
+        config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        config.contract.input_vocabulary = config.contract.vocabulary;
+        config.contract.frontend.assistant_marker = "<assistant>".into();
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &[eos],
+            &[],
+        )
+        .unwrap();
+
+        let prepare = |body: Value| {
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+
+        let with_schema = prepare(json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "s", "schema": {"type": "object", "properties": {"k": {"type": "string"}}}}
+            }
+        }));
+        assert!(with_schema.rendered_prompt.contains("<schema>"));
+        assert!(!with_schema.rendered_prompt.contains("Return the final answer as a JSON value"));
+
+        let with_obj = prepare(json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "response_format": {"type": "json_object"}
+        }));
+        assert!(!with_obj.rendered_prompt.contains("<schema>"));
+        assert!(with_obj.rendered_prompt.contains("Return the final answer as a JSON value"));
+        assert!(with_obj.prompt.grammar.is_some());
     }
 }

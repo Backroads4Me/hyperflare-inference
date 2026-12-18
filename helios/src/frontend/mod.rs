@@ -1085,6 +1085,12 @@ fn encode_with_budget(
     Ok((ids, offsets))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct JsonTemplateSupport {
+    json_schema: bool,
+    json_object: bool,
+}
+
 pub struct Frontend {
     prompt_encoder: PromptEncoder,
     image_placeholder_token_id: Option<u32>,
@@ -1108,7 +1114,7 @@ pub struct Frontend {
     effort_levels: std::sync::OnceLock<Vec<String>>,
     vocabulary_bytes: std::sync::OnceLock<Result<vocabulary::VocabularyBytes>>,
     inline_system_messages: std::sync::OnceLock<bool>,
-    renders_json_schema: std::sync::OnceLock<bool>,
+    json_template_support: std::sync::OnceLock<JsonTemplateSupport>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
 }
@@ -1223,30 +1229,63 @@ impl Frontend {
         self.defaults.get(name)
     }
 
-    /// Whether a Jinja chat template natively renders a `json_schema` template variable.
-    pub fn renders_json_schema(&self) -> bool {
+    fn json_template_support(&self) -> JsonTemplateSupport {
         if self.prompt_encoder != PromptEncoder::Jinja {
-            return false;
+            return JsonTemplateSupport {
+                json_schema: false,
+                json_object: false,
+            };
         }
-        *self.renders_json_schema.get_or_init(|| {
-            let marker = "FLARE_JSON_SCHEMA_PROBE";
-            let mut context = self.defaults.clone();
-            context.insert(
+        *self.json_template_support.get_or_init(|| {
+            let template = self.template.as_ref().unwrap();
+            let mut base_context = self.defaults.clone();
+            base_context.insert(
                 "messages".into(),
                 serde_json::json!([{"role":"user","content":"Hello"}]),
             );
-            context.insert("add_generation_prompt".into(), false.into());
-            context.insert("continue_final_message".into(), false.into());
-            context.insert(
+            base_context.insert("add_generation_prompt".into(), false.into());
+            base_context.insert("continue_final_message".into(), false.into());
+
+            let marker = "FLARE_JSON_SCHEMA_PROBE";
+            let mut schema_context = base_context.clone();
+            schema_context.insert(
                 "json_schema".into(),
                 serde_json::json!({"type":"object","properties":{marker:{"type":"string"}}}),
             );
-            self.template
-                .as_ref()
-                .unwrap()
-                .render(&context, &[])
-                .is_ok_and(|rendered| rendered.text.contains(marker))
+            let json_schema = template
+                .render(&schema_context, &[])
+                .is_ok_and(|rendered| rendered.text.contains(marker));
+
+            let mut obj_context = base_context.clone();
+            obj_context.insert("response_format".into(), "json_object".into());
+            let mut json_object = false;
+            // Bracket the probe with baseline renders so a second-boundary tick in templates
+            // calling `strftime_now` cannot produce a false positive or false negative.
+            for _ in 0..2 {
+                let before = template.render(&base_context, &[]).ok().map(|r| r.text);
+                let with_obj = template.render(&obj_context, &[]).ok().map(|r| r.text);
+                let after = template.render(&base_context, &[]).ok().map(|r| r.text);
+                if before.is_some() && before == after {
+                    json_object = with_obj.is_some() && with_obj != before;
+                    break;
+                }
+            }
+
+            JsonTemplateSupport {
+                json_schema,
+                json_object,
+            }
         })
+    }
+
+    /// Whether a Jinja chat template natively renders a `json_schema` template variable.
+    pub fn renders_json_schema(&self) -> bool {
+        self.json_template_support().json_schema
+    }
+
+    /// Whether a Jinja chat template natively reacts to `response_format = "json_object"`.
+    pub fn renders_json_object_format(&self) -> bool {
+        self.json_template_support().json_object
     }
 
     pub fn normalize_inline_system_messages(&self, messages: &mut [Json]) -> Result<()> {
@@ -1504,7 +1543,7 @@ impl Frontend {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
-            renders_json_schema: Default::default(),
+            json_template_support: Default::default(),
             tokenizer,
             straddle_half,
             ordinary_tokenizer,
@@ -2811,7 +2850,7 @@ mod tests {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
-            renders_json_schema: Default::default(),
+            json_template_support: Default::default(),
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
         }
@@ -2916,7 +2955,7 @@ mod tests {
                 vocabulary_bytes: Default::default(),
                 effort_levels: Default::default(),
                 inline_system_messages: Default::default(),
-                renders_json_schema: Default::default(),
+                json_template_support: Default::default(),
                 defaults: Map::new(),
                 encode_threads: EncodeThreadBudget::new(1),
             };
@@ -2971,7 +3010,7 @@ mod tests {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
-            renders_json_schema: Default::default(),
+            json_template_support: Default::default(),
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
             controls: Default::default(),
             spelled_image_placeholder: None,

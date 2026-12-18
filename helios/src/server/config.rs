@@ -815,6 +815,11 @@ pub(crate) fn validate_loaded_image_processor(
             );
         }
     }
+    if row_broken && processor.row_broken_spatial_merge_size().is_none() {
+        return Err(
+            "row-broken image layout requires a max-side patch-merge image processor".into(),
+        );
+    }
     let vision = &model.contract.vision;
     let width = processor.patch_features();
     if bracketed {
@@ -826,11 +831,7 @@ pub(crate) fn validate_loaded_image_processor(
             .into());
         }
     } else if row_broken {
-        let expected = if vision.patch_features != 0 {
-            vision.patch_features
-        } else {
-            3 * 14 * 14
-        };
+        let expected = vision.row_broken_patch_features();
         if width != expected {
             return Err(format!(
                 "row-broken image layout patch width ({expected}) differs from image processor ({width})"
@@ -867,10 +868,21 @@ pub(crate) fn validate_loaded_image_processor(
             "graphs binding image context require declared frontend.image_tokens.span".into(),
         );
     }
-    if bracketed && let (Some(span), Some(max_tokens)) = (span, processor.max_image_tokens()) {
-        let max_envelope = max_tokens
-            .checked_add(2)
-            .ok_or("maximum image envelope overflows")?;
+    let max_envelope = if bracketed {
+        processor
+            .max_image_tokens()
+            .map(|max_tokens| {
+                max_tokens
+                    .checked_add(2)
+                    .ok_or("maximum image envelope overflows")
+            })
+            .transpose()?
+    } else if row_broken {
+        processor.max_row_broken_tokens()?
+    } else {
+        None
+    };
+    if let (Some(span), Some(max_envelope)) = (span, max_envelope) {
         if model.limits.prefill_chunk_size > 0 && max_envelope > model.limits.prefill_chunk_size {
             return Err(format!(
                 "maximum image envelope ({max_envelope} tokens) exceeds prefill_chunk_size ({})",
@@ -2070,10 +2082,15 @@ mod tests {
         let brk_id = frontend.tokenizer().token_to_id("[IMG_BREAK]").unwrap();
         let end_id = frontend.tokenizer().token_to_id("[IMG_END]").unwrap();
 
-        let make_model = |patch_features: usize, patches_per_feature: usize, end_tok: u32| {
+        let make_model = |patch_features: usize,
+                          patches_per_feature: usize,
+                          end_tok: u32,
+                          prefill_chunk_size: usize,
+                          span_max: usize| {
             let mut model = crate::frontend::test_support::model_config(
                 crate::model::testing::metadata(),
             );
+            model.limits.prefill_chunk_size = prefill_chunk_size;
             model.contract.vision = VisionCapabilities {
                 feature_slots: 1,
                 features_per_request: 3025,
@@ -2089,7 +2106,7 @@ mod tests {
                 span: Some(ImageSpan {
                     start_token: img_id,
                     end_token: end_tok,
-                    max_tokens: 3080,
+                    max_tokens: span_max,
                     interior_tokens: vec![brk_id],
                     unscoped_tokens: vec![],
                 }),
@@ -2120,22 +2137,50 @@ mod tests {
         };
 
         let mut proc = load_proc();
-        assert!(validate_loaded_image_processor(&make_model(588, 4, end_id), &mut proc, Some(&frontend)).is_ok());
-        assert!(validate_loaded_image_processor(&make_model(0, 4, end_id), &mut proc, Some(&frontend)).is_ok());
+        assert!(validate_loaded_image_processor(&make_model(588, 4, end_id, 4096, 3080), &mut proc, Some(&frontend)).is_ok());
+        assert!(validate_loaded_image_processor(&make_model(0, 4, end_id, 3080, 3080), &mut proc, Some(&frontend)).is_ok());
+        assert!(validate_loaded_image_processor(&make_model(588, 4, end_id, 0, 3080), &mut proc, Some(&frontend)).is_ok());
 
-        let width_err = validate_loaded_image_processor(&make_model(768, 4, end_id), &mut proc, Some(&frontend))
+        let width_err = validate_loaded_image_processor(&make_model(768, 4, end_id, 4096, 3080), &mut proc, Some(&frontend))
             .unwrap_err()
             .to_string();
         assert!(width_err.contains("patch width"), "{width_err}");
 
-        let merge_err = validate_loaded_image_processor(&make_model(588, 9, end_id), &mut proc, Some(&frontend))
+        let merge_err = validate_loaded_image_processor(&make_model(588, 9, end_id, 4096, 3080), &mut proc, Some(&frontend))
             .unwrap_err()
             .to_string();
         assert!(merge_err.contains("patches_per_feature"), "{merge_err}");
 
-        let span_err = validate_loaded_image_processor(&make_model(588, 4, end_id + 1), &mut proc, Some(&frontend))
+        let span_err = validate_loaded_image_processor(&make_model(588, 4, end_id + 1, 4096, 3080), &mut proc, Some(&frontend))
             .unwrap_err()
             .to_string();
         assert!(span_err.contains("image_tokens.span"), "{span_err}");
+
+        let chunk_err = validate_loaded_image_processor(&make_model(588, 4, end_id, 3079, 3080), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(chunk_err.contains("prefill_chunk_size"), "{chunk_err}");
+
+        let max_tokens_err = validate_loaded_image_processor(&make_model(588, 4, end_id, 4096, 3079), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(max_tokens_err.contains("span max_tokens"), "{max_tokens_err}");
+
+        let mut wrong_proc = ImageProcessor::load(
+            ImageSettings::Moonvit {},
+            ImageLimits {
+                max_patches_per_image: 12100,
+                max_total_patches: 24200,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut wrong_model = make_model(588, 4, end_id, 4096, 3080);
+        wrong_model.contract.frontend.image_preparation = None;
+        let wrong_proc_err = validate_loaded_image_processor(&wrong_model, &mut wrong_proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(wrong_proc_err.contains("max-side patch-merge"), "{wrong_proc_err}");
     }
 }

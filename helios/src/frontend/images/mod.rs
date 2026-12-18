@@ -594,6 +594,17 @@ impl ImageProcessor {
         }
     }
 
+    pub(crate) fn max_row_broken_tokens(&self) -> Result<Option<usize>> {
+        match &self.profile {
+            Profile::MaxSidePatchMerge(processor) => processor
+                .max_feature_tokens()
+                .checked_add(processor.max_rows())
+                .ok_or_else(|| "maximum image envelope overflows".into())
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn expected_patches_per_feature(&self) -> Option<usize> {
         match &self.profile {
             Profile::PatchMerge(_) => Some(MERGE * MERGE),

@@ -32,11 +32,7 @@ pub(crate) fn pixel_row_width(
     }
     if kind == ImageLayoutKind::RowBroken {
         square_merge_side(vision.patches_per_feature)?;
-        return Ok(if vision.patch_features != 0 {
-            vision.patch_features
-        } else {
-            super::max_side_patch_merge::DEFAULT_PATCH_FEATURES
-        });
+        return Ok(vision.row_broken_patch_features());
     }
     let prep = match kind {
         ImageLayoutKind::Qwen => ImagePreparationKind::Qwen,
@@ -503,10 +499,17 @@ fn step(
     Ok(staging)
 }
 
-fn bracketed(config: &ModelConfig, handle: RequestHandle, images: &ProcessedImages, image: usize, destination_feature_offset: usize) -> Result<UploadBatch> {
+fn merged_grid_upload(
+    config: &ModelConfig,
+    handle: RequestHandle,
+    images: &ProcessedImages,
+    image: usize,
+    destination_feature_offset: usize,
+    patch_width: usize,
+    label: &str,
+) -> Result<UploadBatch> {
     let patches_per_feature = config.contract.vision.patches_per_feature;
     let merge_side = square_merge_side(patches_per_feature)?;
-    let patch_width = config.contract.vision.bracketed_patch_features();
     let total_patches: usize = images
         .geometry
         .iter()
@@ -525,23 +528,83 @@ fn bracketed(config: &ModelConfig, handle: RequestHandle, images: &ProcessedImag
     let start: usize = images.geometry[..image].iter().map(|g| g.patches).sum();
     let end = start + geometry.patches;
     let [t, h, w] = geometry.grid_thw;
-    if t != 1 || h <= 0 || w <= 0 || h % merge_side != 0 || w % merge_side != 0
+    if t != 1
+        || h <= 0
+        || w <= 0
+        || h % merge_side != 0
+        || w % merge_side != 0
         || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
         || geometry.tokens.checked_mul(patches_per_feature) != Some(geometry.patches)
-        || geometry.patches > *config.contract.vision.patch_capacities.last().ok_or("missing vision capacities")?
-        || handle.slot as usize >= config.limits.max_active || handle.generation == 0 || handle.generation > i64::MAX as u64 {
-        return Err("invalid bracketed image extent".into());
+        || geometry.patches
+            > *config
+                .contract
+                .vision
+                .patch_capacities
+                .last()
+                .ok_or("missing vision capacities")?
+        || handle.slot as usize >= config.limits.max_active
+        || handle.generation == 0
+        || handle.generation > i64::MAX as u64
+    {
+        return Err(format!("invalid {label} image extent").into());
     }
-    let pixel_start = start.checked_mul(patch_width).ok_or("vision pixel offset overflows")?;
-    let pixel_end = end.checked_mul(patch_width).ok_or("vision pixel offset overflows")?;
+    let pixel_start = start
+        .checked_mul(patch_width)
+        .ok_or("vision pixel offset overflows")?;
+    let pixel_end = end
+        .checked_mul(patch_width)
+        .ok_or("vision pixel offset overflows")?;
     let mut staging = UploadBatch::default();
-    staging.put("vision_pixel_values", 0, images.pixel_values.get(pixel_start..pixel_end).ok_or("truncated vision pixels")?.iter().copied().flat_map(f32::to_le_bytes));
-    staging.i64("vision_position_ids", 0, images.position_ids.get(start..end).ok_or("truncated vision positions")?.iter().flatten().copied());
+    staging.put(
+        "vision_pixel_values",
+        0,
+        images
+            .pixel_values
+            .get(pixel_start..pixel_end)
+            .ok_or("truncated vision pixels")?
+            .iter()
+            .copied()
+            .flat_map(f32::to_le_bytes),
+    );
+    staging.i64(
+        "vision_position_ids",
+        0,
+        images
+            .position_ids
+            .get(start..end)
+            .ok_or("truncated vision positions")?
+            .iter()
+            .flatten()
+            .copied(),
+    );
     staging.i32("vision_cu_seqlens", 0, [0, geometry.patches as i32]);
     staging.i32("vision_num_patches", 0, [geometry.patches as i32]);
     staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
-    staging.i32("vision_feature_offset", 0, [destination_feature_offset as i32]);
+    staging.i32(
+        "vision_feature_offset",
+        0,
+        [destination_feature_offset as i32],
+    );
     Ok(staging)
+}
+
+fn bracketed(
+    config: &ModelConfig,
+    handle: RequestHandle,
+    images: &ProcessedImages,
+    image: usize,
+    destination_feature_offset: usize,
+) -> Result<UploadBatch> {
+    let patch_width = config.contract.vision.bracketed_patch_features();
+    merged_grid_upload(
+        config,
+        handle,
+        images,
+        image,
+        destination_feature_offset,
+        patch_width,
+        "bracketed",
+    )
 }
 
 /// One image's sequence is a class token at rotary position (0, 0) followed by its native
@@ -610,82 +673,16 @@ fn row_broken(
     image: usize,
     destination_feature_offset: usize,
 ) -> Result<UploadBatch> {
-    let patches_per_feature = config.contract.vision.patches_per_feature;
-    let merge_side = square_merge_side(patches_per_feature)?;
-    let patch_width = pixel_row_width(ImageLayoutKind::RowBroken, &config.contract.vision)?;
-    let total_patches: usize = images
-        .geometry
-        .iter()
-        .try_fold(0usize, |sum, item| sum.checked_add(item.patches))
-        .ok_or("vision patch count overflows")?;
-    let expected_pixels = total_patches
-        .checked_mul(patch_width)
-        .ok_or("vision pixel extent overflows")?;
-    if images.pixel_values.len() != expected_pixels {
-        return Err("vision pixel extent differs from declared patch width".into());
-    }
-    let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
-    let start: usize = images.geometry[..image].iter().map(|g| g.patches).sum();
-    let end = start + geometry.patches;
-    let [t, h, w] = geometry.grid_thw;
-    if t != 1
-        || h <= 0
-        || w <= 0
-        || h % merge_side != 0
-        || w % merge_side != 0
-        || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
-        || geometry.tokens.checked_mul(patches_per_feature) != Some(geometry.patches)
-        || geometry.patches
-            > *config
-                .contract
-                .vision
-                .patch_capacities
-                .last()
-                .ok_or("missing vision capacities")?
-        || handle.slot as usize >= config.limits.max_active
-        || handle.generation == 0
-        || handle.generation > i64::MAX as u64
-    {
-        return Err("invalid row-broken image extent".into());
-    }
-    let pixel_start = start
-        .checked_mul(patch_width)
-        .ok_or("vision pixel offset overflows")?;
-    let pixel_end = end
-        .checked_mul(patch_width)
-        .ok_or("vision pixel offset overflows")?;
-    let mut staging = UploadBatch::default();
-    staging.put(
-        "vision_pixel_values",
-        0,
-        images
-            .pixel_values
-            .get(pixel_start..pixel_end)
-            .ok_or("truncated vision pixels")?
-            .iter()
-            .copied()
-            .flat_map(f32::to_le_bytes),
-    );
-    staging.i64(
-        "vision_position_ids",
-        0,
-        images
-            .position_ids
-            .get(start..end)
-            .ok_or("truncated vision positions")?
-            .iter()
-            .flatten()
-            .copied(),
-    );
-    staging.i32("vision_cu_seqlens", 0, [0, geometry.patches as i32]);
-    staging.i32("vision_num_patches", 0, [geometry.patches as i32]);
-    staging.i32("vision_num_features", 0, [geometry.tokens as i32]);
-    staging.i32(
-        "vision_feature_offset",
-        0,
-        [destination_feature_offset as i32],
-    );
-    Ok(staging)
+    let patch_width = config.contract.vision.row_broken_patch_features();
+    merged_grid_upload(
+        config,
+        handle,
+        images,
+        image,
+        destination_feature_offset,
+        patch_width,
+        "row-broken",
+    )
 }
 
 #[cfg(test)]
@@ -1046,5 +1043,13 @@ mod tests {
         let num_features = i32::from_le_bytes(bytes("vision_num_features")[..4].try_into().unwrap());
         let offset = i32::from_le_bytes(bytes("vision_feature_offset")[..4].try_into().unwrap());
         assert_eq!((num_patches, num_features, offset), (8, 2, 7));
+
+        let mut extra_positions = processed.clone();
+        extra_positions.position_ids.push([9, 9]);
+        let pos_err = match prepare(&config, handle, &extra_positions, 0, 0) {
+            Ok(_) => panic!("expected mismatched position_ids length to fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(pos_err.contains("vision position extent"), "{pos_err}");
     }
 }

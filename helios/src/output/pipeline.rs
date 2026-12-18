@@ -244,7 +244,13 @@ impl OutputPipeline {
             }),
             Some((ToolParserKind::DelimitedArgsJson, _, _)) => {
                 let tool = config.syntax.tools.as_ref().unwrap();
-                let reasoning = config.syntax.reasoning.as_ref();
+                let has_control =
+                    |marker: &str| config.control_tokens.iter().any(|(_, m)| m == marker);
+                let reasoning = config
+                    .syntax
+                    .reasoning
+                    .as_ref()
+                    .filter(|r| has_control(&r.open) && has_control(&r.close));
                 Some(crate::grammar::OutputEnvelope {
                     recipient: None,
                     delimited_args: Some(crate::grammar::DelimitedArgsEnvelope {
@@ -1862,5 +1868,60 @@ mod tests {
         assert_eq!(msg["reasoning_content"], "thinking");
         assert_eq!(msg["tool_calls"][0]["function"]["name"], "search");
         assert_eq!(msg["tool_calls"][0]["function"]["arguments"], "{\"q\":\"helios\"}");
+    }
+
+    #[test]
+    fn delimited_args_pipeline_omits_non_control_reasoning_from_grammar_and_parser() {
+        let syntax = FrontendContract {
+            tools: Some(ToolParser {
+                kind: ToolParserKind::DelimitedArgsJson,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: "[TOOL_CALLS]".into(),
+                close: String::new(),
+                args_marker: "[ARGS]".into(),
+                call_id_marker: String::new(),
+            }),
+            reasoning: Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags,
+                open: "<multi_think>".into(),
+                close: "</multi_think>".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec![],
+            }),
+            image_preparation: None,
+            image_layout: None,
+            rejected_tokens: vec![],
+            position_dimensions: 0,
+            assistant_marker: "[/INST]".into(),
+            message_end_markers: vec!["</s>".into()],
+            prefix_boundary: None,
+            image_tokens: None,
+            speech: None,
+        };
+        // Neither `<multi_think>` nor `</multi_think>` is a single-token control.
+        let config = OutputConfig {
+            syntax,
+            control_tokens: vec![(9, "[TOOL_CALLS]".into()), (32, "[ARGS]".into())],
+            content: TaggedConfig {
+                structured: true,
+                start: super::super::tagged::OutputStart::Content,
+                tools: vec![],
+            },
+        };
+        let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
+        let delimited = envelope.delimited_args.as_ref().unwrap();
+        assert_eq!(delimited.reasoning_open, None);
+        assert_eq!(delimited.reasoning_close, None);
+        assert_eq!(envelope.reasoning_end, None);
+
+        let mut pipeline = OutputPipeline::new(config);
+        let mut acc = Accumulator::new("delimited-multi-think".into());
+        acc.apply(pipeline.push(Input::Text("<multi_think>x</multi_think>")).unwrap())
+            .unwrap();
+        acc.apply(pipeline.finish(Termination::Eos).unwrap()).unwrap();
+        acc.finish().unwrap();
+        assert!(acc.message().get("reasoning_content").is_none());
+        assert_eq!(acc.message()["content"], "<multi_think>x</multi_think>");
     }
 }

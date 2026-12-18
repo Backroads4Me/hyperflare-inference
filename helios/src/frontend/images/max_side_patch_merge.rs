@@ -7,8 +7,6 @@
 
 use super::*;
 
-pub(super) const DEFAULT_PATCH_FEATURES: usize = 3 * 14 * 14;
-
 /// Token IDs resolved once from the loaded tokenizer for row-broken image spans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedEnvelope {
@@ -249,6 +247,12 @@ impl Processor {
         max_side
             .saturating_mul(max_side)
             .min(self.limits.max_patches_per_image / self.patches_per_feature())
+    }
+
+    pub(super) fn max_rows(&self) -> usize {
+        let unit = self.patch_size * self.spatial_merge_size;
+        let max_side = (self.max_image_size / unit).max(1);
+        max_side.min(self.max_feature_tokens())
     }
 
     pub(super) fn geometry(&self, width: usize, height: usize) -> Result<ImageGeometry> {

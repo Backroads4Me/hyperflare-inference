@@ -1620,32 +1620,49 @@ impl FrontendContract {
             return Err("XTML framing requires XTML think reasoning syntax".into());
         }
         if let Some(reasoning) = &self.reasoning {
-            let dsml = self.tools.as_ref().is_some_and(|t| t.kind == ToolParserKind::Dsml);
-            if dsml && reasoning.kind != ReasoningParserKind::ThinkTags {
-                return Err("DSML tool syntax supports only think-tag reasoning".into());
-            }
-            let delimited_args = self
-                .tools
-                .as_ref()
-                .filter(|t| t.kind == ToolParserKind::DelimitedArgsJson);
-            if let Some(tool) = delimited_args {
-                if reasoning.kind != ReasoningParserKind::ThinkTags {
-                    return Err(
-                        "delimited-args tool syntax supports only think-tag reasoning".into(),
-                    );
-                }
-                let collides = |marker: &str| {
-                    marker == tool.open
-                        || marker == tool.args_marker
-                        || (!tool.call_id_marker.is_empty() && marker == tool.call_id_marker)
-                };
-                if collides(&reasoning.open) || collides(&reasoning.close) {
-                    return Err(
-                        "reasoning delimiters must be distinct from delimited-args tool markers"
-                            .into(),
-                    );
-                }
-            }
+            let mut dsml = false;
+            let tool_open = match self.tools.as_ref() {
+                Some(tool) => match tool.kind {
+                    ToolParserKind::Dsml => {
+                        dsml = true;
+                        if reasoning.kind != ReasoningParserKind::ThinkTags {
+                            return Err("DSML tool syntax supports only think-tag reasoning".into());
+                        }
+                        None
+                    }
+                    ToolParserKind::DelimitedArgsJson => {
+                        if reasoning.kind != ReasoningParserKind::ThinkTags {
+                            return Err(
+                                "delimited-args tool syntax supports only think-tag reasoning"
+                                    .into(),
+                            );
+                        }
+                        let markers = [
+                            tool.open.as_str(),
+                            tool.args_marker.as_str(),
+                            tool.call_id_marker.as_str(),
+                        ];
+                        if markers
+                            .iter()
+                            .filter(|marker| !marker.is_empty())
+                            .any(|&marker| marker == reasoning.open || marker == reasoning.close)
+                        {
+                            return Err(
+                                "reasoning delimiters must be distinct from delimited-args tool markers"
+                                    .into(),
+                            );
+                        }
+                        Some(tool.open.as_str())
+                    }
+                    ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => {
+                        Some("<tool_call>")
+                    }
+                    ToolParserKind::GemmaCall => Some("<|tool_call>"),
+                    ToolParserKind::TaggedJson => Some(tool.open.as_str()),
+                    _ => None,
+                },
+                None => None,
+            };
             let fixed = match reasoning.kind {
                 ReasoningParserKind::ThinkTags => dsml.then_some(("<think>", "</think>")),
                 ReasoningParserKind::XtmlThink => Some(("<|open|>think<|sep|>", "<|close|>think<|sep|>")),
@@ -1654,14 +1671,6 @@ impl FrontendContract {
                 ReasoningParserKind::RecipientHeaders => Some(("<|start|>assistant to=self<|message|>", "<|eom|>")),
                 ReasoningParserKind::ContentHeaders => Some(("<|content_thinking|>", "<|end_message|>")),
             };
-            let tool_open = self.tools.as_ref().and_then(|tool| match tool.kind {
-                ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => Some("<tool_call>"),
-                ToolParserKind::GemmaCall => Some("<|tool_call>"),
-                ToolParserKind::TaggedJson | ToolParserKind::DelimitedArgsJson => {
-                    Some(tool.open.as_str())
-                }
-                _ => None,
-            });
             if !valid_delimiters(&reasoning.open, &reasoning.close, fixed)
                 || (matches!(
                     reasoning.kind,
