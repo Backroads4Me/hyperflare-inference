@@ -48,7 +48,19 @@ capacity suppresses all checkpoint cuts. When
 opens a reasoning block (`output.content.start == OutputStart::Reasoning`), an
 interior message boundary before the prompt end is kept as the conversation
 anchor without charging its split so stripped reasoning tags do not break
-multi-turn prefix reuse. Otherwise an interior message boundary is kept only
+multi-turn prefix reuse—unless the prepared chat template's generation prompt is
+probed to remain an exact token prefix of subsequent turns even when prior
+assistant reasoning is omitted or stripped, in which case interior anchor
+selection returns to the normal budget rule. When cross-turn prefix comparison
+observes a growing conversation whose prior trailing message mutated, the
+frontend drops the final message boundary (only when it equals the final
+message's shifted token end and lies strictly before the prompt end), preserves
+the preceding message anchor, and marks it deferrable
+(`defer_uneconomical_anchor`): on cached continuations, the scheduler defers the
+interior cut to the prompt end when predicted split overhead is nonzero and the
+newly added prefix's marginal prefill duration is strictly less than predicted
+split overhead plus snapshot-copy cost, retaining that deferred prompt-end
+anchor across multi-chunk prefill. Otherwise an interior message boundary is kept only
 when splitting prefill adds predicted work within
 `scheduler_checkpoint_extra_work_fraction` times estimated uncached prefill work
 (exact zero split cost when the fraction is `0`), falling back to the prompt end
@@ -74,16 +86,19 @@ cannot retain the prompt-end row).
 Extra captures share that request-local work allowance, charging the extra
 predicted prefill time from splitting their enclosing interval plus
 snapshot-copy time. Prefill and snapshot-copy estimates retain measured costs
-after expiry. Under a nonzero fraction, when prefill durations are unmeasured,
-prefill extras budget splits against the same fraction using minimum padded
-prefill-catalog capacity tokens plus one minimum-capacity fixed launch unit per
-chunk, and an unmeasured snapshot-copy duration is priced at zero so cold-start
-extras can execute and measure `Snapshot(1)`; once measured prefill durations
-arrive before any unmeasured split executes, selection re-evaluates remaining
-cuts against the measured baseline interval. Under zero fraction, unknown
-prefill falls back to the prompt end and excludes all extras. When the fraction
-is positive and snapshot-copy cost is unmeasured, terminal capture permits at
-most one in-flight discovery copy (priced at zero). Productive completed decode earns
+after expiry. Under a nonzero fraction, when the baseline prefill interval is
+unmeasured, prefill extras budget splits against the same fraction using minimum
+padded prefill-catalog capacity tokens plus one minimum-capacity fixed launch
+unit per chunk; once the baseline prefill interval is measured, candidates whose
+own sub-interval split overhead is unmeasured are skipped as unknown rather than
+mixed with capacity-token work, and remaining unmeasured cuts are re-evaluated
+against the measured baseline interval before any unmeasured split executes. An
+unmeasured snapshot-copy duration is priced at zero, and under a positive
+fraction at most one in-flight unmeasured non-anchor discovery copy is permitted
+across prefill extras and terminal captures while `checkpoint_copy_allowed`
+continues enforcing the nanosecond work allowance whenever the baseline prefill
+duration is measured. Under zero fraction, unknown prefill falls back to the
+prompt end and excludes all extras. Productive completed decode earns
 the same fraction of measured decode time for a distinct terminal endpoint; a
 coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not charge this allowance, and preemption

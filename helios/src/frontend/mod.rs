@@ -1136,6 +1136,16 @@ impl EncodedSpans {
     }
 }
 
+const NON_FORMATTING_TEMPLATE_KEYS: &[&str] = &[
+    "add_generation_prompt",
+    "continue_final_message",
+    "tools",
+    "tool_choice",
+    "documents",
+    "json_schema",
+    "response_format",
+];
+
 impl Frontend {
     pub fn prompt_encoder(&self) -> PromptEncoder {
         self.prompt_encoder
@@ -1308,16 +1318,10 @@ impl Frontend {
         if !add_gen || cont {
             return false;
         }
-        const OVERRIDE_KEYS: &[&str] = &[
-            "enable_thinking",
-            "reasoning_effort",
-            "preserve_thinking",
-            "thinking",
-            "effort",
-        ];
-        let overrides_defaults = OVERRIDE_KEYS
-            .iter()
-            .any(|key| options.get(*key).is_some_and(|v| self.defaults.get(*key) != Some(v)));
+        let overrides_defaults = options.iter().any(|(key, value)| {
+            !NON_FORMATTING_TEMPLATE_KEYS.contains(&key.as_str())
+                && self.defaults.get(key) != Some(value)
+        });
         if !overrides_defaults {
             return *self
                 .generation_prompt_prefix_invariant
@@ -1332,15 +1336,9 @@ impl Frontend {
     ) -> bool {
         let mut base_opts = Map::new();
         if let Some(opts) = override_options {
-            for key in [
-                "enable_thinking",
-                "reasoning_effort",
-                "preserve_thinking",
-                "thinking",
-                "effort",
-            ] {
-                if let Some(value) = opts.get(key) {
-                    base_opts.insert(key.into(), value.clone());
+            for (key, value) in opts {
+                if !NON_FORMATTING_TEMPLATE_KEYS.contains(&key.as_str()) {
+                    base_opts.insert(key.clone(), value.clone());
                 }
             }
         }
@@ -3134,6 +3132,28 @@ mod tests {
         let (_, p1_norm, _) = fe_inv.render_chat_with_prefix(&turn1_normal, &Map::new(), Some(&p0)).unwrap();
         assert!(p0.trailing_message_mutated(p1_mut.as_ref().unwrap(), 3));
         assert!(!p0.trailing_message_mutated(p1_norm.as_ref().unwrap(), 3));
+
+        // Non-allowlisted thinking/history template kwargs (such as `clear_thinking` and
+        // `thinking_mode`) must bypass the cached default OnceLock and affect probing, while
+        // non-formatting keys (such as `tools`) reuse the cached default.
+        let kwarg_src = concat!(
+            "{%- for m in messages -%}",
+            "{{- '<|s|>' + m.role + '\n' -}}",
+            "{%- if m.role == 'assistant' -%}",
+            "{%- if clear_thinking and not loop.last -%}{{- m.content -}}",
+            "{%- else -%}{{- '<think>' + (m.reasoning_content | default('')) + '</think>' + m.content -}}{%- endif -%}",
+            "{%- else -%}{{- m.content -}}{%- endif -%}",
+            "{{- '<|e|>\n' -}}{%- mark -%}{%- endfor -%}",
+            "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n<think>' -}}{%- endif -%}",
+        );
+        let fe_kwarg = make_frontend(kwarg_src);
+        assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&Map::new()));
+        let mut clear_opts = Map::new();
+        clear_opts.insert("clear_thinking".into(), Json::Bool(true));
+        assert!(!fe_kwarg.generation_prompt_is_prefix_invariant(&clear_opts));
+        let mut tools_opts = Map::new();
+        tools_opts.insert("tools".into(), Json::Array(vec![]));
+        assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&tools_opts));
     }
 
     #[test]

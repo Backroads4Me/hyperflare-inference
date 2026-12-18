@@ -1603,49 +1603,66 @@ impl ChatPrefixCache {
     }
 }
 
+fn hash_part_for_prefix(hasher: &mut impl std::hash::Hasher, part: &inference::Part) {
+    use std::hash::Hash;
+    match part {
+        inference::Part::Text(t) => {
+            0u8.hash(hasher);
+            t.hash(hasher);
+        }
+        inference::Part::Image(u) => {
+            1u8.hash(hasher);
+            u.hash(hasher);
+        }
+        inference::Part::Reasoning(r) => {
+            2u8.hash(hasher);
+            r.hash(hasher);
+        }
+        inference::Part::ToolCall {
+            id,
+            name,
+            arguments,
+            arguments_source,
+        } => {
+            3u8.hash(hasher);
+            id.hash(hasher);
+            name.hash(hasher);
+            match arguments_source {
+                Some(raw) => {
+                    1u8.hash(hasher);
+                    raw.hash(hasher);
+                }
+                None => {
+                    0u8.hash(hasher);
+                    arguments.to_string().hash(hasher);
+                }
+            }
+        }
+        inference::Part::ToolResult {
+            id,
+            name,
+            is_error,
+            content,
+        } => {
+            4u8.hash(hasher);
+            id.hash(hasher);
+            name.hash(hasher);
+            is_error.hash(hasher);
+            content.len().hash(hasher);
+            for nested in content {
+                hash_part_for_prefix(hasher, nested);
+            }
+        }
+    }
+}
+
 fn hash_message_for_prefix(hasher: &mut impl std::hash::Hasher, message: &inference::Message) {
     use std::hash::Hash;
     (message.role as u8).hash(hasher);
     message.phase.hash(hasher);
     message.parts.len().hash(hasher);
     for part in &message.parts {
-        match part {
-            inference::Part::Text(t) => {
-                0u8.hash(hasher);
-                t.hash(hasher);
-            }
-            inference::Part::Image(u) => {
-                1u8.hash(hasher);
-                u.hash(hasher);
-            }
-            inference::Part::Reasoning(r) => {
-                2u8.hash(hasher);
-                r.hash(hasher);
-            }
-            inference::Part::ToolCall {
-                id,
-                name,
-                arguments_source,
-                ..
-            } => {
-                3u8.hash(hasher);
-                id.hash(hasher);
-                name.hash(hasher);
-                arguments_source.hash(hasher);
-            }
-            inference::Part::ToolResult {
-                id,
-                name,
-                is_error,
-                content,
-            } => {
-                4u8.hash(hasher);
-                id.hash(hasher);
-                name.hash(hasher);
-                is_error.hash(hasher);
-                content.len().hash(hasher);
-            }
-        }
+        hash_part_for_prefix(hasher, part);
     }
 }
 
@@ -1656,6 +1673,7 @@ fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
     };
     let first = messages.first()?;
     let mut head = std::collections::hash_map::DefaultHasher::new();
+    request.options.cache_salt.hash(&mut head);
     request.tools.len().hash(&mut head);
     for tool in &request.tools {
         tool.name.hash(&mut head);
@@ -1669,4 +1687,89 @@ fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
         hash_message_for_prefix(&mut full, second);
     }
     Some((full.finish(), head_key))
+}
+
+#[cfg(test)]
+mod chat_prefix_cache_tests {
+    use super::*;
+
+    fn sample_request(salt: Option<&str>, message: inference::Message) -> inference::Request {
+        inference::Request {
+            input: inference::Input::Conversation(vec![message]),
+            checkpoint_hints: Vec::new(),
+            options: inference::Options {
+                cache_salt: salt.map(str::to_owned),
+                ..Default::default()
+            },
+            tools: Vec::new(),
+            tool_choice: inference::ToolChoice::Auto,
+            parallel_tool_calls: true,
+            choices: 1,
+        }
+    }
+
+    #[test]
+    fn chat_prefix_cache_keys_isolate_cache_salt_and_hash_tool_payloads() {
+        let user_msg = inference::Message {
+            role: inference::Role::User,
+            parts: vec![inference::Part::Text("hello".into())],
+            phase: None,
+        };
+        let k_none = chat_prefix_cache_keys(&sample_request(None, user_msg.clone())).unwrap();
+        let k_a = chat_prefix_cache_keys(&sample_request(Some("a"), user_msg.clone())).unwrap();
+        let k_b = chat_prefix_cache_keys(&sample_request(Some("b"), user_msg)).unwrap();
+        assert_ne!(k_none.1, k_a.1);
+        assert_ne!(k_a.1, k_b.1);
+        assert_ne!(k_a.0, k_b.0);
+
+        let tr1 = inference::Message {
+            role: inference::Role::Tool,
+            parts: vec![inference::Part::ToolResult {
+                id: Some("1".into()),
+                name: Some("f".into()),
+                is_error: false,
+                content: vec![inference::Part::Text("alpha".into())],
+            }],
+            phase: None,
+        };
+        let tr2 = inference::Message {
+            role: inference::Role::Tool,
+            parts: vec![inference::Part::ToolResult {
+                id: Some("1".into()),
+                name: Some("f".into()),
+                is_error: false,
+                content: vec![inference::Part::Text("beta".into())],
+            }],
+            phase: None,
+        };
+        assert_ne!(
+            chat_prefix_cache_keys(&sample_request(None, tr1)).unwrap(),
+            chat_prefix_cache_keys(&sample_request(None, tr2)).unwrap()
+        );
+
+        let tc1 = inference::Message {
+            role: inference::Role::Assistant,
+            parts: vec![inference::Part::ToolCall {
+                id: Some("1".into()),
+                name: "f".into(),
+                arguments: serde_json::json!({"x": 1}),
+                arguments_source: None,
+            }],
+            phase: None,
+        };
+        let tc2 = inference::Message {
+            role: inference::Role::Assistant,
+            parts: vec![inference::Part::ToolCall {
+                id: Some("1".into()),
+                name: "f".into(),
+                arguments: serde_json::json!({"x": 2}),
+                arguments_source: None,
+            }],
+            phase: None,
+        };
+        assert_ne!(
+            chat_prefix_cache_keys(&sample_request(None, tc1)).unwrap(),
+            chat_prefix_cache_keys(&sample_request(None, tc2)).unwrap()
+        );
+    }
 }

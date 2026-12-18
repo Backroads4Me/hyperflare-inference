@@ -4553,15 +4553,16 @@ impl RequestScheduler {
                         self.snapshot_discovery = None;
                     }
                 } else if kind == GraphKind::Snapshot {
-                    if request.boundary_capture.is_some() {
+                    let is_boundary = request.boundary_capture.is_some();
+                    if is_boundary {
                         boundaries.push(lane.request);
                     } else {
                         request.terminal_snapshot_ready = true;
                         request.phase = RequestPhase::Finishing;
                         self.stats.checkpoint_endpoint_captures += 1;
-                        if self.snapshot_discovery == Some(lane.request) {
-                            self.snapshot_discovery = None;
-                        }
+                    }
+                    if self.snapshot_discovery == Some(lane.request) {
+                        self.snapshot_discovery = None;
                     }
                 } else {
                     if kind == GraphKind::Vision {
@@ -4760,6 +4761,13 @@ impl RequestScheduler {
                 self.request(handle)?.window_snapshot
             } else if let Some(capture) = armed {
                 if self.checkpoint_copy_allowed(handle, capture)? {
+                    let discovering = !Self::is_unconditional_checkpoint_copy(
+                        self.request(handle)?,
+                        capture,
+                    ) && self.costs.measured_duration(GraphKind::Snapshot, 1).is_none();
+                    if discovering {
+                        self.snapshot_discovery = Some(handle);
+                    }
                     self.request_mut(handle)?.checkpoint_copy_ns = capture.copy_ns;
                     Some(capture.snapshot)
                 } else {

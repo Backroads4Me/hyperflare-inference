@@ -522,11 +522,16 @@ multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
 over rank-control protocol version 12's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
-durations (skipping unmeasured extras while keeping the anchor, allowing at
-most one zero-priced terminal discovery capture when snapshot-copy cost is
-unmeasured, adding an uncharged prompt-end capture for an intra-batch
-shared-prompt fan-out leader when snapshot capacity is nonzero, and earning
-terminal budget from productive completed decode). For
+durations (under a nonzero fraction, falling back to minimum padded
+prefill-catalog capacity tokens plus one minimum-capacity fixed launch unit per
+chunk when the baseline prefill interval is unmeasured, skipping candidates
+whose sub-interval split overhead is unmeasured once the baseline prefill
+interval is measured, re-evaluating remaining unmeasured cuts when prefill
+measurements arrive before execution, pricing unmeasured `Snapshot(1)` at zero
+with at most one in-flight unmeasured non-anchor discovery copy across prefill
+extras and terminal captures, adding an uncharged prompt-end capture for an
+intra-batch shared-prompt fan-out leader when snapshot capacity is nonzero, and
+earning terminal budget from productive completed decode). For
 packed multi-request prefill steps, `plan_checkpoints` advances a read-only
 snapshot pool simulation (`SnapshotQuotePool`) sequentially across lanes so
 each lane quotes disjoint destinations against preceding lanes' simulated

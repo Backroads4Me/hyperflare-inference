@@ -596,10 +596,21 @@ fn prepare_inference_inner(
     let prefix_invariant_gen_prompt =
         raw.is_none() && frontend.generation_prompt_is_prefix_invariant(&options);
     let preserve_message_anchor = if trailing_message_mutated {
+        let last_message_end = prefix
+            .as_ref()
+            .and_then(crate::frontend::RenderedPrefix::last_message_token_end)
+            .map(|original| {
+                original
+                    + token_expansions
+                        .iter()
+                        .take_while(|&&(index, _)| index < original)
+                        .map(|&(_, count)| count)
+                        .sum::<usize>()
+            });
         if message_boundaries.len() >= 2
-            && message_boundaries
-                .last()
-                .is_some_and(|&end| end < tokens.len())
+            && let Some(end) = last_message_end
+            && end < tokens.len()
+            && message_boundaries.last() == Some(&end)
         {
             message_boundaries.pop();
         }

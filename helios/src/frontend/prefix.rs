@@ -139,6 +139,17 @@ impl RenderedPrefix {
         }
     }
 
+    /// Returns the exclusive token end of the final rendered message prior to any
+    /// image-placeholder expansion, when that boundary aligns to a token end.
+    pub(crate) fn last_message_token_end(&self) -> Option<usize> {
+        match &self.kind {
+            PrefixKind::JinjaText { mark_ends, .. }
+            | PrefixKind::JinjaSegments { mark_ends, .. }
+            | PrefixKind::Deepseek { mark_ends, .. } => mark_ends.last().and_then(|&(_, tok)| tok),
+            PrefixKind::Tml { message_ends, .. } => message_ends.last().map(|&(_, tok, _, _)| tok),
+        }
+    }
+
     /// Returns whether `next` extends this conversation with strictly more message
     /// boundaries while diverging inside this prefix's final message (between its
     /// penultimate and last message boundaries). `min_prev_boundaries` prevents
