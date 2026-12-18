@@ -56,7 +56,7 @@ impl PrefixEstimate {
     }
 
     pub fn weight_at(&self, generated: u32) -> f64 {
-        self.weight * (-f64::from(generated.saturating_sub(self.observed_at)) / 128.0).exp2()
+        self.weight * (-f64::from(generated.saturating_sub(self.observed_at)) / 32.0).exp2()
     }
 
     pub fn mean(&self) -> f64 { self.mean }
@@ -75,7 +75,7 @@ impl PrefixEstimate {
         if sample_weight <= 1e-6 {
             return;
         }
-        self.weight = (self.weight_at(generated) + sample_weight).min(128.0);
+        self.weight = (self.weight_at(generated) + sample_weight).min(40.0);
         self.mean += sample_weight * (value - self.mean) / self.weight;
         self.observed_at = generated;
     }
@@ -129,9 +129,16 @@ impl AcceptanceProfile {
 
     pub(super) fn curve(&self, generated: u32, optimistic: bool) -> Vec<f64> {
         let mut survival = 1.0f64;
+        let mut cond_cap = 1.0f64;
         self.steps.iter().map(|step| {
-            let conditional = if optimistic { step.upper(generated) } else { step.mean() };
-            survival *= conditional.clamp(0.0, 1.0);
+            let conditional = if optimistic {
+                let bounded = step.upper(generated).clamp(0.0, 1.0).min(cond_cap);
+                cond_cap = bounded;
+                bounded
+            } else {
+                step.mean().clamp(0.0, 1.0)
+            };
+            survival *= conditional;
             survival
         }).collect()
     }
@@ -268,6 +275,20 @@ mod tests {
             let ratio_after = after[depth] / after[depth - 1];
             assert!((ratio_after - ratio_before).abs() < 1e-12, "depth {depth}");
         }
+    }
+
+    #[test]
+    fn optimistic_curve_bounds_deeper_conditionals_monotonically() {
+        let mut profile = AcceptanceProfile::new(8);
+        // Observe 16 low-acceptance rounds at depth 0 only (depth 1..6 remain at low prior weight).
+        for g in 0..16u32 {
+            profile.observe(g, 1, 0, true, None);
+        }
+        let ucb = profile.curve(16, true);
+        assert!(ucb[0] < 0.5, "depth 0 UCB should drop after 16 rejections: {ucb:?}");
+        // Unobserved deeper steps must decay geometrically under cond_cap rather than flatlining at ucb[0].
+        assert!(ucb[1] <= ucb[0] * ucb[0] + 1e-12, "depth 1 must not compound to 1.0: {ucb:?}");
+        assert!(ucb[6] < 0.02, "deep tail UCB must decay geometrically: {ucb:?}");
     }
 }
 
