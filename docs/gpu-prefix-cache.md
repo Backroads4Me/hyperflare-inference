@@ -74,12 +74,16 @@ cannot retain the prompt-end row).
 Extra captures share that request-local work allowance, charging the extra
 predicted prefill time from splitting their enclosing interval plus
 snapshot-copy time. Prefill and snapshot-copy estimates retain measured costs
-after expiry. Unknown prefill or unmeasured snapshot-copy costs exclude prefill
-extras without excluding the anchor: under a nonzero fraction unknown prefill
-retains the last eligible interior message boundary as a best-effort anchor,
-while under zero fraction it falls back to the prompt end. When the fraction is
-positive and snapshot-copy cost is unmeasured, terminal capture permits at most
-one in-flight discovery copy (priced at zero). Productive completed decode earns
+after expiry. Under a nonzero fraction, when prefill durations are unmeasured,
+prefill extras budget splits against the same fraction using minimum padded
+prefill-catalog capacity tokens plus one minimum-capacity fixed launch unit per
+chunk, and an unmeasured snapshot-copy duration is priced at zero so cold-start
+extras can execute and measure `Snapshot(1)`; once measured prefill durations
+arrive before any unmeasured split executes, selection re-evaluates remaining
+cuts against the measured baseline interval. Under zero fraction, unknown
+prefill falls back to the prompt end and excludes all extras. When the fraction
+is positive and snapshot-copy cost is unmeasured, terminal capture permits at
+most one in-flight discovery copy (priced at zero). Productive completed decode earns
 the same fraction of measured decode time for a distinct terminal endpoint; a
 coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not charge this allowance, and preemption

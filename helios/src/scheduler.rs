@@ -314,6 +314,7 @@ pub struct LiveRequest {
     /// rather than synchronous host-uploaded masks.
     pub async_grammar: bool,
     pub preserve_message_anchor: bool,
+    pub defer_uneconomical_anchor: bool,
     pub capture_prompt_endpoint: bool,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
@@ -2405,6 +2406,13 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// Marks an observed ephemeral-tail anchor as deferrable on cached continuations when
+    /// splitting costs strictly more than the newly added prefix's marginal prefill duration.
+    pub fn set_defer_uneconomical_anchor(&mut self, handle: RequestHandle) -> Result<()> {
+        self.request_mut(handle)?.defer_uneconomical_anchor = true;
+        Ok(())
+    }
+
     /// Number of submitted frames awaiting completion across all modalities.
     pub fn outstanding_frames(&self) -> usize {
         self.submissions.len()
@@ -3075,6 +3083,7 @@ impl RequestScheduler {
             grammar_constrained: spec.grammar_constrained,
             async_grammar: false,
             preserve_message_anchor: spec.preserve_message_anchor,
+            defer_uneconomical_anchor: false,
             capture_prompt_endpoint: false,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,

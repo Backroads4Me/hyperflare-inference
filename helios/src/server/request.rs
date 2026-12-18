@@ -585,9 +585,32 @@ fn prepare_inference_inner(
     } else {
         None
     };
-    let preserve_message_anchor = output
-        .as_ref()
-        .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
+    let first_is_system = normalized
+        .first()
+        .is_some_and(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")));
+    let min_prev_boundaries = if first_is_system { 3 } else { 2 };
+    let trailing_message_mutated = raw.is_none()
+        && previous_prefix
+            .zip(prefix.as_ref())
+            .is_some_and(|(prev, next)| prev.trailing_message_mutated(next, min_prev_boundaries));
+    let prefix_invariant_gen_prompt =
+        raw.is_none() && frontend.generation_prompt_is_prefix_invariant(&options);
+    let preserve_message_anchor = if trailing_message_mutated {
+        if message_boundaries.len() >= 2
+            && message_boundaries
+                .last()
+                .is_some_and(|&end| end < tokens.len())
+        {
+            message_boundaries.pop();
+        }
+        true
+    } else if prefix_invariant_gen_prompt {
+        false
+    } else {
+        output
+            .as_ref()
+            .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning)
+    };
     let sampling_clamps = if no_output {
         SamplingClamps::default()
     } else {
@@ -617,6 +640,7 @@ fn prepare_inference_inner(
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
             preserve_message_anchor,
+            defer_uneconomical_anchor: trailing_message_mutated,
         },
         output,
         rendered_prompt: rendered.text,

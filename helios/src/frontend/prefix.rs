@@ -138,6 +138,91 @@ impl RenderedPrefix {
             }
         }
     }
+
+    /// Returns whether `next` extends this conversation with strictly more message
+    /// boundaries while diverging inside this prefix's final message (between its
+    /// penultimate and last message boundaries). `min_prev_boundaries` prevents
+    /// two-message system-prompt-only overlaps from matching.
+    pub(crate) fn trailing_message_mutated(
+        &self,
+        next: &Self,
+        min_prev_boundaries: usize,
+    ) -> bool {
+        let min_prev = min_prev_boundaries.max(2);
+        match (&self.kind, &next.kind) {
+            (
+                PrefixKind::JinjaText {
+                    text: prev_text,
+                    mark_ends: prev_marks,
+                    ..
+                },
+                PrefixKind::JinjaText {
+                    text: next_text,
+                    mark_ends: next_marks,
+                    ..
+                },
+            )
+            | (
+                PrefixKind::JinjaSegments {
+                    text: prev_text,
+                    mark_ends: prev_marks,
+                    ..
+                },
+                PrefixKind::JinjaSegments {
+                    text: next_text,
+                    mark_ends: next_marks,
+                    ..
+                },
+            )
+            | (
+                PrefixKind::Deepseek {
+                    text: prev_text,
+                    mark_ends: prev_marks,
+                    ..
+                },
+                PrefixKind::Deepseek {
+                    text: next_text,
+                    mark_ends: next_marks,
+                    ..
+                },
+            ) => {
+                if prev_marks.len() < min_prev || next_marks.len() <= prev_marks.len() {
+                    return false;
+                }
+                let penultimate = prev_marks[prev_marks.len() - 2].0;
+                let last = prev_marks[prev_marks.len() - 1].0;
+                if penultimate >= last {
+                    return false;
+                }
+                let lcp = longest_common_prefix(next_text.as_bytes(), prev_text.as_bytes());
+                lcp >= penultimate && lcp < last
+            }
+            (
+                PrefixKind::Tml {
+                    text: prev_text,
+                    message_ends: prev_ends,
+                    ..
+                },
+                PrefixKind::Tml {
+                    text: next_text,
+                    message_ends: next_ends,
+                    ..
+                },
+            ) => {
+                if prev_ends.len() < min_prev || next_ends.len() <= prev_ends.len() {
+                    return false;
+                }
+                let penultimate = prev_ends[prev_ends.len() - 2].0;
+                let last = prev_ends[prev_ends.len() - 1].0;
+                if penultimate >= last {
+                    return false;
+                }
+                let lcp = longest_common_prefix(next_text.as_bytes(), prev_text.as_bytes());
+                lcp >= penultimate && lcp < last
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(super) fn estimate_json_bytes(value: &Json) -> usize {

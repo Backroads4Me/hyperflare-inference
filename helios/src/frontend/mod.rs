@@ -1115,6 +1115,7 @@ pub struct Frontend {
     vocabulary_bytes: std::sync::OnceLock<Result<vocabulary::VocabularyBytes>>,
     inline_system_messages: std::sync::OnceLock<bool>,
     json_template_support: std::sync::OnceLock<JsonTemplateSupport>,
+    generation_prompt_prefix_invariant: std::sync::OnceLock<bool>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
 }
@@ -1286,6 +1287,120 @@ impl Frontend {
     /// Whether a Jinja chat template natively reacts to `response_format = "json_object"`.
     pub fn renders_json_object_format(&self) -> bool {
         self.json_template_support().json_object
+    }
+
+    /// Returns whether the prepared chat template's generation prompt remains an exact
+    /// token prefix of subsequent turns even when prior assistant reasoning is omitted or
+    /// stripped by the template.
+    pub(crate) fn generation_prompt_is_prefix_invariant(&self, options: &Map<String, Json>) -> bool {
+        if self.prompt_encoder == PromptEncoder::RawText {
+            return false;
+        }
+        let add_gen = options
+            .get("add_generation_prompt")
+            .or_else(|| self.defaults.get("add_generation_prompt"))
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let cont = options
+            .get("continue_final_message")
+            .or_else(|| self.defaults.get("continue_final_message"))
+            .is_some_and(|v| v == &Json::Bool(true) || v.as_str().is_some_and(|s| !s.is_empty()));
+        if !add_gen || cont {
+            return false;
+        }
+        const OVERRIDE_KEYS: &[&str] = &[
+            "enable_thinking",
+            "reasoning_effort",
+            "preserve_thinking",
+            "thinking",
+            "effort",
+        ];
+        let overrides_defaults = OVERRIDE_KEYS
+            .iter()
+            .any(|key| options.get(*key).is_some_and(|v| self.defaults.get(*key) != Some(v)));
+        if !overrides_defaults {
+            return *self
+                .generation_prompt_prefix_invariant
+                .get_or_init(|| self.probe_generation_prompt_prefix_invariant(None));
+        }
+        self.probe_generation_prompt_prefix_invariant(Some(options))
+    }
+
+    fn probe_generation_prompt_prefix_invariant(
+        &self,
+        override_options: Option<&Map<String, Json>>,
+    ) -> bool {
+        let mut base_opts = Map::new();
+        if let Some(opts) = override_options {
+            for key in [
+                "enable_thinking",
+                "reasoning_effort",
+                "preserve_thinking",
+                "thinking",
+                "effort",
+            ] {
+                if let Some(value) = opts.get(key) {
+                    base_opts.insert(key.into(), value.clone());
+                }
+            }
+        }
+        let mut no_gen_opts = base_opts.clone();
+        no_gen_opts.insert("add_generation_prompt".into(), Json::Bool(false));
+        no_gen_opts.insert("continue_final_message".into(), Json::Bool(false));
+
+        let mut with_gen_opts = base_opts;
+        with_gen_opts.insert("add_generation_prompt".into(), Json::Bool(true));
+        with_gen_opts.insert("continue_final_message".into(), Json::Bool(false));
+
+        let single_user = [serde_json::json!({"role": "user", "content": "Hello"})];
+        let Ok(without_gen) = self.render_chat(&single_user, &no_gen_opts) else {
+            return false;
+        };
+        let Ok(with_gen) = self.render_chat(&single_user, &with_gen_opts) else {
+            return false;
+        };
+        if with_gen.token_ids.len() <= without_gen.token_ids.len()
+            || !with_gen.token_ids.starts_with(&without_gen.token_ids)
+        {
+            return false;
+        }
+        let stripped = [
+            serde_json::json!({"role": "user", "content": "Hello"}),
+            serde_json::json!({"role": "assistant", "content": "Hi"}),
+            serde_json::json!({"role": "user", "content": "Next"}),
+        ];
+        let with_reasoning_stripped = [
+            serde_json::json!({"role": "user", "content": "Hello"}),
+            serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": "Plan",
+                "content": "Hi"
+            }),
+            serde_json::json!({"role": "user", "content": "Next"}),
+        ];
+        let kept_reasoning = [
+            serde_json::json!({"role": "user", "content": "Hello"}),
+            serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": "Plan",
+                "content": "Hi"
+            }),
+        ];
+        for (messages, opts) in [
+            (&stripped[..], &with_gen_opts),
+            (&with_reasoning_stripped[..], &with_gen_opts),
+            (&kept_reasoning[..], &no_gen_opts),
+        ] {
+            let Ok(rendered) = self.render_chat(messages, opts) else {
+                return false;
+            };
+            if rendered.token_ids.len() <= with_gen.token_ids.len()
+                || !rendered.token_ids.starts_with(&with_gen.token_ids)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn normalize_inline_system_messages(&self, messages: &mut [Json]) -> Result<()> {
@@ -1544,6 +1659,7 @@ impl Frontend {
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
+            generation_prompt_prefix_invariant: Default::default(),
             tokenizer,
             straddle_half,
             ordinary_tokenizer,
@@ -2851,6 +2967,7 @@ mod tests {
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
+            generation_prompt_prefix_invariant: Default::default(),
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
         }
@@ -2931,6 +3048,95 @@ mod tests {
     }
 
     #[test]
+    fn generation_prompt_prefix_invariance_and_trailing_mutation_detection() {
+        let make_frontend = |source: &str| {
+            let mut tok = byte_level_bpe_tokenizer(&[]);
+            let _ = tok.add_special_tokens([
+                tokenizers::AddedToken::from("<|s|>", true),
+                tokenizers::AddedToken::from("<|e|>", true),
+                tokenizers::AddedToken::from("<think>", true),
+                tokenizers::AddedToken::from("</think>", true),
+            ]);
+            let ord = byte_level_bpe_tokenizer(&[]);
+            let mut defaults = Map::new();
+            defaults.insert("add_generation_prompt".into(), Json::Bool(true));
+            Frontend {
+                prompt_encoder: PromptEncoder::Jinja,
+                image_placeholder_token_id: None,
+                ordinary_tokenizer: ord,
+                controls: Default::default(),
+                spelled_image_placeholder: None,
+                template_encoding: TemplateEncoding::Text,
+                tokenizer: tok,
+                straddle_half: 4,
+                template: Some(jinja::CompiledTemplate::compile(source).unwrap()),
+                template_source: source.to_owned(),
+                bos_token_id: None,
+                vocabulary_bytes: Default::default(),
+                effort_levels: Default::default(),
+                inline_system_messages: Default::default(),
+                json_template_support: Default::default(),
+                generation_prompt_prefix_invariant: Default::default(),
+                defaults,
+                encode_threads: EncodeThreadBudget::new(1),
+            }
+        };
+
+        // Prefix-invariant template: always emits <think></think> even when reasoning is stripped.
+        let invariant_src = concat!(
+            "{%- for m in messages -%}",
+            "{{- '<|s|>' + m.role + '\n' -}}",
+            "{%- if m.role == 'assistant' -%}",
+            "{{- '<think>' + (m.reasoning_content | default('')) + '</think>' + m.content -}}",
+            "{%- else -%}{{- m.content -}}{%- endif -%}",
+            "{{- '<|e|>\n' -}}{%- mark -%}{%- endfor -%}",
+            "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n<think>' -}}{%- endif -%}",
+        );
+        let fe_inv = make_frontend(invariant_src);
+        assert!(fe_inv.generation_prompt_is_prefix_invariant(&Map::new()));
+
+        // Stripping template: omits <think> on historical assistant turns without reasoning.
+        let stripping_src = concat!(
+            "{%- for m in messages -%}",
+            "{{- '<|s|>' + m.role + '\n' -}}",
+            "{%- if m.role == 'assistant' and m.reasoning_content is defined and loop.last -%}",
+            "{{- '<think>' + m.reasoning_content + '</think>' + m.content -}}",
+            "{%- else -%}{{- m.content -}}{%- endif -%}",
+            "{{- '<|e|>\n' -}}{%- mark -%}{%- endfor -%}",
+            "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n<think>' -}}{%- endif -%}",
+        );
+        let fe_strip = make_frontend(stripping_src);
+        assert!(!fe_strip.generation_prompt_is_prefix_invariant(&Map::new()));
+
+        // Trailing-message mutation detection across RenderedPrefix turns.
+        let turn0_msgs = [
+            serde_json::json!({"role": "system", "content": "Sys"}),
+            serde_json::json!({"role": "user", "content": "User0"}),
+            serde_json::json!({"role": "user", "content": "Eph0"}),
+        ];
+        let turn1_mutated = [
+            serde_json::json!({"role": "system", "content": "Sys"}),
+            serde_json::json!({"role": "user", "content": "User0"}),
+            serde_json::json!({"role": "assistant", "content": "A0"}),
+            serde_json::json!({"role": "user", "content": "Tool1"}),
+            serde_json::json!({"role": "user", "content": "Eph1"}),
+        ];
+        let turn1_normal = [
+            serde_json::json!({"role": "system", "content": "Sys"}),
+            serde_json::json!({"role": "user", "content": "User0"}),
+            serde_json::json!({"role": "user", "content": "Eph0"}),
+            serde_json::json!({"role": "assistant", "content": "A0"}),
+            serde_json::json!({"role": "user", "content": "Tool1"}),
+        ];
+        let (_, p0, _) = fe_inv.render_chat_with_prefix(&turn0_msgs, &Map::new(), None).unwrap();
+        let p0 = p0.unwrap();
+        let (_, p1_mut, _) = fe_inv.render_chat_with_prefix(&turn1_mutated, &Map::new(), Some(&p0)).unwrap();
+        let (_, p1_norm, _) = fe_inv.render_chat_with_prefix(&turn1_normal, &Map::new(), Some(&p0)).unwrap();
+        assert!(p0.trailing_message_mutated(p1_mut.as_ref().unwrap(), 3));
+        assert!(!p0.trailing_message_mutated(p1_norm.as_ref().unwrap(), 3));
+    }
+
+    #[test]
     fn advisory_effort_uses_the_prepared_templates_vocabulary() {
         for (levels, expected) in [
             ("['low','medium','xhigh']", ["low", "medium", "xhigh"]),
@@ -2956,6 +3162,7 @@ mod tests {
                 effort_levels: Default::default(),
                 inline_system_messages: Default::default(),
                 json_template_support: Default::default(),
+                generation_prompt_prefix_invariant: Default::default(),
                 defaults: Map::new(),
                 encode_threads: EncodeThreadBudget::new(1),
             };
@@ -3011,6 +3218,7 @@ mod tests {
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
+            generation_prompt_prefix_invariant: Default::default(),
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
             controls: Default::default(),
             spelled_image_placeholder: None,

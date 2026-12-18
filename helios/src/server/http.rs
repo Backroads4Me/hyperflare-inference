@@ -437,13 +437,22 @@ pub(super) async fn start_generation(
         )
         .map_err(preparation_error)?;
         let capture_prefix = capture_state;
+        let chat_prefix_keys = (protocol == Protocol::Chat && !count)
+            .then(|| chat_prefix_cache_keys(&decoded.request))
+            .flatten();
+        if previous_prefix.is_none()
+            && let Some((full_key, head_key)) = chat_prefix_keys
+            && let Ok(mut cache) = prepare_state.chat_prefixes.lock()
+        {
+            previous_prefix = cache.lookup(full_key, head_key);
+        }
         let warmup_only = protocol == Protocol::Responses && !decoded.generate;
         let choices = decoded.request.choices;
         let prompt_count = size / choices;
         let mut prepared = Vec::with_capacity(size);
         for prompt_index in 0..prompt_count {
             let base_index = prompt_index * choices;
-            let first = request::prepare_validated_inference_with_prefix(
+            let mut first = request::prepare_validated_inference_with_prefix(
                 &prepare_state.frontend,
                 prepare_state.images.as_deref(),
                 grammar,
@@ -457,9 +466,17 @@ pub(super) async fn start_generation(
                 } else {
                     None
                 },
-                capture_prefix && base_index == 0,
+                (capture_prefix || chat_prefix_keys.is_some()) && base_index == 0,
             )
             .map_err(preparation_error)?;
+            if !capture_prefix
+                && base_index == 0
+                && let Some((full_key, head_key)) = chat_prefix_keys
+                && let Some(prefix) = first.prefix.take()
+                && let Ok(mut cache) = prepare_state.chat_prefixes.lock()
+            {
+                cache.store(full_key, head_key, Arc::new(prefix));
+            }
             let base_seed = first.prompt.sampling.seed;
             let clones: Vec<_> = (1..choices)
                 .map(|choice_offset| {
@@ -1525,4 +1542,131 @@ mod tests {
             }
         }
     }
+}
+
+/// Bounded LRU cache of verified [`RenderedPrefix`] handles for multi-turn HTTP
+/// `/v1/chat/completions` tokenization reuse.
+#[derive(Default)]
+pub(super) struct ChatPrefixCache {
+    entries: std::collections::VecDeque<ChatPrefixEntry>,
+    total_bytes: usize,
+}
+
+struct ChatPrefixEntry {
+    full_key: u64,
+    head_key: u64,
+    bytes: usize,
+    prefix: Arc<crate::frontend::RenderedPrefix>,
+}
+
+const CHAT_PREFIX_CACHE_CAPACITY: usize = 16;
+const CHAT_PREFIX_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+impl ChatPrefixCache {
+    pub(super) fn lookup(&mut self, full_key: u64, head_key: u64) -> Option<Arc<crate::frontend::RenderedPrefix>> {
+        let pos = self
+            .entries
+            .iter()
+            .rposition(|e| e.full_key == full_key)
+            .or_else(|| self.entries.iter().rposition(|e| e.head_key == head_key))?;
+        let entry = self.entries.remove(pos)?;
+        let prefix = Arc::clone(&entry.prefix);
+        self.entries.push_back(entry);
+        Some(prefix)
+    }
+
+    pub(super) fn store(&mut self, full_key: u64, head_key: u64, prefix: Arc<crate::frontend::RenderedPrefix>) {
+        let bytes = prefix.estimated_bytes();
+        if bytes > CHAT_PREFIX_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.full_key == full_key)
+            && let Some(old) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        while self.entries.len() >= CHAT_PREFIX_CACHE_CAPACITY
+            || self.total_bytes.saturating_add(bytes) > CHAT_PREFIX_CACHE_MAX_BYTES
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back(ChatPrefixEntry {
+            full_key,
+            head_key,
+            bytes,
+            prefix,
+        });
+    }
+}
+
+fn hash_message_for_prefix(hasher: &mut impl std::hash::Hasher, message: &inference::Message) {
+    use std::hash::Hash;
+    (message.role as u8).hash(hasher);
+    message.phase.hash(hasher);
+    message.parts.len().hash(hasher);
+    for part in &message.parts {
+        match part {
+            inference::Part::Text(t) => {
+                0u8.hash(hasher);
+                t.hash(hasher);
+            }
+            inference::Part::Image(u) => {
+                1u8.hash(hasher);
+                u.hash(hasher);
+            }
+            inference::Part::Reasoning(r) => {
+                2u8.hash(hasher);
+                r.hash(hasher);
+            }
+            inference::Part::ToolCall {
+                id,
+                name,
+                arguments_source,
+                ..
+            } => {
+                3u8.hash(hasher);
+                id.hash(hasher);
+                name.hash(hasher);
+                arguments_source.hash(hasher);
+            }
+            inference::Part::ToolResult {
+                id,
+                name,
+                is_error,
+                content,
+            } => {
+                4u8.hash(hasher);
+                id.hash(hasher);
+                name.hash(hasher);
+                is_error.hash(hasher);
+                content.len().hash(hasher);
+            }
+        }
+    }
+}
+
+fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
+    use std::hash::{Hash, Hasher};
+    let inference::Input::Conversation(messages) = &request.input else {
+        return None;
+    };
+    let first = messages.first()?;
+    let mut head = std::collections::hash_map::DefaultHasher::new();
+    request.tools.len().hash(&mut head);
+    for tool in &request.tools {
+        tool.name.hash(&mut head);
+        tool.namespace.hash(&mut head);
+        tool.description.hash(&mut head);
+    }
+    hash_message_for_prefix(&mut head, first);
+    let head_key = head.finish();
+    let mut full = head;
+    if let Some(second) = messages.get(1) {
+        hash_message_for_prefix(&mut full, second);
+    }
+    Some((full.finish(), head_key))
 }
