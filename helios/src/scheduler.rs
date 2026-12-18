@@ -4761,14 +4761,24 @@ impl RequestScheduler {
                 self.request(handle)?.window_snapshot
             } else if let Some(capture) = armed {
                 if self.checkpoint_copy_allowed(handle, capture)? {
-                    let discovering = !Self::is_unconditional_checkpoint_copy(
+                    let is_unconditional = Self::is_unconditional_checkpoint_copy(
                         self.request(handle)?,
                         capture,
-                    ) && self.costs.measured_duration(GraphKind::Snapshot, 1).is_none();
-                    if discovering {
+                    );
+                    let measured_copy_ns = self.costs.measured_duration(GraphKind::Snapshot, 1);
+                    if !is_unconditional && measured_copy_ns.is_none() {
                         self.snapshot_discovery = Some(handle);
                     }
-                    self.request_mut(handle)?.checkpoint_copy_ns = capture.copy_ns;
+                    let copy_ns = if !is_unconditional && capture.copy_ns == 0 {
+                        measured_copy_ns.unwrap_or(0)
+                    } else {
+                        capture.copy_ns
+                    };
+                    let request = self.request_mut(handle)?;
+                    if copy_ns > capture.copy_ns {
+                        request.checkpoints.reserve_copy(copy_ns - capture.copy_ns);
+                    }
+                    request.checkpoint_copy_ns = copy_ns;
                     Some(capture.snapshot)
                 } else {
                     self.request_mut(handle)?.checkpoints.refund_copy(capture.copy_ns);

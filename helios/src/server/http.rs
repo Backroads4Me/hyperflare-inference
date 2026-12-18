@@ -1666,6 +1666,40 @@ fn hash_message_for_prefix(hasher: &mut impl std::hash::Hasher, message: &infere
     }
 }
 
+fn hash_json_for_prefix(hasher: &mut impl std::hash::Hasher, value: &serde_json::Value) {
+    use std::hash::Hash;
+    match value {
+        serde_json::Value::Null => 0u8.hash(hasher),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(hasher);
+            n.hash(hasher);
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(hasher);
+            s.hash(hasher);
+        }
+        serde_json::Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_json_for_prefix(hasher, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (k, v) in map {
+                k.hash(hasher);
+                hash_json_for_prefix(hasher, v);
+            }
+        }
+    }
+}
+
 fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
     use std::hash::{Hash, Hasher};
     let inference::Input::Conversation(messages) = &request.input else {
@@ -1674,11 +1708,40 @@ fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
     let first = messages.first()?;
     let mut head = std::collections::hash_map::DefaultHasher::new();
     request.options.cache_salt.hash(&mut head);
+    request.options.template.len().hash(&mut head);
+    if !request.options.template.is_empty() {
+        let mut entries: Vec<_> = request.options.template.iter().collect();
+        entries.sort_unstable_by_key(|(k, _)| k.as_str());
+        for (k, v) in entries {
+            k.hash(&mut head);
+            hash_json_for_prefix(&mut head, v);
+        }
+    }
+    match &request.tool_choice {
+        inference::ToolChoice::Auto => 0u8.hash(&mut head),
+        inference::ToolChoice::None => 1u8.hash(&mut head),
+        inference::ToolChoice::Required => 2u8.hash(&mut head),
+        inference::ToolChoice::Named(name) => {
+            3u8.hash(&mut head);
+            name.hash(&mut head);
+        }
+    }
     request.tools.len().hash(&mut head);
     for tool in &request.tools {
         tool.name.hash(&mut head);
         tool.namespace.hash(&mut head);
         tool.description.hash(&mut head);
+        tool.strict.hash(&mut head);
+        match &tool.raw_parameters {
+            Some(raw) => {
+                1u8.hash(&mut head);
+                raw.hash(&mut head);
+            }
+            None => {
+                0u8.hash(&mut head);
+                hash_json_for_prefix(&mut head, &tool.parameters);
+            }
+        }
     }
     hash_message_for_prefix(&mut head, first);
     let head_key = head.finish();
@@ -1770,6 +1833,75 @@ mod chat_prefix_cache_tests {
         assert_ne!(
             chat_prefix_cache_keys(&sample_request(None, tc1)).unwrap(),
             chat_prefix_cache_keys(&sample_request(None, tc2)).unwrap()
+        );
+
+        let base_msg = inference::Message {
+            role: inference::Role::User,
+            parts: vec![inference::Part::Text("hello".into())],
+            phase: None,
+        };
+        let mut tool_a = sample_request(None, base_msg.clone());
+        tool_a.tools.push(inference::Tool {
+            name: "f".into(),
+            namespace: None,
+            namespace_description: None,
+            description: "desc".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: false,
+            custom: false,
+            grammar: None,
+        });
+        let mut tool_b = tool_a.clone();
+        tool_b.tools[0].parameters =
+            serde_json::json!({"type": "object", "properties": {"b": {"type": "integer"}}});
+        assert_ne!(
+            chat_prefix_cache_keys(&tool_a).unwrap(),
+            chat_prefix_cache_keys(&tool_b).unwrap()
+        );
+        let mut tool_strict = tool_a.clone();
+        tool_strict.tools[0].strict = true;
+        assert_ne!(
+            chat_prefix_cache_keys(&tool_a).unwrap(),
+            chat_prefix_cache_keys(&tool_strict).unwrap()
+        );
+        let mut choice_req = tool_a.clone();
+        choice_req.tool_choice = inference::ToolChoice::Required;
+        assert_ne!(
+            chat_prefix_cache_keys(&tool_a).unwrap(),
+            chat_prefix_cache_keys(&choice_req).unwrap()
+        );
+        let mut tmpl_a = sample_request(None, base_msg.clone());
+        tmpl_a
+            .options
+            .template
+            .insert("reasoning_effort".into(), serde_json::json!("high"));
+        tmpl_a
+            .options
+            .template
+            .insert("clear_thinking".into(), serde_json::json!(true));
+        let mut tmpl_reordered = sample_request(None, base_msg.clone());
+        tmpl_reordered
+            .options
+            .template
+            .insert("clear_thinking".into(), serde_json::json!(true));
+        tmpl_reordered
+            .options
+            .template
+            .insert("reasoning_effort".into(), serde_json::json!("high"));
+        assert_eq!(
+            chat_prefix_cache_keys(&tmpl_a).unwrap(),
+            chat_prefix_cache_keys(&tmpl_reordered).unwrap()
+        );
+        let mut tmpl_diff = sample_request(None, base_msg);
+        tmpl_diff
+            .options
+            .template
+            .insert("reasoning_effort".into(), serde_json::json!("low"));
+        assert_ne!(
+            chat_prefix_cache_keys(&tmpl_a).unwrap(),
+            chat_prefix_cache_keys(&tmpl_diff).unwrap()
         );
     }
 }

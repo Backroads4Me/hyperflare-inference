@@ -1116,6 +1116,8 @@ pub struct Frontend {
     inline_system_messages: std::sync::OnceLock<bool>,
     json_template_support: std::sync::OnceLock<JsonTemplateSupport>,
     generation_prompt_prefix_invariant: std::sync::OnceLock<bool>,
+    generation_prompt_prefix_invariant_overrides:
+        std::sync::Mutex<Vec<(Vec<(String, Json)>, bool)>>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
 }
@@ -1135,6 +1137,8 @@ impl EncodedSpans {
         self.index.iter().map(|&u| self.unique[u].0.len()).sum()
     }
 }
+
+const MAX_PREFIX_INVARIANT_OVERRIDE_CACHE: usize = 16;
 
 const NON_FORMATTING_TEMPLATE_KEYS: &[&str] = &[
     "add_generation_prompt",
@@ -1327,7 +1331,33 @@ impl Frontend {
                 .generation_prompt_prefix_invariant
                 .get_or_init(|| self.probe_generation_prompt_prefix_invariant(None));
         }
-        self.probe_generation_prompt_prefix_invariant(Some(options))
+        let mut overrides: Vec<(String, Json)> = options
+            .iter()
+            .filter(|(key, value)| {
+                !NON_FORMATTING_TEMPLATE_KEYS.contains(&key.as_str())
+                    && self.defaults.get(*key) != Some(*value)
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        overrides.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if let Ok(mut cache) = self.generation_prompt_prefix_invariant_overrides.lock()
+            && let Some(pos) = cache.iter().position(|(cached, _)| cached == &overrides)
+        {
+            let entry = cache.remove(pos);
+            let result = entry.1;
+            cache.push(entry);
+            return result;
+        }
+        let result = self.probe_generation_prompt_prefix_invariant(Some(options));
+        if let Ok(mut cache) = self.generation_prompt_prefix_invariant_overrides.lock() {
+            if let Some(pos) = cache.iter().position(|(cached, _)| cached == &overrides) {
+                cache.remove(pos);
+            } else if cache.len() >= MAX_PREFIX_INVARIANT_OVERRIDE_CACHE {
+                cache.remove(0);
+            }
+            cache.push((overrides, result));
+        }
+        result
     }
 
     fn probe_generation_prompt_prefix_invariant(
@@ -1658,6 +1688,7 @@ impl Frontend {
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
             generation_prompt_prefix_invariant: Default::default(),
+            generation_prompt_prefix_invariant_overrides: Default::default(),
             tokenizer,
             straddle_half,
             ordinary_tokenizer,
@@ -2966,6 +2997,7 @@ mod tests {
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
             generation_prompt_prefix_invariant: Default::default(),
+            generation_prompt_prefix_invariant_overrides: Default::default(),
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
         }
@@ -3075,6 +3107,7 @@ mod tests {
                 inline_system_messages: Default::default(),
                 json_template_support: Default::default(),
                 generation_prompt_prefix_invariant: Default::default(),
+                generation_prompt_prefix_invariant_overrides: Default::default(),
                 defaults,
                 encode_threads: EncodeThreadBudget::new(1),
             }
@@ -3154,6 +3187,58 @@ mod tests {
         let mut tools_opts = Map::new();
         tools_opts.insert("tools".into(), Json::Array(vec![]));
         assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&tools_opts));
+
+        // Non-default overrides are memoized in a bounded cache regardless of key order and
+        // without retaining duplicate entries.
+        assert_eq!(
+            fe_kwarg
+                .generation_prompt_prefix_invariant_overrides
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut clear_opts_with_tools = Map::new();
+        clear_opts_with_tools.insert("tools".into(), Json::Array(vec![Json::String("x".into())]));
+        clear_opts_with_tools.insert("clear_thinking".into(), Json::Bool(true));
+        assert!(!fe_kwarg.generation_prompt_is_prefix_invariant(&clear_opts_with_tools));
+        assert_eq!(
+            fe_kwarg
+                .generation_prompt_prefix_invariant_overrides
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut reordered_a = Map::new();
+        reordered_a.insert("clear_thinking".into(), Json::Bool(false));
+        reordered_a.insert("reasoning_effort".into(), Json::String("high".into()));
+        assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&reordered_a));
+        let mut reordered_b = Map::new();
+        reordered_b.insert("reasoning_effort".into(), Json::String("high".into()));
+        reordered_b.insert("clear_thinking".into(), Json::Bool(false));
+        assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&reordered_b));
+        assert_eq!(
+            fe_kwarg
+                .generation_prompt_prefix_invariant_overrides
+                .lock()
+                .unwrap()
+                .len(),
+            2
+        );
+        for i in 0..(MAX_PREFIX_INVARIANT_OVERRIDE_CACHE + 4) {
+            let mut opts = Map::new();
+            opts.insert("reasoning_effort".into(), Json::String(format!("lvl-{i}")));
+            assert!(fe_kwarg.generation_prompt_is_prefix_invariant(&opts));
+        }
+        assert_eq!(
+            fe_kwarg
+                .generation_prompt_prefix_invariant_overrides
+                .lock()
+                .unwrap()
+                .len(),
+            MAX_PREFIX_INVARIANT_OVERRIDE_CACHE
+        );
     }
 
     #[test]
@@ -3183,6 +3268,7 @@ mod tests {
                 inline_system_messages: Default::default(),
                 json_template_support: Default::default(),
                 generation_prompt_prefix_invariant: Default::default(),
+                generation_prompt_prefix_invariant_overrides: Default::default(),
                 defaults: Map::new(),
                 encode_threads: EncodeThreadBudget::new(1),
             };
@@ -3239,6 +3325,7 @@ mod tests {
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
             generation_prompt_prefix_invariant: Default::default(),
+            generation_prompt_prefix_invariant_overrides: Default::default(),
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
             controls: Default::default(),
             spelled_image_placeholder: None,

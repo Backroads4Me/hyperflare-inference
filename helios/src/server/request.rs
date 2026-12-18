@@ -593,8 +593,9 @@ fn prepare_inference_inner(
         && previous_prefix
             .zip(prefix.as_ref())
             .is_some_and(|(prev, next)| prev.trailing_message_mutated(next, min_prev_boundaries));
-    let prefix_invariant_gen_prompt =
-        raw.is_none() && frontend.generation_prompt_is_prefix_invariant(&options);
+    let starts_reasoning = output
+        .as_ref()
+        .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
     let preserve_message_anchor = if trailing_message_mutated {
         let last_message_end = prefix
             .as_ref()
@@ -615,12 +616,10 @@ fn prepare_inference_inner(
             message_boundaries.pop();
         }
         true
-    } else if prefix_invariant_gen_prompt {
+    } else if !starts_reasoning || count_only {
         false
     } else {
-        output
-            .as_ref()
-            .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning)
+        !(raw.is_none() && frontend.generation_prompt_is_prefix_invariant(&options))
     };
     let sampling_clamps = if no_output {
         SamplingClamps::default()
