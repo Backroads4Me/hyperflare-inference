@@ -490,6 +490,40 @@ impl<L> Index<L> {
         }
     }
 
+    /// Advance the LRU access clock for `key` and all of its indexed ancestors.
+    /// Refresh access order on `key` and all its ancestors in one walk, optionally
+    /// updating `last_used` (when `max_age` is enabled) and invoking `visit` on each
+    /// node's location payload.
+    pub fn visit_ancestors_at(
+        &mut self,
+        key: &PrefixKey,
+        tick: u64,
+        mut visit: impl FnMut(&mut L),
+    ) {
+        self.clock = self.clock.max(tick);
+        let now = (!self.max_age.is_zero()).then(SystemTime::now);
+        let mut cursor = Some(*key);
+        while let Some(current) = cursor {
+            let Some(node) = self.nodes.get_mut(&current) else {
+                break;
+            };
+            if node.accessed != tick {
+                self.order.remove(&(node.accessed, current));
+                node.accessed = tick;
+                self.order.insert((tick, current));
+            }
+            if let Some(now) = now {
+                node.last_used = now;
+            }
+            visit(&mut node.location);
+            cursor = node.parent;
+        }
+    }
+
+    pub fn access_ancestors_at(&mut self, key: &PrefixKey, tick: u64) {
+        self.visit_ancestors_at(key, tick, |_| {});
+    }
+
     /// Remove exactly one unpinned leaf, preserving its ancestry anchors.
     pub fn remove_node(&mut self, key: &PrefixKey) -> Result<Node<L>> {
         let node = self
@@ -840,11 +874,10 @@ impl<L> Index<L> {
             .find(|node| {
                 node.ready
                     && node.pins == 0
+                    && (node.children() == 0 || (need_row && node.row))
                     && evictable(node)
                     && (node.children() == 0
-                        || (need_row
-                            && node.row
-                            && self.has_row_below(&node.key, |n| n.ready && n.row)))
+                        || self.has_row_below(&node.key, |n| n.ready && n.row))
             })
             .map(|node| node.key)
     }

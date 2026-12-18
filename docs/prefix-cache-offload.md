@@ -384,9 +384,10 @@ contiguous VMA before CUDA registration.
   where
   `headroom = clamp(5% of retention_slots, 2 × max(row_slots, 1), 10% of retention_slots)`
   and clean ancestors blocked behind unpersisted descendants are excluded from
-  `reclaimable_clean`. Pool-only capture buffers drop moved records immediately
-  once unpinned. Undrained copiers leak their mapping at close rather than
-  freeing memory under active DMA.
+  `reclaimable_clean`. Compressed pool-only capture buffers drop moved records
+  immediately once unpinned; uncompressed pool-only serving copies directly from
+  GPU VRAM into pool windows. Undrained copiers leak their mapping at close rather
+  than freeing memory under active DMA.
 - **NUMA split pool vs registered pool.** Because `cuMemHostRegister` maps host
   memory into every GPU's page tables (1:512 device memory cost), standalone
   memory-only stores without disk or pool split slabs per rank via `cuMemCreate`
@@ -443,7 +444,8 @@ contiguous VMA before CUDA registration.
   open until republished.
 - **Shutdown drain (`--prefix-cache-drain-on-shutdown[=DURATION]`).** Off by
   default. Saves parked DRAM records to local disk (recent endpoints first after
-  required ancestors) or to the pool when DRAM feeds the manager directly,
+  required ancestors) or to the pool when DRAM feeds the manager directly, and
+  drains in-flight direct GPU-to-pool puts in uncompressed pool-only mode,
   accepting bare flag (unlimited), positive duration, or `=off`. When the local
   disk tier is full, the drain may thin redundant rows and evict committed disk
   leaves strictly colder than the incoming DRAM record (never evicting warmer
@@ -610,8 +612,10 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   polling runs at `50 µs` (`2 ms` otherwise); idle multi-host disk peers sleep
   on `poll(POLLIN)` on Unix (`1 ms` otherwise). Direct I/O isolates the OS page
   cache from normal record writes; all queues and slab pools are fixed and
-  bounded at startup. Manager write-back workers and 270 s shutdown budgeting are
-  specified in
+  bounded at startup. Manager write-back workers, load-adaptive NVMe admission
+  (absorbing DRAM overflow below 80% of `--nvme` and shedding unpromoted
+  zero-hit leaves in RAM at `>= 80%`), `--memory` sizing guidance, and 270 s
+  shutdown budgeting are specified in
   [`selene-manager/README.md#sizing-lifecycle-and-recovery`](../selene-manager/README.md#sizing-lifecycle-and-recovery).
 
 ### 2.11 Configuration and defaults
@@ -834,24 +838,29 @@ worker hooks:
   equivalent local copy after drain, never replanning other pool sources.
 - **Remote staging and multi-host pools:** against a remote manager, the
   instance registers private staging of
-  `(claim_slots + max_open_puts + export_slots) × window_credits` slots (16
-  default), each `max(4 MiB, page_record, row_record)` (`>= 64 MiB`). Copy
+  `(claim_slots + max_open_puts + export_slots) × window_credits` slots (28
+  default with 8 claim slots, 4 open puts, 2 export slots, and 2 window
+  credits), each `max(4 MiB, page_record, row_record)` (`>= 112 MiB`). Copy
   priority is fixed (neighbour GPU, host DRAM, host NVMe, remote NVMe) with no
   synthetic startup transfers; failed and row-only restores do not update rates.
   For multi-host pooled instances, rank 0 owns the session and peers run rank
   agents (all ranks must approve and register before cache sizing; local
   retention is disk-only; internal pool links carry secrets and tokens in
   plaintext on the cluster fabric).
-- **Pool-only capture buffer and shutdown drain:** with only a pool and all
-  ranks in one process, Flare registers a CPU-readable capture buffer of
+- **Pool-only direct GPU puts, capture buffer, and shutdown drain:** with only
+  a pool and all ranks in one process, uncompressed serving uses direct GPU
+  puts (`PutSource::Gpu`), sending `PutBegin(ancestors)` before any D2H copy
+  and copying only unheld tail pages straight into manager pool windows with no
+  private capture buffer. When `--lossless-kv-compression` is enabled in
+  pool-only mode, Flare registers a CPU-readable capture buffer of
   `max(automatic_intake, min(gpu_pages, ceil(max_seq / page_tokens)) + row_slots)`
-  bounded by host budget, capping GPU page capacity so one full chain plus one
+  bounded by host budget so records can be encoded before announcing
+  `PackedOffer` lengths, capping GPU page capacity so one full chain plus one
   row fits (failing `host budget cannot hold a full pool capture` if even the
-  minimum cannot fit). Up to 4 completed leaves retire concurrently while the
-  manager accepts puts; multi-host pool-only instances only restore.
-  DRAM-to-pool shutdown drain skips clean handed-over records, stops early when
-  the manager cannot accept, and cancels unfinished puts before closing the
-  copier.
+  minimum cannot fit). Up to 4 puts run concurrently while the manager accepts
+  puts; multi-host pool-only instances only restore. DRAM-to-pool shutdown
+  drain skips clean handed-over records, stops early when the manager cannot
+  accept, and cancels unfinished puts before closing the copier.
 
 ## 3. Crate boundaries
 
@@ -916,8 +925,8 @@ gauges (`StoreStats.inbound_rate`, `StoreStats.pool_inbound_rates`) report
 **wall-clock** end-to-end transfer throughput so operators see live contention,
 while restore admission pricing (`HostHit::estimated_seconds`, `worth_restore`,
 `RestoreWait`), GDSF offload-cost hints (`StoreStats.active_inbound_rate`),
-pool-vs-local degradation ranking, and write-side spill profitability use
-**active** transfer time (`Reply::active_elapsed`, slowest participating rank
+pool-vs-local degradation ranking, and local disk write-side spill profitability
+use **active** transfer time (`Reply::active_elapsed`, slowest participating rank
 from worker dequeue to reply—including codec and stream sync, excluding copier
 queue wait, `CopyEngineGate` wait, and host poll delay). On `DiskStore`,
 `bytes_in` credits restored payload bytes per completed fetch (raw for v1–v3,
@@ -942,7 +951,7 @@ reported waits, and independent data-channel peers use per-rank
 copier wait overlapping upstream source/storage/network readiness across
 pipelined windows remains in estimated excluded wait). Genuine storage,
 decode, or uncontended network slowdowns stay in active time and still
-suppress unprofitable restores and spills.
+suppress unprofitable restores and local disk spills.
 
 ## 5. Known limitations
 

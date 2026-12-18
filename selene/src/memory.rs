@@ -215,7 +215,6 @@ pub struct MemoryRecord {
     pub durable: bool,
     pub replication: crate::record::Replication,
     pub packed: Option<Arc<PackedMemory>>,
-    pub(crate) drain_skip_counted: bool,
 }
 
 impl MemoryRecord {
@@ -347,19 +346,6 @@ struct PoolHandover {
     descendant_row: bool,
 }
 
-/// Cached top-down pool eligibility state for one indexed record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PoolCoverage {
-    /// Whether this node is eligible for pool spill (standalone or fork-dedup).
-    eligible: bool,
-    /// Covered pages propagated to children (`self_pages` when persisted or
-    /// eligible, otherwise the nearest pool-anchor ancestor's pages).
-    covered_pages: u64,
-    /// Whether this node or an ancestor carries a row or is already persisted in
-    /// the pool, so a cold manager can anchor a put chain at or above it.
-    has_row_ancestor: bool,
-}
-
 /// The store's bookkeeping: the index, the pool, the per-record transfer
 /// state, and the counters. It submits windows through a caller-supplied
 /// function, so it is exercised without transfer threads.
@@ -417,10 +403,6 @@ struct Core {
     /// Announced records whose current local shape and role were acknowledged by
     /// the pool manager and are retained as cheaply-evictable clean L1 copies.
     persisted_in_pool: HashMap<PrefixKey, PoolHandover>,
-    /// Pool spill destination level and measured restore rate when attached to a pool.
-    pool_spill_policy: Option<crate::store::PoolSpillPolicy>,
-    /// Per-node top-down pool coverage and spill eligibility (populated iff `pool_spill_policy.is_some()`).
-    pool_coverage: HashMap<PrefixKey, PoolCoverage>,
     /// Keys evicted from a flat memory store since the last `take_evicted` call.
     evicted: Vec<PrefixKey>,
 }
@@ -434,13 +416,6 @@ enum ParentChoice<'a> {
     Waiting(PrefixKey),
     /// No offered ancestor is known: store a root holding the whole chain.
     Root,
-}
-
-/// Uncompressed logical chain bytes restored from the pool when starting at zero
-/// resident tokens, matching pool admission's byte-rate denominator in O(1).
-fn memory_pool_chain_bytes(layout: &Layout, node: &Node<MemoryRecord>) -> u64 {
-    let pages = node.key.consumed_tokens / layout.page_tokens;
-    layout.record_bytes_for(pages, node.row)
 }
 
 impl Core {
@@ -485,8 +460,6 @@ impl Core {
             thinning: HashSet::new(),
             announced: Default::default(),
             persisted_in_pool: HashMap::new(),
-            pool_spill_policy: None,
-            pool_coverage: HashMap::new(),
             evicted: Vec::new(),
         }
     }
@@ -756,7 +729,6 @@ impl Core {
             durable,
             replication: Default::default(),
             packed: None,
-            drain_skip_counted: false,
         };
         // The index requires a root's tail to cover its whole chain; a flat
         // store's roots hold only their checkpoint's tail, so their count is
@@ -774,13 +746,6 @@ impl Core {
             return Err(error);
         }
         self.record_epoch = self.record_epoch.wrapping_add(1);
-        if self.pool_spill_policy.is_some() {
-            let (parent_cov, parent_has_row) = parent
-                .and_then(|p| self.pool_coverage.get(&p))
-                .map_or((0, false), |cov| (cov.covered_pages, cov.has_row_ancestor));
-            let cov = self.eval_node_coverage(&self.index[&key], parent_cov, parent_has_row);
-            self.pool_coverage.insert(key, cov);
-        }
         // The newly inserted node starts unready (`!locally_evictable`), so its subtree is dirty.
         self.propagate_subtree_dirty(parent, 1);
         if let Some(p) = parent {
@@ -803,69 +768,49 @@ impl Core {
         if self.free_retention_slots() < needed {
             self.thin_rows_for(needed);
         }
+        let mut allow_unpersisted = self.retirement_saturated();
         if self.spill && self.retire_for(self.shortfall(needed)) {
-            return None;
+            allow_unpersisted = self.retirement_saturated();
+            if !allow_unpersisted {
+                return None;
+            }
         }
         while self.pool.free_slots() < needed.saturating_add(self.pool.intake_slots()) {
-            let Some(candidate) = self.index.candidate(row, |node| {
-                self.evictable(node)
-                    && (node.children() == 0
+            let candidate = self
+                .index
+                .candidate(row, |node| {
+                    (node.children() == 0
                         || (node.parent.is_some()
                             && node.ready_children() == 1
                             && node.location.capture_role == crate::CaptureRole::Endpoint))
-            }) else {
+                        && self.evictable(node)
+                })
+                .or_else(|| {
+                    allow_unpersisted
+                        .then(|| {
+                            self.index
+                                .candidate(false, |node| node.location.durable && node.children() == 0)
+                        })
+                        .flatten()
+                });
+            let Some(candidate) = candidate else {
                 return None;
             };
             if self.index[&candidate].children() == 0 {
-                let spill = self.spill;
+                let spill = self.spill && !allow_unpersisted;
                 let announced = &self.announced;
                 let persisted_in_pool = &self.persisted_in_pool;
-                let pool_coverage = &self.pool_coverage;
-                let layout = &self.layout;
-                let policy = self.pool_spill_policy;
                 self.record_epoch = self.record_epoch.wrapping_add(1);
                 let Ok(nodes) = self.index.remove(&candidate, |node| {
-                    let can_persist = pool_coverage
-                        .get(&node.key)
-                        .map_or(node.parent.is_some() || node.row, |cov| cov.has_row_ancestor);
+                    let can_persist = node.parent.is_some() || node.row;
                     let needs_spill = spill
                         && announced.contains(&node.key)
                         && !persisted_in_pool.contains_key(&node.key)
-                        && can_persist
-                        && policy.is_none_or(|p| {
-                            p.standalone_profitable(
-                                memory_pool_chain_bytes(layout, node),
-                                node.prefill_saved_ns,
-                            )
-                        });
+                        && can_persist;
                     !(node.location.durable && !needs_spill)
                 }) else {
                     return None;
                 };
-                if self.spill && !self.flat {
-                    for node in &nodes {
-                        let can_persist = self
-                            .pool_coverage
-                            .get(&node.key)
-                            .map_or(node.parent.is_some() || node.row, |cov| cov.has_row_ancestor);
-                        if !node.location.drain_skip_counted
-                            && self.announced.contains(&node.key)
-                            && !self.persisted_in_pool.contains_key(&node.key)
-                            && can_persist
-                            && self.pool_spill_policy.is_some_and(|p| {
-                                !p.standalone_profitable(
-                                    memory_pool_chain_bytes(&self.layout, node),
-                                    node.prefill_saved_ns,
-                                )
-                            })
-                        {
-                            self.stats.spill_skipped_unprofitable[1] += 1;
-                            self.stats.spill_skipped_unprofitable_bytes[1] +=
-                                self.layout
-                                    .record_bytes_for(node.tail_pages as u64, node.row);
-                        }
-                    }
-                }
                 self.stats.dropped[0] += if self.flat { 0 } else { nodes.len() as u64 };
                 self.release_removed(&nodes);
             } else {
@@ -937,9 +882,6 @@ impl Core {
     /// Whether `node` can be persisted to the pool: either `node` itself or an
     /// ancestor carries a row or is already acknowledged in the pool.
     fn can_persist_in_pool(&self, node: &Node<MemoryRecord>) -> bool {
-        if let Some(cov) = self.pool_coverage.get(&node.key) {
-            return cov.has_row_ancestor;
-        }
         let mut cursor = Some(node);
         while let Some(curr) = cursor {
             if curr.row || self.persisted_in_pool.contains_key(&curr.key) {
@@ -950,146 +892,91 @@ impl Core {
         false
     }
 
-    /// Whether `key` has an announced, durable, ready ancestor that has not yet
-    /// been cleanly handed off at its current shape and role.
+    /// Whether `key` has an announced, durable, ready, persistable ancestor that has
+    /// not yet been cleanly handed off at its current shape and role. Computed in a
+    /// single O(depth) walk from `key`'s parent to the root.
     fn has_unpersisted_ancestor(&self, key: &PrefixKey) -> bool {
         let mut cursor = self.index.node(key).and_then(|node| node.parent);
+        let mut saw_unpersisted_rowless = false;
         while let Some(ancestor) = cursor {
             let Some(node) = self.index.node(&ancestor) else {
                 break;
             };
+            let persisted = self.persisted_in_pool.contains_key(&ancestor);
+            let is_anchor = node.row || persisted;
+            if is_anchor && saw_unpersisted_rowless {
+                return true;
+            }
             if node.ready
                 && node.location.durable
                 && self.announced.contains(&ancestor)
-                && !self.persisted_in_pool.contains_key(&ancestor)
-                && self.can_persist_in_pool(node)
-                && self.spill_eligible_pool_node(node)
+                && !persisted
             {
-                return true;
+                if is_anchor {
+                    return true;
+                }
+                saw_unpersisted_rowless = true;
             }
             cursor = node.parent;
         }
         false
     }
 
-    /// Prune locally evictable, unprofitable leaves during shutdown drain and
-    /// account each uncounted pruned node once in `spill_skipped_unprofitable[1]`.
-    fn prune_unprofitable_drain_leaves(&mut self) {
-        if !self.spill || self.flat {
-            return;
+    /// Total slots pinned across all held retirement tips and their ancestor chains.
+    fn retirement_pinned_slots(&self) -> usize {
+        if self.held.is_empty() {
+            return 0;
         }
-        while let Some(key) = self.index.candidate(false, |node| {
-            self.locally_evictable(node) && !self.spill_eligible_pool_node(node)
-        }) {
-            let skipped_bytes = self.index.node(&key).and_then(|node| {
-                (!node.location.drain_skip_counted
-                    && self.announced.contains(&key)
-                    && !self.persisted_in_pool.contains_key(&key)
-                    && self.can_persist_in_pool(node))
-                .then(|| {
-                    self.layout
-                        .record_bytes_for(node.tail_pages as u64, node.row)
-                })
-            });
-            if self.remove_single_record(&key).is_err() {
-                break;
-            }
-            if let Some(bytes) = skipped_bytes {
-                self.stats.spill_skipped_unprofitable[1] += 1;
-                self.stats.spill_skipped_unprofitable_bytes[1] += bytes;
-            }
-            self.stats.progress += 1;
-        }
-    }
-
-    /// Account any remaining announced, unpersisted, non-retiring, unprofitable
-    /// records during shutdown drain whose final disposition is known (no active
-    /// or pending-drain descendant can still pull them into a cascade as a
-    /// required predecessor).
-    fn count_unprofitable_drain_skips(&mut self) {
-        if !self.spill || self.flat {
-            return;
-        }
-        let mut active_ancestors = HashSet::new();
-        for node in self.index.nodes() {
-            let active = !node.ready
-                || self.held.contains_key(&node.key)
-                || self.finishing.contains(&node.key)
-                || (node.location.durable
-                    && (!self.announced.contains(&node.key)
-                        || (!self.persisted_in_pool.contains_key(&node.key)
-                            && self.can_persist_in_pool(node)
-                            && self.spill_eligible_pool_node(node))));
-            if active {
-                let mut cursor = node.parent;
-                while let Some(anc) = cursor {
-                    if !active_ancestors.insert(anc) {
-                        break;
-                    }
-                    cursor = self.index.node(&anc).and_then(|n| n.parent);
-                }
-            }
-        }
-        for (parent_key, _) in &self.deferred {
-            let mut cursor = Some(*parent_key);
-            while let Some(anc) = cursor {
-                if !active_ancestors.insert(anc) {
+        let mut path = HashSet::new();
+        for tip in self.held.keys() {
+            let mut cursor = Some(*tip);
+            while let Some(key) = cursor {
+                if !path.insert(key) {
                     break;
                 }
-                cursor = self.index.node(&anc).and_then(|n| n.parent);
+                cursor = self.index[&key].parent;
             }
         }
-        let skipped: Vec<(PrefixKey, u64)> = self
-            .index
-            .nodes()
-            .filter(|node| {
-                node.ready
-                    && node.location.durable
-                    && !node.location.drain_skip_counted
-                    && !active_ancestors.contains(&node.key)
-                    && self.announced.contains(&node.key)
-                    && !self.persisted_in_pool.contains_key(&node.key)
-                    && !self.held.contains_key(&node.key)
-                    && !self.finishing.contains(&node.key)
-                    && self.can_persist_in_pool(node)
-                    && !self.spill_eligible_pool_node(node)
-            })
-            .map(|node| {
-                (
-                    node.key,
-                    self.layout
-                        .record_bytes_for(node.tail_pages as u64, node.row),
-                )
-            })
-            .collect();
-        for (key, bytes) in skipped {
-            if let Some(node) = self.index.node_mut(&key) {
-                node.location.drain_skip_counted = true;
-                self.stats.spill_skipped_unprofitable[1] += 1;
-                self.stats.spill_skipped_unprofitable_bytes[1] += bytes;
-            }
+        path.iter()
+            .map(|key| self.index[key].location.slots())
+            .sum()
+    }
+
+    /// True when warm L1 retirement holds have saturated either `MOVES_MAX` or 80% of
+    /// local retention capacity (with at least 2 holds active). Prevents a backed-up
+    /// downstream pool from pinning nearly all local DRAM and starving admission into a
+    /// `Retry(Slabs)` loop without prematurely evicting unpersisted warm records during
+    /// ordinary pool spill bursts.
+    fn retirement_saturated(&self) -> bool {
+        if self.pass_through || self.held.is_empty() {
+            return false;
         }
+        if self.held.len() >= crate::pool::cascade::MOVES_MAX {
+            return true;
+        }
+        let retention_cap = self.pool.slot_count().saturating_sub(self.pool.intake_slots());
+        self.held.len() >= 2
+            && self.retirement_pinned_slots().saturating_mul(5) >= retention_cap.saturating_mul(4)
     }
 
     /// Hold bounded cold leaves until they cover the missing slots.
-    /// A full tier waits while any such records remain held.
+    /// A full tier waits while any such records remain held, unless retirement is saturated.
     fn retire_for(&mut self, need_slots: usize) -> bool {
         if need_slots == 0 {
             return false;
         }
-        if self.draining {
-            self.prune_unprofitable_drain_leaves();
-        }
         let mut slots: usize = self.held.values().sum();
         for _ in 0..crate::pool::cascade::MOVES_MAX {
-            if slots >= need_slots || self.held.len() >= crate::pool::cascade::MOVES_MAX {
+            if slots >= need_slots
+                || self.held.len() >= crate::pool::cascade::MOVES_MAX
+                || self.retirement_saturated()
+            {
                 break;
             }
             let Some(key) = self.index.candidate(false, |node| {
                 node.location.durable
                     && self.announced.contains(&node.key)
                     && self.can_persist_in_pool(node)
-                    && self.spill_eligible_pool_node(node)
                     && (!self.persisted_in_pool.contains_key(&node.key)
                         || self.has_unpersisted_ancestor(&node.key))
             }) else {
@@ -1143,76 +1030,6 @@ impl Core {
             .has_row_below(key, |n| n.ready && self.offers_row(n))
     }
 
-    #[cfg(test)]
-    fn pool_chain_bytes(&self, key: &PrefixKey) -> u64 {
-        self.index
-            .node(key)
-            .map_or(0, |node| memory_pool_chain_bytes(&self.layout, node))
-    }
-
-    fn eval_node_coverage(
-        &self,
-        node: &Node<MemoryRecord>,
-        parent_covered_pages: u64,
-        parent_has_row_ancestor: bool,
-    ) -> PoolCoverage {
-        let self_pages = node.key.consumed_tokens / self.layout.page_tokens;
-        let persisted = self.persisted_in_pool.contains_key(&node.key);
-        let has_row_ancestor = parent_has_row_ancestor || node.row || persisted;
-        let eligible = if !has_row_ancestor {
-            false
-        } else {
-            let standalone = self.pool_spill_policy.is_none_or(|p| {
-                p.standalone_profitable(
-                    memory_pool_chain_bytes(&self.layout, node),
-                    node.prefill_saved_ns,
-                )
-            });
-            standalone
-                || (node.children() >= 2
-                    && crate::store::fork_dedup_profitable(
-                        self_pages.saturating_sub(parent_covered_pages),
-                        node.children(),
-                        self.layout.page_record_bytes,
-                        self.layout.row_record_bytes,
-                    ))
-        };
-        let is_anchor = eligible || persisted;
-        let covered_pages = if is_anchor {
-            self_pages
-        } else {
-            parent_covered_pages
-        };
-        PoolCoverage {
-            eligible,
-            covered_pages,
-            has_row_ancestor,
-        }
-    }
-
-    fn spill_eligible_pool_node(&self, node: &Node<MemoryRecord>) -> bool {
-        if self.pool_spill_policy.is_none() {
-            return true;
-        }
-        self.pool_coverage.get(&node.key).map_or_else(
-            || {
-                let (parent_cov, parent_has_row) = node
-                    .parent
-                    .and_then(|p| self.pool_coverage.get(&p))
-                    .map_or((0, false), |cov| (cov.covered_pages, cov.has_row_ancestor));
-                self.eval_node_coverage(node, parent_cov, parent_has_row)
-                    .eligible
-            },
-            |cov| cov.eligible,
-        )
-    }
-
-    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
-        self.index
-            .node(&key)
-            .is_none_or(|node| self.spill_eligible_pool_node(node))
-    }
-
     fn is_blocked(&self, key: &PrefixKey) -> bool {
         self.blocked_children.get(key).copied().unwrap_or(0) > 0
     }
@@ -1261,52 +1078,92 @@ impl Core {
     }
 
     fn recompute_clean_slots_unchecked(&mut self) {
-        self.pool_coverage.clear();
-        if !self.flat && self.pool_spill_policy.is_some() {
-            // Single top-down O(n) traversal from roots to leaves carrying
-            // `(covered_pages, has_row_ancestor)`.
-            let mut stack: Vec<(PrefixKey, u64, bool)> = self
-                .index
-                .nodes()
-                .filter(|node| node.parent.is_none())
-                .map(|node| (node.key, 0u64, false))
-                .collect();
-            while let Some((key, parent_covered, parent_has_row)) = stack.pop() {
-                let Some(node) = self.index.node(&key) else {
-                    continue;
-                };
-                let cov = self.eval_node_coverage(node, parent_covered, parent_has_row);
-                self.pool_coverage.insert(key, cov);
-                for &child in node.child_keys() {
-                    stack.push((child, cov.covered_pages, cov.has_row_ancestor));
-                }
-            }
-        }
-        self.clean_slots = self.index.nodes().map(|node| self.clean_slots(node)).sum();
+        // Memoize `can_persist_in_pool` once per node when pool spill is active so the
+        // entire clean-slot recomputation stays strictly O(N) even on deep chains.
+        let mut anchor_memo: HashMap<PrefixKey, bool> = if self.spill {
+            HashMap::with_capacity(self.index.len())
+        } else {
+            HashMap::new()
+        };
+        let mut path = Vec::new();
+        let mut clean_total = 0usize;
+        let mut clean_by_key: HashMap<PrefixKey, usize> = if self.flat {
+            HashMap::new()
+        } else {
+            HashMap::with_capacity(self.index.len())
+        };
         self.blocked_children.clear();
-        if self.flat {
-            self.reclaimable_clean_slots = self.clean_slots;
-            return;
-        }
-        // Each node is inserted into `marked` at most once -> strictly O(n) total work.
         let mut marked = HashSet::new();
         for node in self.index.nodes() {
-            if !self.locally_evictable(node) {
-                let mut cur = node.key;
-                while marked.insert(cur) {
-                    let Some(parent) = self.index.node(&cur).and_then(|n| n.parent) else {
-                        break;
-                    };
-                    *self.blocked_children.entry(parent).or_insert(0) += 1;
-                    cur = parent;
+            let evictable = if !node.location.durable {
+                false
+            } else if !self.spill
+                || !self.announced.contains(&node.key)
+                || self.persisted_in_pool.contains_key(&node.key)
+            {
+                true
+            } else {
+                let can_persist = if let Some(&cached) = anchor_memo.get(&node.key) {
+                    cached
+                } else {
+                    path.clear();
+                    let mut cur = Some(node.key);
+                    let mut found = false;
+                    while let Some(k) = cur {
+                        if let Some(&cached) = anchor_memo.get(&k) {
+                            found = cached;
+                            break;
+                        }
+                        let Some(n) = self.index.node(&k) else {
+                            break;
+                        };
+                        if n.row || self.persisted_in_pool.contains_key(&k) {
+                            found = true;
+                            anchor_memo.insert(k, true);
+                            break;
+                        }
+                        path.push(k);
+                        cur = n.parent;
+                    }
+                    for k in path.drain(..) {
+                        anchor_memo.insert(k, found);
+                    }
+                    found
+                };
+                !can_persist
+            };
+            let locally_evictable = node.ready && !node.pinned() && evictable;
+            let slots = if locally_evictable {
+                node.location.slots()
+            } else {
+                0
+            };
+            clean_total += slots;
+            if !self.flat {
+                if slots > 0 {
+                    clean_by_key.insert(node.key, slots);
+                }
+                if !locally_evictable {
+                    let mut cur = node.key;
+                    while marked.insert(cur) {
+                        let Some(parent) = self.index.node(&cur).and_then(|n| n.parent) else {
+                            break;
+                        };
+                        *self.blocked_children.entry(parent).or_insert(0) += 1;
+                        cur = parent;
+                    }
                 }
             }
         }
-        self.reclaimable_clean_slots = self
-            .index
-            .nodes()
-            .filter(|node| !self.blocked_children.contains_key(&node.key))
-            .map(|node| self.clean_slots(node))
+        self.clean_slots = clean_total;
+        if self.flat {
+            self.reclaimable_clean_slots = clean_total;
+            return;
+        }
+        self.reclaimable_clean_slots = clean_by_key
+            .iter()
+            .filter(|(key, _)| !self.blocked_children.contains_key(*key))
+            .map(|(_, &slots)| slots)
             .sum();
     }
 
@@ -1316,26 +1173,25 @@ impl Core {
         self.assert_clean_slots_invariant();
     }
 
-    fn set_pool_spill_policy(&mut self, policy: Option<crate::store::PoolSpillPolicy>) {
-        if self.flat || self.pool_spill_policy == policy {
-            return;
-        }
-        self.pool_spill_policy = policy;
-        self.recompute_clean_slots();
-        self.stats.progress += 1;
-    }
-
     fn evictable_with_persist(&self, node: &Node<MemoryRecord>, can_persist: bool) -> bool {
         let needs_spill = self.spill
             && self.announced.contains(&node.key)
             && !self.persisted_in_pool.contains_key(&node.key)
-            && can_persist
-            && self.spill_eligible_pool_node(node);
+            && can_persist;
         node.location.durable && !needs_spill
     }
 
     fn evictable(&self, node: &Node<MemoryRecord>) -> bool {
-        self.evictable_with_persist(node, self.can_persist_in_pool(node))
+        if !node.location.durable {
+            return false;
+        }
+        if !self.spill
+            || !self.announced.contains(&node.key)
+            || self.persisted_in_pool.contains_key(&node.key)
+        {
+            return true;
+        }
+        !self.can_persist_in_pool(node)
     }
 
     fn locally_evictable(&self, node: &Node<MemoryRecord>) -> bool {
@@ -1366,66 +1222,6 @@ impl Core {
         true
     }
 
-    fn propagate_pool_coverage_children(
-        &mut self,
-        parent_key: PrefixKey,
-        parent_covered: u64,
-        parent_has_row: bool,
-    ) {
-        if self.pool_spill_policy.is_none() {
-            return;
-        }
-        let Some(children) = self
-            .index
-            .node(&parent_key)
-            .map(|node| node.child_keys().to_vec())
-        else {
-            return;
-        };
-        let mut stack: Vec<(PrefixKey, u64, bool)> = children
-            .into_iter()
-            .map(|child| (child, parent_covered, parent_has_row))
-            .collect();
-        while let Some((key, inherited_covered, inherited_has_row)) = stack.pop() {
-            let Some(node) = self.index.node(&key) else {
-                continue;
-            };
-            let old_cov = self.pool_coverage.get(&key).copied();
-            let new_cov = self.eval_node_coverage(node, inherited_covered, inherited_has_row);
-            if old_cov == Some(new_cov) {
-                continue;
-            }
-            let before_clean = self.clean_slots(node);
-            let before_dirty = !self.locally_evictable(node);
-            let blocked = self.is_blocked(&key);
-            let parent = node.parent;
-            let children = if old_cov.map(|c| (c.covered_pages, c.has_row_ancestor))
-                != Some((new_cov.covered_pages, new_cov.has_row_ancestor))
-            {
-                node.child_keys().to_vec()
-            } else {
-                Vec::new()
-            };
-            self.pool_coverage.insert(key, new_cov);
-            let node = self.index.node(&key).unwrap();
-            let after_clean = self.clean_slots(node);
-            let after_dirty = !self.locally_evictable(node);
-            self.clean_slots = self.clean_slots - before_clean + after_clean;
-            if !self.flat {
-                if !blocked {
-                    self.reclaimable_clean_slots =
-                        self.reclaimable_clean_slots - before_clean + after_clean;
-                }
-                let delta =
-                    i32::from(after_dirty || blocked) - i32::from(before_dirty || blocked);
-                self.propagate_subtree_dirty(parent, delta);
-            }
-            for child in children {
-                stack.push((child, new_cov.covered_pages, new_cov.has_row_ancestor));
-            }
-        }
-    }
-
     fn update_clean_slots<R>(&mut self, key: &PrefixKey, mutate: impl FnOnce(&mut Self) -> R) -> R {
         let before = self.index.node(key).map(|node| {
             (
@@ -1433,30 +1229,11 @@ impl Core {
                 !self.locally_evictable(node),
                 self.is_blocked(key),
                 node.parent,
-                self.pool_coverage.get(key).copied(),
                 self.can_persist_in_pool(node),
             )
         });
         let out = mutate(self);
-        if let Some((before_clean, before_dirty, blocked, parent, before_cov, before_can_persist)) =
-            before
-        {
-            let new_cov = if self.pool_spill_policy.is_some() {
-                self.index.node(key).map(|node| {
-                    let (parent_cov, parent_has_row) = node
-                        .parent
-                        .and_then(|p| self.pool_coverage.get(&p))
-                        .map_or((0, false), |cov| (cov.covered_pages, cov.has_row_ancestor));
-                    self.eval_node_coverage(node, parent_cov, parent_has_row)
-                })
-            } else {
-                None
-            };
-            if let Some(cov) = new_cov {
-                self.pool_coverage.insert(*key, cov);
-            } else {
-                self.pool_coverage.remove(key);
-            }
+        if let Some((before_clean, before_dirty, blocked, parent, before_can_persist)) = before {
             let (after_clean, after_dirty, after_can_persist) = self
                 .index
                 .node(key)
@@ -1477,17 +1254,7 @@ impl Core {
                     i32::from(after_dirty || blocked) - i32::from(before_dirty || blocked);
                 self.propagate_subtree_dirty(parent, delta);
             }
-            if let Some(cov) = new_cov {
-                if before_cov.map(|c| (c.covered_pages, c.has_row_ancestor))
-                    != Some((cov.covered_pages, cov.has_row_ancestor))
-                {
-                    self.propagate_pool_coverage_children(
-                        *key,
-                        cov.covered_pages,
-                        cov.has_row_ancestor,
-                    );
-                }
-            } else if after_can_persist != before_can_persist {
+            if after_can_persist != before_can_persist {
                 self.recompute_clean_slots_unchecked();
             }
         }
@@ -1506,15 +1273,10 @@ impl Core {
         for (idx, node) in nodes.iter().enumerate() {
             self.thinning.remove(&node.key);
             let was_blocked = self.blocked_children.remove(&node.key).unwrap_or(0) > 0;
-            let can_persist = self.pool_coverage.get(&node.key).map_or_else(
-                || {
-                    surviving_has_anchor
-                        || nodes[idx..]
-                            .iter()
-                            .any(|anc| anc.row || self.persisted_in_pool.contains_key(&anc.key))
-                },
-                |cov| cov.has_row_ancestor,
-            );
+            let can_persist = surviving_has_anchor
+                || nodes[idx..]
+                    .iter()
+                    .any(|anc| anc.row || self.persisted_in_pool.contains_key(&anc.key));
             let locally_evictable =
                 node.ready && !node.pinned() && self.evictable_with_persist(node, can_persist);
             let node_clean = if locally_evictable {
@@ -1530,7 +1292,6 @@ impl Core {
             if idx + 1 == nodes.len() {
                 top_was_subtree_dirty = node_dirty || was_blocked;
             }
-            self.pool_coverage.remove(&node.key);
             self.persisted_in_pool.remove(&node.key);
             if self.flat {
                 self.evicted.push(node.key);
@@ -1649,34 +1410,6 @@ impl Core {
             assert!(
                 self.handover_valid(node, *handover),
                 "persisted_in_pool key {key:?} no longer matches acknowledged handover {handover:?}"
-            );
-        }
-        if self.pool_spill_policy.is_some() {
-            let mut expected_coverage = HashMap::new();
-            let mut stack: Vec<(PrefixKey, u64, bool)> = self
-                .index
-                .nodes()
-                .filter(|node| node.parent.is_none())
-                .map(|node| (node.key, 0u64, false))
-                .collect();
-            while let Some((key, parent_covered, parent_has_row)) = stack.pop() {
-                let Some(node) = self.index.node(&key) else {
-                    continue;
-                };
-                let cov = self.eval_node_coverage(node, parent_covered, parent_has_row);
-                expected_coverage.insert(key, cov);
-                for &child in node.child_keys() {
-                    stack.push((child, cov.covered_pages, cov.has_row_ancestor));
-                }
-            }
-            assert_eq!(
-                self.pool_coverage, expected_coverage,
-                "pool_coverage drifted from top-down index scan"
-            );
-        } else {
-            assert!(
-                self.pool_coverage.is_empty(),
-                "pool_coverage must be empty without a pool_spill_policy"
             );
         }
         for node in self.index.nodes() {
@@ -1880,19 +1613,6 @@ impl Core {
         })
     }
 
-    fn has_prunable_drain_leaf(&self, pinned: Option<PrefixKey>) -> bool {
-        if !self.draining || !self.spill || self.flat {
-            return false;
-        }
-        self.index
-            .candidate(false, |node| {
-                pinned != Some(node.key)
-                    && self.locally_evictable(node)
-                    && !self.spill_eligible_pool_node(node)
-            })
-            .is_some()
-    }
-
     fn retire_eligible_node(&self, node: &Node<MemoryRecord>, pinned: Option<PrefixKey>) -> bool {
         pinned != Some(node.key)
             && node.ready
@@ -1900,7 +1620,6 @@ impl Core {
             && node.location.durable
             && self.announced.contains(&node.key)
             && self.can_persist_in_pool(node)
-            && self.spill_eligible_pool_node(node)
             && (!self.persisted_in_pool.contains_key(&node.key)
                 || self.has_unpersisted_ancestor(&node.key))
     }
@@ -1915,12 +1634,6 @@ impl Core {
     /// `self.held.is_empty()`) can strip a clean-only subtree under a
     /// retireable non-leaf ancestor, exposing that ancestor as a retireable
     /// leaf on the next retry.
-    #[cfg(test)]
-    fn has_eviction_exposed_retireable(&self, pinned: Option<PrefixKey>) -> bool {
-        let ancestry = self.pinned_ancestry(pinned);
-        self.has_eviction_exposed_retireable_with(pinned, &ancestry)
-    }
-
     fn has_eviction_exposed_retireable_with(
         &self,
         pinned: Option<PrefixKey>,
@@ -1944,16 +1657,6 @@ impl Core {
     /// single-child chain (`Index::has_row_below`) whose direct child is ready
     /// and that reaches a ready row-bearing descendant, accounting for `pinned`
     /// as an additional surviving branch.
-    #[cfg(test)]
-    fn has_row_below_after_clean_eviction(
-        &self,
-        key: PrefixKey,
-        pinned: Option<PrefixKey>,
-    ) -> bool {
-        let ancestry = self.pinned_ancestry(pinned);
-        self.has_row_below_after_clean_eviction_with(key, pinned, &ancestry)
-    }
-
     fn has_row_below_after_clean_eviction_with(
         &self,
         key: PrefixKey,
@@ -2179,9 +1882,6 @@ impl Core {
             return true;
         }
         if self.spill {
-            if self.has_prunable_drain_leaf(pinned) {
-                return true;
-            }
             let held_slots: usize = self.held.values().sum();
             if self.held.len() < crate::pool::cascade::MOVES_MAX
                 && held_slots < short
@@ -2189,8 +1889,28 @@ impl Core {
             {
                 return true;
             }
-            // In `allocate_slots`, `if self.spill && self.retire_for(...) { return None; }`
-            // returns early whenever `!self.held.is_empty()`, before local eviction/compaction.
+            // In `allocate_slots`, `if self.spill && self.retire_for(...) && !self.retirement_saturated() { return None; }`
+            // returns early only while retirement has not saturated its cap; once saturated,
+            // local eviction can reclaim unpersisted cold leaves directly if one actually exists.
+            if self.retirement_saturated() {
+                let has_fallback_leaf = self
+                    .index
+                    .candidate(false, |node| {
+                        pinned != Some(node.key)
+                            && node.location.durable
+                            && node.children() == 0
+                    })
+                    .is_some();
+                if has_fallback_leaf {
+                    return true;
+                }
+                if row {
+                    let ancestry = self.pinned_ancestry(pinned);
+                    if self.has_blocked_evictable_row_with(pinned, &ancestry) {
+                        return true;
+                    }
+                }
+            }
             if !self.held.is_empty() {
                 return false;
             }
@@ -2225,9 +1945,6 @@ impl Core {
                     if item.key == *key {
                         continue;
                     }
-                    if let Some(node) = self.index.node_mut(&item.key) {
-                        node.location.drain_skip_counted = true;
-                    }
                     if !self.pass_through {
                         self.mark_persisted_in_pool(item);
                     }
@@ -2236,34 +1953,9 @@ impl Core {
                 self.finish_retired();
             }
             Retirement::Moved => {
-                for item in offered {
-                    if let Some(node) = self.index.node_mut(&item.key) {
-                        node.location.drain_skip_counted = true;
-                    }
-                }
                 if self.pass_through {
                     let mut cursor = Some(*key);
                     while let Some(k) = cursor {
-                        let skip_bytes = self.index.node(&k).and_then(|node| {
-                            (self.spill
-                                && !self.flat
-                                && !node.location.drain_skip_counted
-                                && self.announced.contains(&k)
-                                && !self.persisted_in_pool.contains_key(&k)
-                                && self.can_persist_in_pool(node)
-                                && !self.spill_eligible_pool_node(node))
-                            .then(|| {
-                                self.layout
-                                    .record_bytes_for(node.tail_pages as u64, node.row)
-                            })
-                        });
-                        if let Some(bytes) = skip_bytes {
-                            if let Some(node) = self.index.node_mut(&k) {
-                                node.location.drain_skip_counted = true;
-                            }
-                            self.stats.spill_skipped_unprofitable[1] += 1;
-                            self.stats.spill_skipped_unprofitable_bytes[1] += bytes;
-                        }
                         self.finishing.push(k);
                         cursor = self
                             .index
@@ -2275,9 +1967,6 @@ impl Core {
                 } else {
                     for item in offered {
                         self.mark_persisted_in_pool(item);
-                    }
-                    if self.draining {
-                        self.count_unprofitable_drain_skips();
                     }
                 }
             }
@@ -2306,25 +1995,6 @@ impl Core {
             if node.children() == 0 {
                 if let Ok(removed) = self.index.remove(key, |_| false) {
                     self.record_epoch = self.record_epoch.wrapping_add(1);
-                    if self.draining {
-                        for pruned in &removed {
-                            if pruned.key != *key
-                                && pruned.ready
-                                && pruned.location.durable
-                                && !pruned.location.drain_skip_counted
-                                && !self.persisted_in_pool.contains_key(&pruned.key)
-                                && self.announced.contains(&pruned.key)
-                                && self.can_persist_in_pool(pruned)
-                                && !self.spill_eligible_pool_node(pruned)
-                            {
-                                let bytes = self
-                                    .layout
-                                    .record_bytes_for(pruned.tail_pages as u64, pruned.row);
-                                self.stats.spill_skipped_unprofitable[1] += 1;
-                                self.stats.spill_skipped_unprofitable_bytes[1] += bytes;
-                            }
-                        }
-                    }
                     self.release_removed(&removed);
                     self.stats.progress += 1;
                 }
@@ -2332,10 +2002,6 @@ impl Core {
             false
         });
         self.finishing = finishing;
-        if self.draining {
-            self.prune_unprofitable_drain_leaves();
-            self.count_unprofitable_drain_skips();
-        }
     }
 
     fn release(&mut self, record: &MemoryRecord) {
@@ -2624,7 +2290,6 @@ impl Core {
                         *dirty_removed_per_parent.entry(parent).or_insert(0) += 1;
                     }
                 }
-                self.pool_coverage.remove(&node.key);
                 self.persisted_in_pool.remove(&node.key);
                 if self.flat {
                     self.evicted.push(node.key);
@@ -2644,13 +2309,6 @@ impl Core {
             self.assert_clean_slots_invariant();
         }
         deferred
-    }
-
-    fn remove_single_record(&mut self, key: &PrefixKey) -> Result<()> {
-        let node = self.index.remove_node(key)?;
-        self.record_epoch = self.record_epoch.wrapping_add(1);
-        self.release_removed(std::slice::from_ref(&node));
-        Ok(())
     }
 
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
@@ -3322,20 +2980,7 @@ impl Core {
     }
 
     fn stats(&self) -> StoreStats {
-        let mut path = HashSet::new();
-        for tip in self.held.keys() {
-            let mut cursor = Some(*tip);
-            while let Some(key) = cursor {
-                if !path.insert(key) {
-                    break;
-                }
-                cursor = self.index[&key].parent;
-            }
-        }
-        let slots: usize = path
-            .iter()
-            .map(|key| self.index[key].location.slots())
-            .sum();
+        let slots = self.retirement_pinned_slots();
         StoreStats {
             retirement_pinned_bytes: slots as u64 * self.pool.page_bytes() as u64,
             outbound_in_flight: self.outbound.len() + self.deferred.len() + self.compressing.len(),
@@ -4281,7 +3926,7 @@ impl MemoryStore {
         if self.core.persisted_in_pool.contains_key(&node.key) {
             return false;
         }
-        self.core.spill_eligible_pool_node(node)
+        true
     }
 
     /// The slots of a ready record.
@@ -4826,8 +4471,6 @@ impl crate::store::TierStore for MemoryStore {
         }
         let was_draining = std::mem::replace(&mut self.core.draining, true);
         self.core.stats.progress += u64::from(!was_draining);
-        self.core.prune_unprofitable_drain_leaves();
-        self.core.count_unprofitable_drain_skips();
         let mut count = 0usize;
         let mut resident = 0u64;
         {
@@ -4888,14 +4531,6 @@ impl crate::store::TierStore for MemoryStore {
     fn set_spill(&mut self, enabled: bool) {
         let enabled = enabled && !self.core.flat && self.announce.is_some();
         self.core.set_spill(enabled);
-    }
-    fn set_pool_spill_policy(&mut self, policy: Option<crate::store::PoolSpillPolicy>) {
-        if !self.core.flat {
-            self.core.set_pool_spill_policy(policy);
-        }
-    }
-    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
-        self.core.spill_eligible_pool(key)
     }
     fn persisted_in_pool(&self, key: PrefixKey) -> bool {
         self.core.persisted_in_pool.contains_key(&key)
@@ -6867,8 +6502,7 @@ mod tests {
                     || (core.spill
                         && core.announced.contains(&node.key)
                         && !core.persisted_in_pool.contains_key(&node.key)
-                        && core.can_persist_in_pool(node)
-                        && core.spill_eligible_pool_node(node))
+                        && core.can_persist_in_pool(node))
             })
             .map(|node| {
                 core.layout
@@ -8839,244 +8473,24 @@ mod tests {
     }
 
     #[test]
-    fn pool_spill_profitability_evicts_unprofitable_leaf_locally_and_skips_shutdown_drain() {
-        use crate::store::TierStore;
-
-        // Retention holds 2 slots (1 page + 1 row = 2 slots): fits one 1-page record.
-        let (mut store, _) = announced_store(2, 0, false);
-        store.set_spill(true);
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::HostNvme,
-            rate_bytes_per_sec: crate::INITIAL_STAGED_DISK_RATE,
-        }));
-
-        // 1 page (8 KiB) + 1 row (4 KiB) = 12 KiB -> ~4 us at 3 GB/s.
-        // With prefill_saved_ns = 5_000 ns (half = 2.5 us), pool spill is unprofitable.
-        let h1 = history(2 * PT, 1);
-        let mut short = published(&h1, PT, None, 0, 1);
-        short.prefill_saved_ns = 5_000;
-        store_and_announce(&mut store, &[&short]);
-
-        assert!(!store.spill_eligible_pool(short.key));
-        assert!(store.core.evictable(&store.index()[&short.key]));
-        assert_eq!(store.pending_pool_drain(), 0);
-        assert!(!store.core.retire_for(10));
-        assert!(store.take_retiring().is_empty());
-
-        // Storing a second record evicts `short` locally without sending a Put to the pool.
-        let h2 = history(2 * PT, 2);
-        let mut next = published(&h2, PT, None, 1, 2);
-        next.prefill_saved_ns = 5_000;
-        assert_eq!(store.store(&next).unwrap(), StoreOutcome::Queued);
-        assert!(!store.index().contains(&short.key));
-        assert!(store.take_retiring().is_empty());
-        let stats = store.stats();
-        assert_eq!(stats.spill_skipped_unprofitable, [0, 1]);
-        assert_eq!(stats.spill_skipped_unprofitable_bytes, [0, PAGE + ROW]);
-
-        // Finish `next` and verify shutdown drain skips it cleanly.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !store.core.announced.contains(&next.key) {
-            assert!(Instant::now() < deadline, "checkpoint {:?} was not announced", next.key);
-            store.poll(&mut Vec::new()).unwrap();
-            std::thread::yield_now();
-        }
-        assert_eq!(store.pending_pool_drain(), 0);
-        assert_eq!(store.begin_pool_drain(), Some((0, 0)));
-        assert_eq!(store.stats().spill_skipped_unprofitable, [0, 2]);
-        assert_clean_slots(&store.core);
-        store.close().unwrap();
-    }
-
-    #[test]
-    fn pool_spill_profitability_promotes_shared_ancestor_on_fork_dedup() {
-        use crate::store::TierStore;
-
-        let (mut store, _) = announced_store(32, 0, false);
-        store.set_spill(true);
-        // Slow remote pool rate makes standalone 1-page record unprofitable.
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-
-        // In test geometry: PAGE = 8192, ROW = 4096.
-        // For 1-page shared prefix A: fork_dedup_profitable(1, 1, 8192, 4096) == false,
-        // fork_dedup_profitable(1, 2, 8192, 4096) == true (8192 > 4096).
-        let h1 = history(3 * PT, 1);
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        let mut toks: Vec<u32> = (0..PT as u32)
-            .map(|t| t.wrapping_mul(2654435761).wrapping_add(1))
-            .collect();
-        toks.extend((0..PT as u32).map(|t| t + 99_999));
-        h2.append(&toks, &[]).unwrap();
-
-        let mut shared = published(&h1, PT, None, 0, 1);
-        shared.prefill_saved_ns = 1_000_000; // 1 ms, transfer ~12 ms -> unprofitable
-        let mut c1 = published(&h1, 2 * PT, Some(PT), 0, 2);
-        c1.prefill_saved_ns = 1_000_000_000; // 1 s -> profitable
-        store_and_announce(&mut store, &[&shared, &c1]);
-
-        assert!(!store.spill_eligible_pool(shared.key));
-        assert!(store.spill_eligible_pool(c1.key));
-        assert_eq!(store.pending_pool_drain(), 1);
-        // Persisting only `c1` (root Put carrying `shared`'s page) leaves `has_unpersisted_ancestor`
-        // false while `shared` has only 1 child.
-        let c1_offer = store.core.retirement_record(c1.key).unwrap();
-        store.core.mark_persisted_in_pool(&c1_offer);
-        assert!(!store.core.has_unpersisted_ancestor(&c1.key));
-        assert_eq!(store.pending_pool_drain(), 0);
-        assert_clean_slots(&store.core);
-
-        // Adding a second branch under `shared` crosses `fork_dedup_profitable` and promotes it.
-        let mut c2 = published(&h2, 2 * PT, Some(PT), 10, 3);
-        c2.prefill_saved_ns = 1_000_000_000;
-        store_and_announce(&mut store, &[&c2]);
-        assert!(store.spill_eligible_pool(shared.key));
-        assert!(store.core.has_unpersisted_ancestor(&c1.key));
-        assert_eq!(store.pending_pool_drain(), 2); // `shared` + `c2`
-        assert_clean_slots(&store.core);
-        store.close().unwrap();
-    }
-
-    #[test]
-    fn pool_shutdown_drain_evicts_unprofitable_child_to_retire_profitable_parent() {
-        use crate::store::TierStore;
-
-        let (mut store, _) = announced_store(32, 0, false);
-        store.set_spill(true);
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-
-        let h = history(3 * PT, 7);
-        let mut parent = published(&h, PT, None, 0, 1);
-        parent.prefill_saved_ns = 1_000_000_000; // 1 s -> profitable
-        let mut child = published(&h, 2 * PT, Some(PT), 0, 2);
-        child.prefill_saved_ns = 1_000_000; // 1 ms, transfer ~20 ms -> unprofitable
-        store_and_announce(&mut store, &[&parent, &child]);
-
-        assert!(store.spill_eligible_pool(parent.key));
-        assert!(!store.spill_eligible_pool(child.key));
-        assert_eq!(store.pending_pool_drain(), 1);
-        assert_eq!(store.begin_pool_drain(), Some((1, PAGE + ROW)));
-
-        // During drain, `retire_for` evicts the unprofitable child leaf and immediately selects
-        // the profitable parent instead of stalling until the shutdown deadline.
-        store.poll(&mut Vec::new()).unwrap();
-        assert!(!store.index().contains(&child.key));
-        let retiring = store.take_retiring();
-        assert_eq!(retiring.len(), 1);
-        assert_eq!(retiring[0].key, parent.key);
-        store.retired(parent.key, PoolTier::Dram, Retirement::Moved, &retiring);
-        assert_eq!(store.pending_pool_drain(), 0);
-        assert_clean_slots(&store.core);
-        store.close().unwrap();
-    }
-
-    #[test]
-    fn pool_spill_estimate_excludes_row_bytes_for_raw_rowless_node() {
-        let mut core = store_core(16, 4, false);
-        // At 1 MB/s (1000 ns/byte):
-        // - 2 raw pages + row = 20_480 B -> 20.480 ms (> 18 ms half of 36 ms -> unprofitable)
-        // - 2 raw pages only  = 16_384 B -> 16.384 ms (< 18 ms half of 36 ms -> profitable)
-        // Root carries a row so the rowless child remains anchorable on a cold manager.
-        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-
-        let full = history(2 * PT, 11);
-        let mut root = published(&full, PT, None, 0, 1);
-        root.prefill_saved_ns = 1_000_000;
-        assert!(core.store(&root).unwrap());
-        finish(&mut core);
-
-        let mut cp = published(&full, 2 * PT, Some(PT), 1, 2);
-        cp.prefill_saved_ns = 36_000_000;
-        assert!(core.store(&cp).unwrap());
-        finish(&mut core);
-
-        assert_eq!(core.pool_chain_bytes(&cp.key), 2 * PAGE + ROW);
-        assert!(!core.spill_eligible_pool(cp.key));
-
-        assert!(core.drop_row(&cp.key));
-        assert!(!core.index[&cp.key].row);
-        assert_eq!(core.pool_chain_bytes(&cp.key), 2 * PAGE);
-        assert!(core.spill_eligible_pool(cp.key));
-        assert_clean_slots(&core);
-    }
-
-    #[test]
-    fn pool_shutdown_drain_preserves_profitable_rowless_parent_when_pruning_unprofitable_leaf() {
-        use crate::store::TierStore;
-
-        let (mut store, _) = announced_store(32, 0, false);
-        store.set_spill(true);
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-
-        // Chain: grandparent (root, row=true, profitable) -> parent (non-root, row thinned,
-        // profitable) -> child (leaf, row=true, unprofitable).
-        let h = history(4 * PT, 13);
-        let mut grandparent = published(&h, PT, None, 0, 1);
-        grandparent.prefill_saved_ns = 1_000_000_000;
-        let mut parent = published(&h, 2 * PT, Some(PT), 0, 2);
-        parent.prefill_saved_ns = 1_000_000_000;
-        let mut child = published(&h, 3 * PT, Some(2 * PT), 0, 3);
-        child.prefill_saved_ns = 1_000_000; // 1 ms, transfer ~28 ms -> unprofitable
-        store_and_announce(&mut store, &[&grandparent, &parent, &child]);
-
-        assert!(store.drop_row(&parent.key));
-        assert!(!store.index()[&parent.key].row);
-        assert!(store.spill_eligible_pool(parent.key));
-        assert!(!store.spill_eligible_pool(child.key));
-        assert_eq!(store.pending_pool_drain(), 2); // grandparent + parent
-        assert!(store.begin_pool_drain().is_some());
-
-        // Pruning the unprofitable leaf must remove ONLY `child`, leaving the profitable
-        // rowless non-root `parent` intact to be retired to the pool.
-        store.poll(&mut Vec::new()).unwrap();
-        assert!(!store.index().contains(&child.key));
-        assert!(store.index().contains(&parent.key));
-        let retiring = store.take_retiring();
-        assert_eq!(retiring.len(), 1);
-        assert_eq!(retiring[0].key, parent.key);
-        let offered = offered_path(&store.core, parent.key);
-        store.retired(parent.key, PoolTier::Dram, Retirement::Moved, &offered);
-        assert_eq!(store.pending_pool_drain(), 0);
-        assert_clean_slots(&store.core);
-        store.close().unwrap();
-    }
-
-    #[test]
     fn announced_unpersisted_rowless_root_counts_as_clean_and_evictable() {
         use crate::store::TierStore;
 
         let (mut store, _) = announced_store(16, 0, false);
         store.set_spill(true);
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
 
         let h = history(2 * PT, 17);
         let mut root = published(&h, PT, None, 0, 1);
-        root.prefill_saved_ns = 1_000_000_000; // profitable by price
+        root.prefill_saved_ns = 1_000_000_000;
         store_and_announce(&mut store, &[&root]);
-        assert!(store.spill_eligible_pool(root.key));
         assert!(!store.core.evictable(&store.index()[&root.key]));
         assert_eq!(store.core.clean_slots, 0);
 
         // Once the root loses its row, it cannot persist to the pool (`!can_persist_in_pool`),
-        // so eligibility, clean-slot accounting, `evictable`, `pending_pool_drain`, and
+        // so clean-slot accounting, `evictable`, `pending_pool_drain`, and
         // `retire_for` all agree.
         assert!(store.drop_row(&root.key));
         assert!(!store.core.can_persist_in_pool(&store.index()[&root.key]));
-        assert!(!store.spill_eligible_pool(root.key));
         assert!(store.core.evictable(&store.index()[&root.key]));
         assert_eq!(
             store.core.clean_slots,
@@ -9087,612 +8501,6 @@ mod tests {
         assert!(store.take_retiring().is_empty());
         assert_clean_slots(&store.core);
         store.close().unwrap();
-    }
-
-    #[test]
-    fn memory_packed_record_pool_profitability_uses_logical_bytes() {
-        use crate::shared::wire::{
-            PackedUnit,
-            packed_unit::{Kind, Representation},
-        };
-
-        let mut core = store_core(16, 4, false);
-        // Logical size is PAGE + ROW = 12_288 B -> 12.288 ms at 1 MB/s logical pool rate.
-        // Compressed stored_bytes is 128 B -> would falsely estimate 0.128 ms and pass!
-        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-
-        let full = history(2 * PT, 19);
-        let mut cp = published(&full, PT, None, 0, 1);
-        cp.prefill_saved_ns = 10_000_000; // half = 5 ms < 12.288 ms logical restore
-        assert!(core.store(&cp).unwrap());
-        finish(&mut core);
-
-        let node = core.index.node_mut(&cp.key).unwrap();
-        node.location.packed = Some(Arc::new(PackedMemory {
-            first_page: 0,
-            page_count: 1,
-            pages: vec![(
-                PackedUnit {
-                    kind: Kind::Page as i32,
-                    logical_index: 0,
-                    stored_rank: 0,
-                    representation: Representation::Packet as i32,
-                    profile: vec![1u8; 32],
-                    original_length: PAGE,
-                    stored_length: 64,
-                    stored_crc: 1,
-                    original_crc: 2,
-                    raw_xxh3: 0,
-                    replicas: Vec::new(),
-                },
-                0,
-            )],
-            row: Some(vec![(
-                PackedUnit {
-                    kind: Kind::Row as i32,
-                    logical_index: 0,
-                    stored_rank: 0,
-                    representation: Representation::Packet as i32,
-                    profile: vec![1u8; 32],
-                    original_length: ROW,
-                    stored_length: 64,
-                    stored_crc: 3,
-                    original_crc: 4,
-                    raw_xxh3: 0,
-                    replicas: Vec::new(),
-                },
-                0,
-            )]),
-        }));
-        assert_eq!(core.pool_chain_bytes(&cp.key), PAGE + ROW);
-        assert!(!core.spill_eligible_pool(cp.key));
-        assert_clean_slots(&core);
-    }
-
-    #[test]
-    fn shutdown_drain_counts_both_initial_and_exposed_unprofitable_nodes_once() {
-        use crate::store::TierStore;
-
-        // (a) Unprofitable chain A -> B pruned immediately at `begin_pool_drain`; subsequent
-        // polling must not double-count.
-        {
-            let (mut store, _) = announced_store(32, 0, false);
-            store.set_spill(true);
-            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-                level: crate::levels::Level::RemoteNvme,
-                rate_bytes_per_sec: 1_000_000.0,
-            }));
-
-            let h = history(3 * PT, 21);
-            let mut a = published(&h, PT, None, 0, 1);
-            a.prefill_saved_ns = 1_000_000; // 1 ms -> unprofitable
-            let mut b = published(&h, 2 * PT, Some(PT), 0, 2);
-            b.prefill_saved_ns = 1_000_000; // 1 ms -> unprofitable
-            store_and_announce(&mut store, &[&a, &b]);
-
-            assert_eq!(store.begin_pool_drain(), Some((0, 0)));
-            store.poll(&mut Vec::new()).unwrap();
-
-            assert!(!store.index().contains(&a.key));
-            assert!(!store.index().contains(&b.key));
-            let stats = store.stats();
-            assert_eq!(stats.spill_skipped_unprofitable, [0, 2]);
-            assert_eq!(
-                stats.spill_skipped_unprofitable_bytes,
-                [0, 2 * (PAGE + ROW)]
-            );
-            assert_clean_slots(&store.core);
-            store.close().unwrap();
-        }
-
-        // (b) Production shutdown drain lifecycle: unprofitable A -> unprofitable B ->
-        // profitable C keeps `pending_pool_drain() == 1` until C retires via `retire_for` and
-        // `finish_retired`, which exposes B and A and prunes/counts each once without any
-        // post-drain unpin.
-        {
-            let (mut store, _) = announced_store(32, 0, false);
-            store.set_spill(true);
-            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-                level: crate::levels::Level::RemoteNvme,
-                rate_bytes_per_sec: 1_000_000.0,
-            }));
-
-            let h = history(4 * PT, 23);
-            let mut a = published(&h, PT, None, 0, 1);
-            a.prefill_saved_ns = 1_000_000; // 1 ms -> unprofitable
-            let mut b = published(&h, 2 * PT, Some(PT), 0, 2);
-            b.prefill_saved_ns = 1_000_000; // 1 ms -> unprofitable
-            let mut c = published(&h, 3 * PT, Some(2 * PT), 0, 3);
-            c.prefill_saved_ns = 1_000_000_000; // 1 s -> profitable
-            store_and_announce(&mut store, &[&a, &b, &c]);
-
-            assert_eq!(store.begin_pool_drain(), Some((1, PAGE + ROW)));
-            assert_eq!(store.pending_pool_drain(), 1);
-            assert_eq!(
-                store.stats().spill_skipped_unprofitable,
-                [0, 0],
-                "interior ancestors A and B must not be counted before pending descendant C retires"
-            );
-
-            // Drain loop polls while `pending_pool_drain() > 0`: selects profitable child C.
-            store.poll(&mut Vec::new()).unwrap();
-            let retiring = store.take_retiring();
-            assert_eq!(retiring.len(), 1);
-            assert_eq!(retiring[0].key, c.key);
-
-            // Retiring C removes C and immediately prunes newly-exposed unprofitable B and A
-            // without double-counting them.
-            store.retired(c.key, PoolTier::Dram, Retirement::MovedLeaf, &[]);
-            assert_eq!(store.pending_pool_drain(), 0);
-            store.poll(&mut Vec::new()).unwrap();
-
-            assert!(!store.index().contains(&a.key));
-            assert!(!store.index().contains(&b.key));
-            assert!(!store.index().contains(&c.key));
-            let stats = store.stats();
-            assert_eq!(
-                stats.spill_skipped_unprofitable,
-                [0, 2],
-                "newly-exposed unprofitable B and A must be counted once each during shutdown drain"
-            );
-            assert_eq!(
-                stats.spill_skipped_unprofitable_bytes,
-                [0, 2 * (PAGE + ROW)]
-            );
-            assert_clean_slots(&store.core);
-            store.close().unwrap();
-        }
-
-        // (c) Externally pinned unprofitable leaf: cannot be pruned at `begin_pool_drain()`,
-        // leaves `pending_pool_drain() == 0` so shutdown drain exits immediately while the pin is
-        // still held, yet MUST be counted immediately at `begin_pool_drain()` and NOT
-        // double-counted if later unpinned and pruned.
-        {
-            let (mut store, _) = announced_store(32, 0, false);
-            store.set_spill(true);
-            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-                level: crate::levels::Level::RemoteNvme,
-                rate_bytes_per_sec: 1_000_000.0,
-            }));
-
-            let h = history(2 * PT, 29);
-            let mut leaf = published(&h, PT, None, 0, 1);
-            leaf.prefill_saved_ns = 1_000_000; // 1 ms -> unprofitable
-            store_and_announce(&mut store, &[&leaf]);
-            store.pin_record(&leaf.key).unwrap();
-
-            assert_eq!(store.begin_pool_drain(), Some((0, 0)));
-            assert_eq!(store.pending_pool_drain(), 0);
-            assert!(store.index().contains(&leaf.key));
-            assert_eq!(store.stats().spill_skipped_unprofitable, [0, 1]);
-            assert_eq!(
-                store.stats().spill_skipped_unprofitable_bytes,
-                [0, PAGE + ROW]
-            );
-
-            // Unpinning and polling later prunes `leaf` without double-counting it.
-            store.unpin_record(&leaf.key).unwrap();
-            store.poll(&mut Vec::new()).unwrap();
-            assert!(!store.index().contains(&leaf.key));
-            assert_eq!(store.stats().spill_skipped_unprofitable, [0, 1]);
-            assert_eq!(
-                store.stats().spill_skipped_unprofitable_bytes,
-                [0, PAGE + ROW]
-            );
-            assert_clean_slots(&store.core);
-            store.close().unwrap();
-        }
-    }
-
-    #[test]
-    fn pool_fork_promotion_credits_only_marginal_pages_above_held_ancestor() {
-        use crate::store::TierStore;
-
-        // Geometry with PAGE = 8 KiB, ROW = 32 KiB (4 * PAGE):
-        // - 1 marginal page with 2 children: (2 - 1) * 8 KiB = 8 KiB <= 32 KiB -> false
-        // - 101 total pages with 2 children: (2 - 1) * 101 * 8 KiB > 32 KiB -> true
-        const BIG_ROW: u64 = 32 * 1024;
-        let big_layout = Layout::new(&[geometry(PT, &[("k", 4096), ("v", 4096)], BIG_ROW)]).unwrap();
-        let make_store = || {
-            let intake = crate::offload::intake_slots(&big_layout, 1);
-            let warm = 256;
-            let pool = SlabPool::new(PAGE, warm + intake, intake).unwrap();
-            let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&[geometry(
-                PT,
-                &[("k", 4096), ("v", 4096)],
-                BIG_ROW,
-            )])
-            .unwrap();
-            let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
-            store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
-            store.set_spill(true);
-            // At 1 MB/s: 100 pages + 32 KiB row = 851_968 B -> ~852 ms transfer.
-            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-                level: crate::levels::Level::RemoteNvme,
-                rate_bytes_per_sec: 1_000_000.0,
-            }));
-            store
-        };
-
-        let base_toks: Vec<u32> = (0..(101 * PT) as u32)
-            .map(|t| t.wrapping_mul(2654435761).wrapping_add(41))
-            .collect();
-        let mut h1 = PrefixHistory::new(IDENTITY);
-        let mut t1 = base_toks.clone();
-        t1.extend((0..PT as u32).map(|t| t + 100_000));
-        h1.append(&t1, &[]).unwrap();
-
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        let mut t2 = base_toks;
-        t2.extend((0..PT as u32).map(|t| t + 200_000));
-        h2.append(&t2, &[]).unwrap();
-
-        // (a) Standalone-profitable 100-page ancestor P with 1-marginal-page unprofitable fork A
-        // (2 children) must NOT promote A by crediting all 101 pages.
-        {
-            let mut store = make_store();
-            let mut p = published(&h1, 100 * PT, None, 0, 1);
-            p.prefill_saved_ns = 10_000_000_000; // 10 s -> standalone profitable
-            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 2);
-            a.prefill_saved_ns = 1_000_000; // 1 ms -> standalone unprofitable
-            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 3);
-            c1.prefill_saved_ns = 10_000_000_000;
-            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 4);
-            c2.prefill_saved_ns = 10_000_000_000;
-            store_and_announce(&mut store, &[&p, &a, &c1, &c2]);
-
-            assert!(store.spill_eligible_pool(p.key));
-            assert_eq!(store.index()[&a.key].children(), 2);
-            assert!(
-                !store.spill_eligible_pool(a.key),
-                "fork child A with 1 marginal page above standalone-profitable P must not be promoted"
-            );
-            assert_clean_slots(&store.core);
-            store.close().unwrap();
-        }
-
-        // (b) When P is NOT standalone-profitable: A is promoted while P is unpersisted (101
-        // marginal pages), then flips to ineligible once P is marked persisted in the pool
-        // (1 marginal page), keeping clean-slot invariants intact.
-        {
-            let mut store = make_store();
-            let mut p = published(&h1, 100 * PT, None, 0, 1);
-            p.prefill_saved_ns = 1_000_000; // 1 ms -> standalone unprofitable
-            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 2);
-            a.prefill_saved_ns = 1_000_000; // 1 ms -> standalone unprofitable
-            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 3);
-            c1.prefill_saved_ns = 10_000_000_000;
-            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 4);
-            c2.prefill_saved_ns = 10_000_000_000;
-            store_and_announce(&mut store, &[&p, &a, &c1, &c2]);
-
-            assert!(!store.spill_eligible_pool(p.key));
-            assert!(
-                store.spill_eligible_pool(a.key),
-                "without any held/profitable ancestor, A's 101 marginal pages justify fork promotion"
-            );
-
-            let p_offer = store.core.retirement_record(p.key).unwrap();
-            store.core.mark_persisted_in_pool(&p_offer);
-            assert!(store.core.persisted_in_pool.contains_key(&p.key));
-            assert!(
-                !store.spill_eligible_pool(a.key),
-                "once ancestor P is persisted in pool, A has only 1 marginal page and must not be promoted"
-            );
-            assert_clean_slots(&store.core);
-            store.close().unwrap();
-        }
-    }
-
-    #[test]
-    fn refilling_ancestor_row_updates_descendant_fork_clean_slots() {
-        use crate::store::TierStore;
-
-        // Geometry with PAGE = 8 KiB, ROW = 32 KiB (4 * PAGE):
-        // At 1 MB/s:
-        // - P (100 pages, row=false) = 819_200 B -> 819.2 ms
-        // - P (100 pages, row=true)  = 851_968 B -> 851.968 ms
-        // With `prefill_saved_ns = 1_660_000_000` (half = 830 ms):
-        // P is standalone-profitable WITHOUT its row and standalone-unprofitable WITH its row.
-        const BIG_ROW: u64 = 32 * 1024;
-        let big_layout = Layout::new(&[geometry(PT, &[("k", 4096), ("v", 4096)], BIG_ROW)]).unwrap();
-        let make_store = || {
-            let intake = crate::offload::intake_slots(&big_layout, 1);
-            let warm = 256;
-            let pool = SlabPool::new(PAGE, warm + intake, intake).unwrap();
-            let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&[geometry(
-                PT,
-                &[("k", 4096), ("v", 4096)],
-                BIG_ROW,
-            )])
-            .unwrap();
-            let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
-            store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
-            store.set_spill(true);
-            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-                level: crate::levels::Level::RemoteNvme,
-                rate_bytes_per_sec: 1_000_000.0,
-            }));
-            store
-        };
-
-        let base_toks: Vec<u32> = (0..(101 * PT) as u32)
-            .map(|t| t.wrapping_mul(2654435761).wrapping_add(73))
-            .collect();
-        let mut h1 = PrefixHistory::new(IDENTITY);
-        let mut t1 = base_toks.clone();
-        t1.extend((0..PT as u32).map(|t| t + 100_000));
-        h1.append(&t1, &[]).unwrap();
-
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        let mut t2 = base_toks;
-        t2.extend((0..PT as u32).map(|t| t + 200_000));
-        h2.append(&t2, &[]).unwrap();
-
-        // (a) An unpersisted rowless root cannot start a put on a cold manager, so dropping
-        // the root's row must NOT cover descendant fork A (A keeps full 101-page dedup credit).
-        {
-            let mut store = make_store();
-            let mut p = published(&h1, 100 * PT, None, 0, 1);
-            p.prefill_saved_ns = 1_660_000_000;
-            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 2);
-            a.prefill_saved_ns = 1_000_000;
-            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 3);
-            c1.prefill_saved_ns = 10_000_000_000;
-            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 4);
-            c2.prefill_saved_ns = 10_000_000_000;
-            store_and_announce(&mut store, &[&p, &a, &c1, &c2]);
-
-            assert!(store.drop_row(&p.key));
-            assert!(!store.spill_eligible_pool(p.key));
-            assert!(
-                store.spill_eligible_pool(a.key),
-                "rowless unpersisted root P must not cover descendant fork A"
-            );
-            assert!(!store.core.locally_evictable(&store.index()[&a.key]));
-            assert_clean_slots(&store.core);
-            store.close().unwrap();
-        }
-
-        // (b) Synchronous row refill path below a row-bearing root R.
-        {
-            let mut store = make_store();
-            let mut r = published(&h1, PT, None, 0, 1);
-            r.prefill_saved_ns = 1_000_000;
-            let mut p = published(&h1, 100 * PT, Some(PT), 0, 2);
-            p.prefill_saved_ns = 1_660_000_000;
-            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 3);
-            a.prefill_saved_ns = 1_000_000;
-            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 4);
-            c1.prefill_saved_ns = 10_000_000_000;
-            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 5);
-            c2.prefill_saved_ns = 10_000_000_000;
-            store_and_announce(&mut store, &[&r, &p, &a, &c1, &c2]);
-            assert!(store.index()[&r.key].row);
-
-            // Drop P's row: R keeps a row-bearing anchor above P, so P flips to
-            // standalone-profitable and covers 100 pages, making descendant fork A
-            // ineligible (cleanly evictable).
-            assert!(store.drop_row(&p.key));
-            assert!(store.spill_eligible_pool(p.key));
-            assert!(!store.spill_eligible_pool(a.key));
-            assert!(store.core.locally_evictable(&store.index()[&a.key]));
-            assert_clean_slots(&store.core);
-
-            // Refill P's row synchronously: P becomes standalone-unprofitable again, flipping A
-            // back to fork-eligible (requiring spill) without corrupting clean-slot accounting.
-            p.capture_role = crate::CaptureRole::Message;
-            assert_eq!(store.store(&p).unwrap(), StoreOutcome::Queued);
-            while !store.index()[&p.key].ready || !store.index()[&p.key].row {
-                store.poll(&mut Vec::new()).unwrap();
-                std::thread::yield_now();
-            }
-            assert!(!store.spill_eligible_pool(p.key));
-            assert!(store.spill_eligible_pool(a.key));
-            assert!(!store.core.locally_evictable(&store.index()[&a.key]));
-            assert_clean_slots(&store.core);
-            store.close().unwrap();
-        }
-
-        // (c) Asynchronous row refill path (`apply_compressed` with `refill = true`).
-        #[cfg(feature = "codec")]
-        {
-            let mut store = make_store();
-            let mut r = published(&h1, PT, None, 0, 1);
-            r.prefill_saved_ns = 1_000_000;
-            let mut p = published(&h1, 100 * PT, Some(PT), 0, 2);
-            p.prefill_saved_ns = 1_660_000_000;
-            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 3);
-            a.prefill_saved_ns = 1_000_000;
-            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 4);
-            c1.prefill_saved_ns = 10_000_000_000;
-            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 5);
-            c2.prefill_saved_ns = 10_000_000_000;
-            store_and_announce(&mut store, &[&r, &p, &a, &c1, &c2]);
-            assert!(store.index()[&r.key].row);
-
-            assert!(store.drop_row(&p.key));
-            assert!(store.spill_eligible_pool(p.key));
-            assert!(!store.spill_eligible_pool(a.key));
-            assert_clean_slots(&store.core);
-
-            // Put P into the exact state right before async refill compression completes.
-            store.core.pin_record(&p.key).unwrap();
-            let row_slots = store
-                .core
-                .pool
-                .allocate(store.core.layout.row_slots())
-                .unwrap();
-            store.core.index.set_ready(&p.key, false).unwrap();
-            store.core.index[&p.key].location.row = Some(row_slots);
-            store.core.compressing.insert(p.key);
-
-            let mut events = Vec::new();
-            store.apply_compressed(
-                CompressedRecord {
-                    checkpoint: p.id,
-                    key: p.key,
-                    refill: true,
-                    raw_bytes: BIG_ROW,
-                    first_page: 0,
-                    tail_pages: 0,
-                    scratch: CompressScratch::default(),
-                    result: Ok(PackedDirs {
-                        page_dir: Vec::new(),
-                        page_keep: 0,
-                        row_dir: None,
-                    }),
-                },
-                &mut events,
-            );
-            assert!(store.index()[&p.key].row);
-            assert!(!store.spill_eligible_pool(p.key));
-            assert!(store.spill_eligible_pool(a.key));
-            assert!(!store.core.locally_evictable(&store.index()[&a.key]));
-            assert_clean_slots(&store.core);
-            store.close().unwrap();
-        }
-    }
-
-    #[test]
-    fn nested_pool_forks_do_not_double_count_and_rate_rebuild_stays_consistent() {
-        use crate::store::TierStore;
-
-        // Geometry with PAGE = 8 KiB, ROW = 32 KiB (4 * PAGE):
-        // - P (100 pages, 2 children): 100 * 8 KiB > 32 KiB -> fork-eligible
-        // - A (101 pages, 2 children, under P): only 1 marginal page above P (8 KiB <= 32 KiB) -> ineligible
-        const BIG_ROW: u64 = 32 * 1024;
-        let big_layout = Layout::new(&[geometry(PT, &[("k", 4096), ("v", 4096)], BIG_ROW)]).unwrap();
-        let make_store = |warm: usize| {
-            let intake = crate::offload::intake_slots(&big_layout, 1);
-            let pool = SlabPool::new(PAGE, warm + intake, intake).unwrap();
-            let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&[geometry(
-                PT,
-                &[("k", 4096), ("v", 4096)],
-                BIG_ROW,
-            )])
-            .unwrap();
-            let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
-            store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
-            store.set_spill(true);
-            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-                level: crate::levels::Level::RemoteNvme,
-                rate_bytes_per_sec: 1_000_000.0,
-            }));
-            store
-        };
-
-        // (a) Nested forks P (100 pages) -> A (101 pages), neither standalone-profitable.
-        {
-            let mut store = make_store(256);
-            let base_toks: Vec<u32> = (0..(101 * PT) as u32)
-                .map(|t| t.wrapping_mul(2654435761).wrapping_add(89))
-                .collect();
-            let mut h1 = PrefixHistory::new(IDENTITY);
-            let mut t1 = base_toks.clone();
-            t1.extend((0..PT as u32).map(|t| t + 100_000));
-            h1.append(&t1, &[]).unwrap();
-
-            let mut h2 = PrefixHistory::new(IDENTITY);
-            let mut t2 = base_toks.clone();
-            t2.extend((0..PT as u32).map(|t| t + 200_000));
-            h2.append(&t2, &[]).unwrap();
-
-            let mut hp_side = PrefixHistory::new(IDENTITY);
-            let mut tp_side = base_toks[..(100 * PT) as usize].to_vec();
-            tp_side.extend((0..PT as u32).map(|t| t + 300_000));
-            hp_side.append(&tp_side, &[]).unwrap();
-
-            let mut p = published(&h1, 100 * PT, None, 0, 1);
-            p.prefill_saved_ns = 1_000_000; // standalone unprofitable
-            let mut a = published(&h1, 101 * PT, Some(100 * PT), 0, 2);
-            a.prefill_saved_ns = 1_000_000; // standalone unprofitable
-            let mut c1 = published(&h1, 102 * PT, Some(101 * PT), 0, 3);
-            c1.prefill_saved_ns = 10_000_000_000;
-            let mut c2 = published(&h2, 102 * PT, Some(101 * PT), 0, 4);
-            c2.prefill_saved_ns = 10_000_000_000;
-            store_and_announce(&mut store, &[&p, &a, &c1, &c2]);
-
-            // Before P forks, P has 1 child (ineligible) so A gets 101 marginal pages (eligible).
-            assert!(!store.spill_eligible_pool(p.key));
-            assert!(store.spill_eligible_pool(a.key));
-            assert_clean_slots(&store.core);
-
-            // Adding a second child under P promotes P via fork deduplication (100 pages) and
-            // simultaneously flips nested child fork A to ineligible (1 marginal page above P).
-            let mut p_side = published(&hp_side, 101 * PT, Some(100 * PT), 0, 5);
-            p_side.prefill_saved_ns = 1_000_000; // standalone unprofitable leaf
-            store_and_announce(&mut store, &[&p_side]);
-            assert!(store.spill_eligible_pool(p.key));
-            assert!(
-                !store.spill_eligible_pool(a.key),
-                "nested fork A must not double-count fork-eligible ancestor P's 100 pages"
-            );
-            assert_clean_slots(&store.core);
-
-            // Removing P's side branch drops P back to 1 child (ineligible) and restores A's
-            // 101 marginal pages (eligible), keeping clean-slot accounting exact.
-            store.core.remove_single_record(&p_side.key).unwrap();
-            assert!(!store.spill_eligible_pool(p.key));
-            assert!(store.spill_eligible_pool(a.key));
-            assert_clean_slots(&store.core);
-            store.close().unwrap();
-        }
-
-        // (b) Deep side-branch chain rebuild via `set_pool_spill_policy` runs in a single
-        // top-down pass and preserves exact coverage and clean-slot invariants.
-        {
-            const DEPTH: usize = 256;
-            let mut store = make_store(DEPTH * 16);
-            let spine_toks: Vec<u32> = (0..((DEPTH + 1) as u64 * PT) as u32)
-                .map(|t| t.wrapping_mul(1_664_525).wrapping_add(1_013_904_223))
-                .collect();
-            let mut h_spine = PrefixHistory::new(IDENTITY);
-            h_spine.append(&spine_toks, &[]).unwrap();
-
-            let mut next_slot = 1u32;
-            let mut parent_tokens = None;
-            let mut spine_keys = Vec::with_capacity(DEPTH);
-            for level in 1..=DEPTH {
-                let end = level as u64 * PT;
-                let mut cp = published(&h_spine, end, parent_tokens, 0, next_slot);
-                next_slot += 1;
-                cp.prefill_saved_ns = 1_000; // standalone unprofitable
-                store_and_announce(&mut store, &[&cp]);
-                spine_keys.push(cp.key);
-                parent_tokens = Some(end);
-            }
-            for level in 1..DEPTH {
-                let parent_end = level as u64 * PT;
-                let mut h_side = PrefixHistory::new(IDENTITY);
-                let mut toks = spine_toks[..(parent_end as usize)].to_vec();
-                toks.extend((0..PT as u32).map(|t| t + 500_000 + level as u32 * 1_000));
-                h_side.append(&toks, &[]).unwrap();
-                let mut side = published(&h_side, parent_end + PT, Some(parent_end), 0, next_slot);
-                next_slot += 1;
-                side.prefill_saved_ns = 1_000;
-                store_and_announce(&mut store, &[&side]);
-            }
-
-            // Trigger synchronous pool-rate rebuild across the entire 256-level fork chain.
-            store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-                level: crate::levels::Level::RemoteNvme,
-                rate_bytes_per_sec: 2_000_000.0,
-            }));
-            // With ROW = 4 * PAGE and 2 children per fork, every 5th spine level (5, 10, 15, ...)
-            // exceeds `4 * PAGE` marginal savings above the previous selected fork; levels 1..=4
-            // and levels 6..=9 are NOT eligible.
-            assert!(!store.spill_eligible_pool(spine_keys[3])); // 4 pages <= 4
-            assert!(store.spill_eligible_pool(spine_keys[4])); // 5 pages > 4 -> selected
-            assert!(!store.spill_eligible_pool(spine_keys[5])); // 1 marginal page above level 5
-            assert!(!store.spill_eligible_pool(spine_keys[8])); // 4 marginal pages above level 5
-            assert!(store.spill_eligible_pool(spine_keys[9])); // 5 marginal pages above level 5
-            assert_clean_slots(&store.core);
-            store.close().unwrap();
-        }
     }
 
     #[cfg(feature = "codec")]
@@ -9957,93 +8765,6 @@ mod tests {
     }
 
     #[test]
-    fn can_retry_slabs_gates_pooled_spill_saturation_and_wakes_on_policy_and_retirement() {
-        let moves_max = crate::pool::cascade::MOVES_MAX;
-        // Each leaf takes 2 slots (1 page + 1 row); capacity holds moves_max + 2 leaves cleanly
-        // with 0 free slots left.
-        let leaf_count = moves_max + 2;
-        let mut core = Core::new(
-            IDENTITY,
-            host_pool(leaf_count * 2),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        core.set_spill(true);
-        let mut leaves = Vec::new();
-        for i in 0..leaf_count {
-            let h = history(PT, 100 + i as u32);
-            let cp = published(&h, PT, None, i as u32, 1 + i as u32);
-            assert!(core.store(&cp).unwrap());
-            finish(&mut core);
-            leaves.push(cp);
-        }
-
-        let incoming_h = history(3 * PT, 999);
-        let incoming = published(&incoming_h, 3 * PT, None, 200, 200); // needs 4 slots
-
-        // Announce all leaves so pool spill holds them instead of evicting locally.
-        announce_all(&mut core);
-        assert_eq!(core.reclaimable_clean_slots(), 0);
-
-        // With `held` empty and announced leaves eligible, `can_retry_slabs` is true so `store`
-        // launches pool retirements.
-        assert!(core.can_retry_slabs(&incoming));
-        assert!(!core.store(&incoming).unwrap()); // launches retirements covering 4 slots (2 leaves)
-        assert_eq!(core.held.len(), 2);
-        let held_slots: usize = core.held.values().sum();
-        assert_eq!(held_slots, 4);
-
-        // Now `held_slots >= short` (4 >= 4): another retry would launch 0 retirements -> gated!
-        assert!(
-            !core.can_retry_slabs(&incoming),
-            "can_retry_slabs must return false when held_slots already cover shortfall"
-        );
-
-        // A larger publication needing 6 slots (> 4 held) CAN launch another retirement since
-        // `held.len() < MOVES_MAX`.
-        let larger_h = history(5 * PT, 998);
-        let larger = published(&larger_h, 5 * PT, None, 210, 201); // needs 6 slots
-        assert!(core.can_retry_slabs(&larger));
-
-        // Saturate `held` to `MOVES_MAX` leaves (2 * MOVES_MAX slots).
-        let huge_need = (moves_max + 1) * 2;
-        assert!(core.retire_for(huge_need));
-        assert_eq!(core.held.len(), moves_max);
-        let huge_h = history((huge_need as u64 - 1) * PT, 997);
-        let huge = published(&huge_h, (huge_need as u64 - 1) * PT, None, 220, 202);
-        assert!(
-            !core.can_retry_slabs(&huge),
-            "can_retry_slabs must return false when held.len() == MOVES_MAX"
-        );
-
-        // Completing a retirement advances progress and re-opens the retry gate.
-        let progress_before = core.stats().progress;
-        let retiring = core.retiring.remove(0);
-        let retired_key = retiring.key;
-        core.retired(&retired_key, Retirement::Dropped, &[retiring]);
-        assert!(core.stats().progress > progress_before);
-        assert!(core.can_retry_slabs(&huge));
-
-        // Policy updates must also advance progress so waiting stores re-evaluate eligibility.
-        let progress_before_policy = core.stats().progress;
-        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        assert_eq!(
-            core.stats().progress,
-            progress_before_policy + 1,
-            "changing pool spill policy must advance progress"
-        );
-        // Setting an identical policy is a no-op and must not spuriously advance progress.
-        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        assert_eq!(core.stats().progress, progress_before_policy + 1);
-    }
-
-    #[test]
     fn can_retry_slabs_allows_blocked_interior_row_compaction_and_uncounted_thinning() {
         // 8 slots: root(2) -> mid(2) -> leaf(2) = 6 slots, leaving 2 free.
         // Pin `leaf` so `root` and `mid` are blocked (`reclaimable_clean_slots == 0`),
@@ -10137,74 +8858,7 @@ mod tests {
     }
 
     #[test]
-    fn can_retry_slabs_exposes_retireable_parent_under_clean_child_without_stall() {
-        // Mixed parent/child pooled case: full non-draining `spill = true` store with
-        // `held.is_empty()`. `parent` (3 slots) is announced and profitable (retireable); its
-        // child `child` (2 slots) is unprofitable under policy (locally evictable, non-retireable).
-        // `pinned_fill` (3 slots) is pinned, leaving 0 free slots in an 8-slot pool.
-        // An incoming 4-slot publication has `short = 4 - 2 = 2 > 0`, no current retireable
-        // leaf, and no thinnable/compactable row. `can_retry_slabs` must stay open so local
-        // eviction drops `child`, exposing `parent` as a retireable leaf without any external tick.
-        let mut core = Core::new(
-            IDENTITY,
-            host_pool(8),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        core.set_spill(true);
-        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        let chain = history(3 * PT, 91);
-        let mut parent = published(&chain, 2 * PT, None, 0, 1); // 3 slots, profitable -> retireable
-        parent.capture_role = crate::CaptureRole::Message;
-        parent.prefill_saved_ns = 10_000_000_000;
-        let mut child = published(&chain, 3 * PT, Some(2 * PT), 0, 2); // 2 slots, 1 ns -> unprofitable clean leaf
-        child.prefill_saved_ns = 1;
-        let fill_h = history(2 * PT, 92);
-        let pinned_fill = published(&fill_h, 2 * PT, None, 10, 3); // 3 slots
-        for cp in [&parent, &child, &pinned_fill] {
-            assert!(core.store(cp).unwrap());
-            finish(&mut core);
-        }
-        announce_all(&mut core);
-        core.pin_record(&pinned_fill.key).unwrap();
-        assert_clean_slots(&core);
-        assert!(core.spill_eligible_pool(parent.key));
-        assert!(!core.spill_eligible_pool(child.key));
-        assert!(core.held.is_empty());
-        assert_eq!(core.reclaimable_clean_slots(), 2); // `child` only
-        core.thinning.clear();
-        assert!(!core.has_retireable_candidate(None));
-        assert!(!core.has_uncounted_thinnable_row(None));
-        assert!(!core.has_blocked_evictable_row(None));
-        assert!(core.has_eviction_exposed_retireable(None));
-
-        let incoming_h = history(3 * PT, 93);
-        let incoming = published(&incoming_h, 3 * PT, None, 20, 4); // 4 slots -> short = 2
-        assert!(
-            core.can_retry_slabs(&incoming),
-            "must remain open when evicting a clean leaf exposes a retireable parent"
-        );
-        let progress_before = core.stats().progress;
-        // First retry evicts `child` locally, advancing progress and exposing `parent` as a leaf.
-        assert!(!core.store(&incoming).unwrap());
-        assert!(core.stats().progress > progress_before);
-        assert!(!core.index.contains(&child.key));
-        assert_eq!(core.index[&parent.key].children(), 0);
-        assert!(core.has_retireable_candidate(None));
-        assert!(core.can_retry_slabs(&incoming));
-        // Second retry launches retirement of `parent` without needing any unrelated tick.
-        assert!(!core.store(&incoming).unwrap());
-        assert!(core.held.contains_key(&parent.key));
-        assert_eq!(core.held.len(), 1);
-    }
-
-    #[test]
     fn can_retry_slabs_handles_refill_waiting_drain_and_stops_storm() {
-        use crate::store::TierStore;
-
         let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
         let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
         let mut store = MemoryStore::new(IDENTITY, host_pool(6), copier).unwrap();
@@ -10278,55 +8932,16 @@ mod tests {
         assert!(store_refill.can_retry_slabs(&r_target));
         store_refill.close().unwrap();
 
-        // Verify `begin_pool_drain()` wakes a gated store with an unprofitable leaf, and
-        // `ParentChoice::Waiting` returns true even at 0 free slots.
+        // Verify `ParentChoice::Waiting` returns true even at 0 free slots.
         let (copier2, _gpu2) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
         let mut store2 = MemoryStore::new(IDENTITY, host_pool(6), copier2).unwrap();
-        store2.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
-        store2.set_spill(true);
-        store2.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1.0,
-        }));
         let h_a = history(2 * PT, 130);
         let a = published(&h_a, 2 * PT, None, 0, 1); // 3 slots
-        let h_b = history(2 * PT, 131);
-        let mut b = published(&h_b, 2 * PT, None, 10, 2); // 3 slots, 1 ns -> unprofitable under policy
-        b.prefill_saved_ns = 1;
-        for cp in [&a, &b] {
-            assert_eq!(store2.store(cp).unwrap(), StoreOutcome::Queued);
-            poll_until(&mut store2, deadline, |e| {
-                matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
-            });
-        }
-        // Let the real announcement worker finish hashing `a` and `b` so both are
-        // unpinned and announced without synthetic helpers.
-        let mut flush_events = Vec::new();
-        while Instant::now() < deadline
-            && !(store2.core.announced.contains(&a.key) && store2.core.announced.contains(&b.key))
-        {
-            store2.poll(&mut flush_events).unwrap();
-            std::thread::yield_now();
-        }
-        assert!(store2.core.announced.contains(&b.key));
-        assert!(!store2.core.index[&b.key].pinned());
+        assert_eq!(store2.store(&a).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store2, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == a.key)
+        });
         store2.pin_record(&a.key).unwrap();
-        let need_four = published(&h_big, 3 * PT, None, 40, 5); // 4 slots
-        assert!(!store2.can_retry_slabs(&need_four));
-        let prog_before = store2.stats().progress;
-        let _ = store2.begin_pool_drain();
-        assert!(
-            store2.stats().progress > prog_before,
-            "begin_pool_drain must advance progress"
-        );
-        assert!(
-            !store2.core.index.contains(&b.key),
-            "begin_pool_drain prunes unprofitable leaf `b`"
-        );
-        // After pruning `b`, 3 free slots are available so a 3-slot request is retryable.
-        let h_three = history(2 * PT, 133);
-        let need_three_drain = published(&h_three, 2 * PT, None, 45, 8);
-        assert!(store2.can_retry_slabs(&need_three_drain));
 
         let h_c = history(4 * PT, 132);
         let c_parent = published(&h_c, 2 * PT, None, 50, 6); // fills remaining 3 free slots -> 0 free
@@ -10340,665 +8955,6 @@ mod tests {
         assert_eq!(store2.store(&c_child).unwrap(), StoreOutcome::Queued);
 
         store2.close().unwrap();
-    }
-
-    #[test]
-    fn can_retry_slabs_wakes_false_to_true_on_policy_change_and_drain_and_3child_fork() {
-        use crate::store::TierStore;
-
-        // 1. Policy false -> true wakeup: fill pool with `MOVES_MAX + 2` announced profitable
-        //    leaves, saturate `held` at `MOVES_MAX`, so `can_retry_slabs` is `false`. Then
-        //    tighten `PoolSpillPolicy` so the 2 idle unheld leaves become unprofitable (locally
-        //    evictable -> 4 clean slots), advancing progress and flipping `can_retry_slabs`
-        //    from `false` -> `true` so `store()` immediately accepts!
-        let moves_max = crate::pool::cascade::MOVES_MAX;
-        let leaf_count = moves_max + 2;
-        let mut core = Core::new(
-            IDENTITY,
-            host_pool(leaf_count * 2),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        core.set_spill(true);
-        for i in 0..leaf_count {
-            let h = history(PT, 300 + i as u32);
-            let mut cp = published(&h, PT, None, i as u32, 1 + i as u32);
-            cp.prefill_saved_ns = if i < moves_max { 10_000_000_000 } else { 1 };
-            assert!(core.store(&cp).unwrap());
-            finish(&mut core);
-        }
-        announce_all(&mut core);
-        assert!(core.retire_for((moves_max + 2) * 2));
-        assert_eq!(core.held.len(), moves_max);
-
-        let incoming_h = history(3 * PT, 399);
-        let incoming = published(&incoming_h, 3 * PT, None, 200, 200); // needs 4 slots
-        assert!(
-            !core.can_retry_slabs(&incoming),
-            "MOVES_MAX held moves with 0 reclaimable slots must gate incoming publication"
-        );
-        let prog_before = core.stats().progress;
-        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        assert_eq!(core.stats().progress, prog_before + 1);
-        assert_eq!(core.reclaimable_clean_slots(), 4);
-        assert!(
-            core.can_retry_slabs(&incoming),
-            "tightening policy must flip can_retry_slabs false -> true when idle leaves become clean"
-        );
-        assert!(core.store(&incoming).unwrap());
-        finish(&mut core);
-
-        // 2. Drain-bit transition advances progress even when ZERO leaves are prunable, AND
-        //    `has_prunable_drain_leaf()` keeps `can_retry_slabs` open when draining can prune.
-        let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
-        let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
-        let mut drain_store = MemoryStore::new(IDENTITY, host_pool(6), copier).unwrap();
-        drain_store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
-        drain_store.set_spill(true);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let h_p = history(2 * PT, 401);
-        let p = published(&h_p, 2 * PT, None, 0, 1);
-        assert_eq!(drain_store.store(&p).unwrap(), StoreOutcome::Queued);
-        poll_until(&mut drain_store, deadline, |e| {
-            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == p.key)
-        });
-        drain_store.pin_record(&p.key).unwrap();
-        let prog_drain = drain_store.stats().progress;
-        let _ = drain_store.begin_pool_drain();
-        assert_eq!(
-            drain_store.stats().progress,
-            prog_drain + 1,
-            "begin_pool_drain must advance progress on false -> true even with 0 leaves pruned"
-        );
-        // Repeated call when already draining must not spuriously bump progress.
-        let _ = drain_store.begin_pool_drain();
-        assert_eq!(drain_store.stats().progress, prog_drain + 1);
-        drain_store.close().unwrap();
-
-        // 3a. Two-child fork (`mid -> { c_pinned(ready, row), c_clean }` in a 9-slot pool):
-        //     root(2) + mid(2) + c_pinned(2) + c_clean(2) = 8 slots, 1 free.
-        //     Before eviction, `mid.children() == 2` so `Index::has_row_below(&mid.key)` is
-        //     false; after evicting `c_clean`, `mid.children() == 1` so `has_row_below` becomes
-        //     true and `allocate_slots` compacts `mid`'s row to satisfy a 4-slot request!
-        let mut fork2 = Core::new(
-            IDENTITY,
-            host_pool(9),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        let h_main = history(3 * PT, 501);
-        let root = published(&h_main, PT, None, 0, 1);
-        let mid = published(&h_main, 2 * PT, Some(PT), 0, 2);
-        let c_pinned = published(&h_main, 3 * PT, Some(2 * PT), 0, 3);
-        for cp in [&root, &mid, &c_pinned] {
-            assert!(fork2.store(cp).unwrap());
-            finish(&mut fork2);
-        }
-        let mut h_clean = history(2 * PT, 501);
-        h_clean.append(&vec![7777u32; PT as usize], &[]).unwrap();
-        let c_clean = published(&h_clean, 3 * PT, Some(2 * PT), 10, 4);
-        assert!(fork2.store(&c_clean).unwrap());
-        finish(&mut fork2);
-        fork2.pin_record(&c_pinned.key).unwrap();
-        fork2.thinning.clear();
-
-        assert_eq!(fork2.blocked_children.get(&mid.key).copied(), Some(1));
-        assert_eq!(fork2.index[&mid.key].children(), 2);
-        assert!(!fork2.index.has_row_below(&mid.key, |n| n.ready && n.row));
-        let h_need = history(3 * PT, 599);
-        let need_four = published(&h_need, 3 * PT, None, 40, 6); // 4 slots -> short == 1
-        assert!(
-            fork2.can_retry_slabs(&need_four),
-            "2-child fork with 1 pinned + 1 clean sibling must stay open for post-eviction row compaction"
-        );
-        assert!(
-            fork2.store(&need_four).unwrap(),
-            "store must succeed by evicting clean sibling and then compacting mid's row"
-        );
-        assert!(!fork2.index.contains(&c_clean.key));
-        assert!(!fork2.index[&mid.key].row);
-
-        // 3b. Three-child fork (`mid -> { c_pinned, c_inflight(!ready), c_clean }` in 11-slot pool):
-        //     even after evicting `c_clean`, `mid` still has 2 children (`c_pinned`, `c_inflight`),
-        //     so `Index::has_row_below` still returns false and `allocate_slots` CANNOT compact
-        //     `mid`'s row; `can_retry_slabs` must return `false` and `store()` must fail!
-        let mut fork3 = Core::new(
-            IDENTITY,
-            host_pool(11),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        for cp in [&root, &mid, &c_pinned, &c_clean] {
-            assert!(fork3.store(cp).unwrap());
-            finish(&mut fork3);
-        }
-        let mut h_inflight = history(2 * PT, 501);
-        h_inflight.append(&vec![8888u32; PT as usize], &[]).unwrap();
-        let c_inflight = published(&h_inflight, 3 * PT, Some(2 * PT), 20, 5);
-        assert!(fork3.store(&c_inflight).unwrap()); // leave `!ready` (in flight)!
-        fork3.pin_record(&c_pinned.key).unwrap();
-        fork3.thinning.clear();
-
-        assert_eq!(fork3.blocked_children.get(&mid.key).copied(), Some(2));
-        assert_eq!(fork3.index[&mid.key].ready_children(), 2);
-        assert_eq!(fork3.reclaimable_clean_slots(), 2);
-        assert_eq!(fork3.free_retention_slots(), 1);
-        assert!(
-            !fork3.can_retry_slabs(&need_four),
-            "3-child fork with 2 dirty branches cannot reach single-child has_row_below after eviction"
-        );
-        assert!(!fork3.store(&need_four).unwrap());
-        assert!(fork3.index[&mid.key].row);
-
-        // 3c. Nested fork below a 1-child candidate (`root -> a(row) -> f(rowless) -> { c_pin(row),
-        //     c_clean }`): `a.children() == 1` yet `Index::has_row_below(&a.key)` is initially false
-        //     because of the fork at `f`. After evicting `c_clean`, `a -> f -> c_pin` becomes a
-        //     single-child chain with a ready row so `allocate_slots` compacts `a`'s row!
-        //     Pool = 10 slots: root(2) + a(2) + f(1, rowless) + c_pin(2) + c_clean(2) = 9, 1 free.
-        let mut nested = Core::new(
-            IDENTITY,
-            host_pool(10),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        let h_nest = history(4 * PT, 520);
-        let n_root = published(&h_nest, PT, None, 0, 1);
-        let n_a = published(&h_nest, 2 * PT, Some(PT), 0, 2);
-        let n_f = published(&h_nest, 3 * PT, Some(2 * PT), 0, 3);
-        let n_pin = published(&h_nest, 4 * PT, Some(3 * PT), 0, 4);
-        for cp in [&n_root, &n_a] {
-            assert!(nested.store(cp).unwrap());
-            finish(&mut nested);
-        }
-        nested.pin_record(&n_a.key).unwrap(); // keep `a`'s row intact during setup
-        for cp in [&n_f, &n_pin] {
-            assert!(nested.store(cp).unwrap());
-            finish(&mut nested);
-        }
-        assert!(nested.drop_row(&n_f.key)); // `f` is now rowless (1 page slot)
-        let mut h_nest_clean = history(3 * PT, 520);
-        h_nest_clean.append(&vec![9999u32; PT as usize], &[]).unwrap();
-        let n_clean = published(&h_nest_clean, 4 * PT, Some(3 * PT), 10, 5);
-        assert!(nested.store(&n_clean).unwrap());
-        finish(&mut nested);
-        nested.unpin_record(&n_a.key).unwrap();
-        nested.pin_record(&n_pin.key).unwrap();
-        nested.thinning.clear();
-
-        assert_eq!(nested.index[&n_a.key].children(), 1);
-        assert!(nested.index[&n_a.key].row);
-        assert!(!nested.index[&n_f.key].row);
-        assert!(!nested.index.has_row_below(&n_a.key, |n| n.ready && n.row));
-        assert_eq!(nested.free_retention_slots(), 1);
-        assert_eq!(nested.reclaimable_clean_slots(), 2);
-        assert!(
-            nested.can_retry_slabs(&need_four),
-            "nested fork below 1-child candidate must stay open when clean eviction restores a row chain"
-        );
-        assert!(
-            nested.store(&need_four).unwrap(),
-            "store must evict clean leaf under f and then compact a's row"
-        );
-        assert!(!nested.index.contains(&n_clean.key));
-        assert!(!nested.index[&n_a.key].row);
-
-        // 3d. Wrong-branch fork (`mid -> { c_pinned(rowless), c_clean(row) }`): the clean sibling
-        //     has a row but must be evicted, while the surviving pinned branch has NO row -> gate
-        //     must return `false` and `store()` must fail to compact `mid`!
-        let mut wrong_branch = Core::new(
-            IDENTITY,
-            host_pool(8),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        for cp in [&root, &mid] {
-            assert!(wrong_branch.store(cp).unwrap());
-            finish(&mut wrong_branch);
-        }
-        wrong_branch.pin_record(&mid.key).unwrap(); // keep `mid`'s row intact during setup
-        for cp in [&c_pinned, &c_clean] {
-            assert!(wrong_branch.store(cp).unwrap());
-            finish(&mut wrong_branch);
-        }
-        wrong_branch.unpin_record(&mid.key).unwrap();
-        assert!(wrong_branch.drop_row(&c_pinned.key)); // surviving branch has no row; 1 free slot
-        wrong_branch.pin_record(&c_pinned.key).unwrap();
-        wrong_branch.thinning.clear();
-        assert_eq!(wrong_branch.free_retention_slots(), 1);
-        assert_eq!(wrong_branch.reclaimable_clean_slots(), 2);
-        assert!(
-            !wrong_branch.can_retry_slabs(&need_four),
-            "row only on the clean sibling to be evicted must not open the compaction gate"
-        );
-        assert!(!wrong_branch.store(&need_four).unwrap());
-        assert!(wrong_branch.index[&mid.key].row);
-
-        // 4. Same-role re-store on a pinned or present key must NOT spuriously advance progress
-        //    (preventing `Retry(Inflight)` self-wakeup loops via `promote_role()`).
-        let (copier3, _gpu3) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
-        let mut noop_store = MemoryStore::new(IDENTITY, host_pool(6), copier3).unwrap();
-        assert_eq!(noop_store.store(&p).unwrap(), StoreOutcome::Queued);
-        poll_until(&mut noop_store, deadline, |e| {
-            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == p.key)
-        });
-        let prog_present = noop_store.stats().progress;
-        assert_eq!(noop_store.store(&p).unwrap(), StoreOutcome::Present);
-        assert_eq!(
-            noop_store.stats().progress,
-            prog_present,
-            "same-role Present re-store must not advance progress"
-        );
-        assert!(noop_store.core.drop_row(&p.key));
-        noop_store.pin_record(&p.key).unwrap();
-        let prog_inflight = noop_store.stats().progress;
-        assert_eq!(
-            noop_store.store(&p).unwrap(),
-            StoreOutcome::Retry(StoreReason::Inflight)
-        );
-        assert_eq!(
-            noop_store.stats().progress,
-            prog_inflight,
-            "same-role Retry(Inflight) re-store must not advance progress"
-        );
-        let mut promoted = p.clone();
-        promoted.capture_role = crate::CaptureRole::Message;
-        assert_eq!(
-            noop_store.store(&promoted).unwrap(),
-            StoreOutcome::Retry(StoreReason::Inflight)
-        );
-        assert_eq!(
-            noop_store.stats().progress,
-            prog_inflight + 1,
-            "actual role promotion must advance progress by +1"
-        );
-        noop_store.close().unwrap();
-
-        // 5. Compaction before leaf eviction (`root -> a(row, older) -> b(pinned, rowless) ->
-        //    c(clean leaf, row, newer)`): `Index::candidate(true, ...)` inspects LRU order,
-        //    compacts `a`'s row using `c` as the row witness, and then evicts `c` to satisfy a
-        //    3-slot (`c`'s 2 slots + 1 row slot) publication at 0 free retention slots!
-        let mut pre_compact = Core::new(
-            IDENTITY,
-            host_pool(7),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        let h_pc = history(4 * PT, 540);
-        let pc_root = published(&h_pc, PT, None, 0, 1); // 2 slots
-        let pc_a = published(&h_pc, 2 * PT, Some(PT), 0, 2); // 2 slots (older LRU)
-        let pc_b = published(&h_pc, 3 * PT, Some(2 * PT), 0, 3); // 1 slot after drop_row
-        let pc_c = published(&h_pc, 4 * PT, Some(3 * PT), 0, 4); // 2 slots (newer clean leaf)
-        for cp in [&pc_root, &pc_a] {
-            assert!(pre_compact.store(cp).unwrap());
-            finish(&mut pre_compact);
-        }
-        pre_compact.pin_record(&pc_a.key).unwrap();
-        assert!(pre_compact.store(&pc_b).unwrap());
-        finish(&mut pre_compact);
-        assert!(pre_compact.drop_row(&pc_b.key));
-        assert!(pre_compact.store(&pc_c).unwrap());
-        finish(&mut pre_compact);
-        pre_compact.unpin_record(&pc_a.key).unwrap();
-        pre_compact.pin_record(&pc_b.key).unwrap();
-        pre_compact.thinning.clear();
-        assert_eq!(pre_compact.free_retention_slots(), 0);
-        assert_eq!(pre_compact.reclaimable_clean_slots(), 2); // `pc_c` only
-        let h_need3 = history(2 * PT, 541);
-        let need_three = published(&h_need3, 2 * PT, None, 30, 5); // 3 slots -> short == 1
-        assert!(
-            pre_compact.can_retry_slabs(&need_three),
-            "must stay open when candidate compacts older interior row using newer clean descendant before evicting it"
-        );
-        assert!(
-            pre_compact.store(&need_three).unwrap(),
-            "store must compact a's row and evict c to succeed"
-        );
-        assert!(!pre_compact.index[&pc_a.key].row);
-        assert!(!pre_compact.index.contains(&pc_c.key));
-
-        // 5b. Forked pre-eviction compaction (`root -> A -> { D(clean, oldest), B(pinned, rowless)
-        //     -> C(clean, row, newest) }`): `A` forks initially so current-tree `has_row_below(A)`
-        //     is false, and `C` is clean below pinned `B`. Evicting `D` first leaves `A -> B -> C`,
-        //     where `A` precedes `C` in LRU order so `allocate_slots` compacts `A`'s row before
-        //     evicting `C`, satisfying a request needing `slots(D) + slots(C) + row_slots` = 5 slots!
-        let mut forked_pc = Core::new(
-            IDENTITY,
-            host_pool(9),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        let h_fpc = history(4 * PT, 545);
-        let f_root = published(&h_fpc, PT, None, 0, 1); // 2 slots
-        let f_a = published(&h_fpc, 2 * PT, Some(PT), 0, 2); // 2 slots
-        let f_b = published(&h_fpc, 3 * PT, Some(2 * PT), 0, 3); // 1 slot after drop_row
-        let f_c = published(&h_fpc, 4 * PT, Some(3 * PT), 0, 4); // 2 slots (newest clean leaf)
-        let mut h_fpc_d = history(2 * PT, 545);
-        h_fpc_d.append(&vec![6666u32; PT as usize], &[]).unwrap();
-        let f_d = published(&h_fpc_d, 3 * PT, Some(2 * PT), 10, 5); // 2 slots (oldest clean leaf)
-        for cp in [&f_root, &f_a] {
-            assert!(forked_pc.store(cp).unwrap());
-            finish(&mut forked_pc);
-        }
-        forked_pc.pin_record(&f_a.key).unwrap();
-        // Store `f_d` before `f_b`/`f_c` so `f_d` is evicted first, then `f_a` precedes `f_c`.
-        assert!(forked_pc.store(&f_d).unwrap());
-        finish(&mut forked_pc);
-        assert!(forked_pc.store(&f_b).unwrap());
-        finish(&mut forked_pc);
-        assert!(forked_pc.drop_row(&f_b.key));
-        assert!(forked_pc.store(&f_c).unwrap());
-        finish(&mut forked_pc);
-        forked_pc.unpin_record(&f_a.key).unwrap();
-        forked_pc.pin_record(&f_b.key).unwrap();
-        forked_pc.thinning.clear();
-        // Make LRU order explicitly: f_d (oldest) < f_a < f_c (newest).
-        forked_pc.index.access(&f_a.key);
-        forked_pc.index.access(&f_c.key);
-        assert_eq!(forked_pc.free_retention_slots(), 0);
-        assert_eq!(forked_pc.reclaimable_clean_slots(), 4); // `f_d` (2) + `f_c` (2)
-        assert_eq!(forked_pc.index[&f_a.key].children(), 2);
-        assert!(!forked_pc.index.has_row_below(&f_a.key, |n| n.ready && n.row));
-        let h_need5 = history(4 * PT, 546);
-        let need_five = published(&h_need5, 4 * PT, None, 30, 6); // 5 slots -> short == 1
-        assert!(
-            forked_pc.can_retry_slabs(&need_five),
-            "forked tree with clean sibling D and clean row-bearing leaf C below pinned B must stay open"
-        );
-        assert!(
-            forked_pc.store(&need_five).unwrap(),
-            "store must evict D, compact A using C, then evict C to satisfy 5-slot request"
-        );
-        assert!(!forked_pc.index.contains(&f_d.key));
-        assert!(!forked_pc.index[&f_a.key].row);
-        assert!(!forked_pc.index.contains(&f_c.key));
-
-        // 5c. Reversed-LRU forked pre-eviction compaction (`C` older than `D`):
-        //     `has_row_below_after_clean_eviction()` intentionally over-approximates across
-        //     eviction order so it returns `true`, performing at most one speculative eviction
-        //     pass that evicts `C` then `D` (`Retry(Slabs)`), after which `reclaimable == 0`
-        //     and `can_retry_slabs()` immediately closes (`false`, no retry storm).
-        let mut rev_pc = Core::new(
-            IDENTITY,
-            host_pool(9),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        for cp in [&f_root, &f_a] {
-            assert!(rev_pc.store(cp).unwrap());
-            finish(&mut rev_pc);
-        }
-        rev_pc.pin_record(&f_a.key).unwrap();
-        assert!(rev_pc.store(&f_b).unwrap());
-        finish(&mut rev_pc);
-        assert!(rev_pc.drop_row(&f_b.key));
-        assert!(rev_pc.store(&f_c).unwrap());
-        finish(&mut rev_pc);
-        assert!(rev_pc.store(&f_d).unwrap());
-        finish(&mut rev_pc);
-        rev_pc.unpin_record(&f_a.key).unwrap();
-        rev_pc.pin_record(&f_b.key).unwrap();
-        rev_pc.thinning.clear();
-        // Make LRU order explicitly: f_c (oldest) < f_a < f_d (newest).
-        rev_pc.index.access(&f_a.key);
-        rev_pc.index.access(&f_d.key);
-        assert_eq!(rev_pc.free_retention_slots(), 0);
-        assert_eq!(rev_pc.reclaimable_clean_slots(), 4);
-        assert!(rev_pc.can_retry_slabs(&need_five));
-        assert!(
-            !rev_pc.store(&need_five).unwrap(),
-            "reversed LRU order evicts C before D so A cannot compact and store returns Retry(Slabs)"
-        );
-        assert!(!rev_pc.index.contains(&f_c.key));
-        assert!(!rev_pc.index.contains(&f_d.key));
-        assert!(rev_pc.index[&f_a.key].row);
-        assert_eq!(rev_pc.reclaimable_clean_slots(), 0);
-        assert!(
-            !rev_pc.can_retry_slabs(&need_five),
-            "after one speculative eviction pass, gate must close with no retry storm"
-        );
-
-        // 5d. Reversed-LRU linear pre-eviction compaction (`root -> A(row) -> B(pinned, rowless)
-        //     -> C(clean, row)` with `C` older than `A`): the gate intentionally over-approximates
-        //     across LRU order, so `store()` evicts `C` in one speculative pass (`Retry(Slabs)`)
-        //     and `can_retry_slabs()` immediately closes (`false`, no retry storm).
-        let mut rev_lin = Core::new(
-            IDENTITY,
-            host_pool(7),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        for cp in [&pc_root, &pc_a] {
-            assert!(rev_lin.store(cp).unwrap());
-            finish(&mut rev_lin);
-        }
-        rev_lin.pin_record(&pc_a.key).unwrap();
-        assert!(rev_lin.store(&pc_b).unwrap());
-        finish(&mut rev_lin);
-        assert!(rev_lin.drop_row(&pc_b.key));
-        assert!(rev_lin.store(&pc_c).unwrap());
-        finish(&mut rev_lin);
-        rev_lin.unpin_record(&pc_a.key).unwrap();
-        rev_lin.pin_record(&pc_b.key).unwrap();
-        rev_lin.thinning.clear();
-        // Make LRU order explicitly: pc_c (oldest) < pc_a (newer).
-        rev_lin.index.access(&pc_a.key);
-        assert_eq!(rev_lin.free_retention_slots(), 0);
-        assert_eq!(rev_lin.reclaimable_clean_slots(), 2);
-        assert!(rev_lin.can_retry_slabs(&need_three));
-        assert!(
-            !rev_lin.store(&need_three).unwrap(),
-            "reversed linear LRU order evicts C before A can compact and store returns Retry(Slabs)"
-        );
-        assert!(!rev_lin.index.contains(&pc_c.key));
-        assert!(rev_lin.index[&pc_a.key].row);
-        assert_eq!(rev_lin.reclaimable_clean_slots(), 0);
-        assert!(
-            !rev_lin.can_retry_slabs(&need_three),
-            "after one linear speculative eviction pass, gate must close with no retry storm"
-        );
-
-        // 6. Direct `has_prunable_drain_leaf()` true path: draining store with a held move and an
-        //    unprofitable clean leaf (`short > 0`) opens `can_retry_slabs` and prunes the leaf on `store()`.
-        let mut drain_core = Core::new(
-            IDENTITY,
-            host_pool(6),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        drain_core.set_spill(true);
-        drain_core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        let h_d1 = history(2 * PT, 550);
-        let mut d1 = published(&h_d1, 2 * PT, None, 0, 1); // 3 slots, profitable -> held
-        d1.prefill_saved_ns = 10_000_000_000;
-        let h_d2 = history(2 * PT, 551);
-        let mut d2 = published(&h_d2, 2 * PT, None, 10, 2); // 3 slots, unprofitable clean leaf
-        d2.prefill_saved_ns = 1;
-        for cp in [&d1, &d2] {
-            assert!(drain_core.store(cp).unwrap());
-            finish(&mut drain_core);
-        }
-        announce_all(&mut drain_core);
-        assert!(drain_core.retire_for(3)); // holds `d1` (3 slots)
-        assert_eq!(drain_core.held.len(), 1);
-        let h_d_big = history(3 * PT, 552);
-        let d_big = published(&h_d_big, 3 * PT, None, 20, 3); // 4 slots -> short == 1 (covered by held=3)
-        assert!(!drain_core.can_retry_slabs(&d_big));
-        drain_core.draining = true;
-        assert!(drain_core.has_prunable_drain_leaf(None));
-        assert!(
-            drain_core.can_retry_slabs(&d_big),
-            "has_prunable_drain_leaf must open can_retry_slabs during drain"
-        );
-        // `store` runs `retire_for` which prunes unprofitable leaf `d2`, freeing 3 slots.
-        assert!(!drain_core.store(&d_big).unwrap());
-        assert!(!drain_core.index.contains(&d2.key));
-
-        // 7. `set_spill()` toggling advances progress only on real transitions and flips
-        //    `can_retry_slabs` from false -> true when disabling spill makes announced leaves clean.
-        let mut toggle_core = Core::new(
-            IDENTITY,
-            host_pool(6),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        toggle_core.set_spill(true);
-        let h_t1 = history(2 * PT, 560);
-        let t1 = published(&h_t1, 2 * PT, None, 0, 1); // 3 slots
-        let h_t2 = history(2 * PT, 561);
-        let t2 = published(&h_t2, 2 * PT, None, 10, 2); // 3 slots
-        for cp in [&t1, &t2] {
-            assert!(toggle_core.store(cp).unwrap());
-            finish(&mut toggle_core);
-        }
-        announce_all(&mut toggle_core);
-        assert!(toggle_core.retire_for(6)); // holds both leaves (`t1` + `t2`)
-        let h_t_in = history(2 * PT, 562);
-        let t_in = published(&h_t_in, 2 * PT, None, 20, 3); // 3 slots -> gated while held covers short
-        assert!(!toggle_core.can_retry_slabs(&t_in));
-        let prog_noop = toggle_core.stats().progress;
-        toggle_core.set_spill(true);
-        assert_eq!(toggle_core.stats().progress, prog_noop);
-        // Release `t2`'s retirement hold as Failed (stays unpersisted & non-evictable while spill=true).
-        let ret = toggle_core.retiring.pop().unwrap();
-        let ret_key = ret.key;
-        toggle_core.retired(&ret_key, Retirement::Failed, &[ret]);
-        // `t1` is still held (3 slots >= short 3), so `t_in` remains gated.
-        assert!(!toggle_core.can_retry_slabs(&t_in));
-        let prog_before_off = toggle_core.stats().progress;
-        toggle_core.set_spill(false);
-        assert_eq!(toggle_core.stats().progress, prog_before_off + 1);
-        assert!(
-            toggle_core.can_retry_slabs(&t_in),
-            "disabling spill makes unheld announced leaf clean and opens can_retry_slabs"
-        );
-        assert!(toggle_core.store(&t_in).unwrap());
-
-        // 8. Iterative `clean_subtree_has_ready_row()` handles deep rowless clean chains,
-        //    wide unsuccessful clean forks, and deep pinned paths with real row backing,
-        //    and `Core::fits(usize::MAX)` never overflows.
-        let depth = 24usize;
-        // 24 one-page+row records (48 slots) + 16 wide-fork nodes (32 slots) = 80 slots.
-        let mut deep_core = Core::new(
-            IDENTITY,
-            host_pool(96),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        assert!(!deep_core.fits(usize::MAX));
-        let h_deep = history((depth as u64) * PT, 570);
-        let mut deep_keys = Vec::with_capacity(depth);
-        for step in 1..=depth {
-            let parent = (step > 1).then_some(((step - 1) as u64) * PT);
-            let cp = published(&h_deep, (step as u64) * PT, parent, 0, step as u32);
-            assert!(deep_core.store(&cp).unwrap());
-            finish(&mut deep_core);
-            assert!(deep_core.index[&cp.key].row);
-            if step > 1 {
-                assert_eq!(deep_core.index[&cp.key].parent, Some(deep_keys[step - 2]));
-            }
-            deep_keys.push(cp.key);
-        }
-        // Keep only the deepest leaf's real row-backed storage -> iterative DFS finds it.
-        for key in &deep_keys[1..depth - 1] {
-            assert!(deep_core.index[key].location.row.is_some());
-            assert!(deep_core.drop_row(key));
-        }
-        assert!(deep_core.index[&deep_keys[depth - 1]].location.row.is_some());
-        assert!(deep_core.clean_subtree_has_ready_row(deep_keys[0]));
-        // Deep pinned path with real row on the pinned leaf: `has_row_below_after_clean_eviction`
-        // finds the row along the linear pinned chain.
-        assert!(deep_core.has_row_below_after_clean_eviction(
-            deep_keys[0],
-            Some(deep_keys[depth - 1]),
-        ));
-        // Drop the deepest leaf's real row -> iterative DFS returns false.
-        assert!(deep_core.drop_row(&deep_keys[depth - 1]));
-        assert!(!deep_core.clean_subtree_has_ready_row(deep_keys[0]));
-        assert!(!deep_core.has_row_below_after_clean_eviction(
-            deep_keys[0],
-            Some(deep_keys[depth - 1]),
-        ));
-        // Wide unsuccessful fork under `deep_keys[0]`: 8 non-leaf rowless children, each with
-        // a rowless leaf child -> iterative DFS returns false across all branches.
-        for branch in 0u32..8 {
-            let mut h_branch = history(PT, 570);
-            h_branch.append(&vec![7000 + branch; PT as usize], &[]).unwrap();
-            let b_cp = published(&h_branch, 2 * PT, Some(PT), 100 + branch, 1);
-            assert!(deep_core.store(&b_cp).unwrap());
-            finish(&mut deep_core);
-            h_branch.append(&vec![8000 + branch; PT as usize], &[]).unwrap();
-            let g_cp = published(&h_branch, 3 * PT, Some(2 * PT), 100 + branch, 2);
-            assert!(deep_core.store(&g_cp).unwrap());
-            finish(&mut deep_core);
-            assert!(deep_core.drop_row(&b_cp.key));
-            assert!(deep_core.drop_row(&g_cp.key));
-        }
-        assert!(!deep_core.clean_subtree_has_ready_row(deep_keys[0]));
-
-        // 9. Zero-slot clean leaf sibling (`reclaimable_clean_slots() == 0` while clean leaf is
-        //    still evictable): `root -> A(row) -> { B(pinned, row), Z(clean, 0 slots) }`.
-        //    `can_retry_slabs()` must stay open so `store()` evicts `Z` and compacts `A`'s row!
-        let mut zero_leaf = Core::new(
-            IDENTITY,
-            host_pool(7),
-            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
-            false,
-        );
-        let h_zl = history(3 * PT, 580);
-        let zl_root = published(&h_zl, PT, None, 0, 1); // 2 slots
-        let zl_a = published(&h_zl, 2 * PT, Some(PT), 0, 2); // 2 slots (interior Endpoint with row)
-        let zl_b = published(&h_zl, 3 * PT, Some(2 * PT), 0, 3); // 2 slots (pinned ready row witness)
-        // Same-page child of `zl_a` (`2 * PT + 1` tokens): 0 tail pages, 1 row slot initially;
-        // after `drop_row()`, it is a clean 0-slot leaf sibling of pinned `zl_b`.
-        let mut h_zl_z = history(2 * PT, 580);
-        h_zl_z.append(&[9123u32], &[]).unwrap();
-        let zl_z = published(&h_zl_z, 2 * PT + 1, Some(2 * PT), 10, 4);
-        assert_eq!(zl_z.tail_pages, 0);
-        for cp in [&zl_root, &zl_a] {
-            assert!(zero_leaf.store(cp).unwrap());
-            finish(&mut zero_leaf);
-        }
-        zero_leaf.pin_record(&zl_root.key).unwrap();
-        zero_leaf.pin_record(&zl_a.key).unwrap();
-        for cp in [&zl_b, &zl_z] {
-            assert!(zero_leaf.store(cp).unwrap());
-            finish(&mut zero_leaf);
-        }
-        assert!(zero_leaf.drop_row(&zl_z.key));
-        assert_eq!(zero_leaf.index[&zl_z.key].location.slots(), 0);
-        // Fill the remaining 1 retention slot with a pinned 0-page/1-row root so free == 0 and reclaimable == 0.
-        let h_zl_fill = history(1, 582);
-        let zl_fill = published(&h_zl_fill, 1, None, 15, 5);
-        assert_eq!(zl_fill.tail_pages, 0);
-        assert!(zero_leaf.store(&zl_fill).unwrap());
-        finish(&mut zero_leaf);
-        zero_leaf.unpin_record(&zl_a.key).unwrap();
-        zero_leaf.pin_record(&zl_fill.key).unwrap();
-        zero_leaf.pin_record(&zl_b.key).unwrap();
-        assert_eq!(zero_leaf.index[&zl_a.key].children(), 2);
-        assert_eq!(zero_leaf.free_retention_slots(), 0);
-        assert_eq!(zero_leaf.reclaimable_clean_slots(), 0);
-        zero_leaf.thinning.clear();
-        let h_need1 = history(1, 581);
-        let need_one = published(&h_need1, 1, None, 20, 6);
-        assert_eq!(need_one.tail_pages, 0);
-        assert_eq!(zero_leaf.layout.record_slots(0, true), 1);
-        assert!(
-            zero_leaf.can_retry_slabs(&need_one),
-            "zero-slot clean leaf sibling must keep can_retry_slabs open even when reclaimable == 0"
-        );
-        assert!(
-            zero_leaf.store(&need_one).unwrap(),
-            "store must evict zero-slot sibling Z and compact A's row to satisfy 1-slot request"
-        );
-        assert!(!zero_leaf.index.contains(&zl_z.key));
-        assert!(!zero_leaf.index[&zl_a.key].row);
     }
 
     #[test]
@@ -11456,6 +9412,52 @@ mod tests {
         assert!(deferred_after.is_empty());
         assert_eq!(store.record_epoch(), epoch_before_remove.wrapping_add(1));
 
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn warm_l1_retirement_saturation_evicts_cold_leaf_instead_of_pin_locking() {
+        // 20 retention slots: 2 records of 8 slots each (7 pages + 1 row) + 1 record of 4 slots.
+        let (mut store, _) = announced_store(20, 0, false);
+        store.core.set_spill(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for seed in 1u32..=2 {
+            let chain = history(8 * PT, seed);
+            let cp = published(&chain, 7 * PT, None, seed * 10, seed);
+            store_and_announce(&mut store, &[&cp]);
+        }
+        let chain3 = history(4 * PT, 3);
+        let cp3 = published(&chain3, 3 * PT, None, 30, 3);
+        store_and_announce(&mut store, &[&cp3]);
+
+        // Pool is backed up: first 4-slot capture triggers 1 retirement hold (8/20 = 40% pinned).
+        let chain4 = history(4 * PT, 4);
+        let cp4 = published(&chain4, 3 * PT, None, 40, 4);
+        assert_eq!(
+            store.store(&cp4).unwrap(),
+            StoreOutcome::Retry(StoreReason::Slabs)
+        );
+        assert_eq!(store.core.held.len(), 1);
+        assert!(!store.core.retirement_saturated());
+        // A second larger capture triggers a 2nd retirement hold (16/20 = 80% pinned, held == 2)
+        // which saturates retirement and immediately evicts the remaining unheld cold leaf
+        // instead of pin-locking local DRAM into a Retry(Slabs) livelock.
+        let chain5 = history(12 * PT, 5);
+        let cp5 = published(&chain5, 11 * PT, None, 50, 5);
+        assert_eq!(store.store(&cp5).unwrap(), StoreOutcome::Retry(StoreReason::Slabs));
+        assert!(
+            store.core.retirement_saturated(),
+            "2+ holds pinning >=80% of local L1 must trigger retirement_saturated()"
+        );
+        // Once saturated, a 4-slot capture succeeds by evicting the unheld 4-slot leaf.
+        assert_eq!(store.store(&cp4).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp4.key)
+        });
+        assert!(
+            store.core.retirement_pinned_slots() * 5 <= 20 * 4,
+            "retirement pins must stay bounded at <= 80% of retention capacity"
+        );
         store.close().unwrap();
     }
 }

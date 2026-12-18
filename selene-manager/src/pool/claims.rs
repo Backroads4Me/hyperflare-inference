@@ -1210,6 +1210,9 @@ impl Core {
             Ok(GetAnswer::Meta {
                 record, pages, row, ..
             }) => {
+                if !terminal {
+                    claim.last_progress = Instant::now();
+                }
                 claim
                     .manager
                     .as_mut()

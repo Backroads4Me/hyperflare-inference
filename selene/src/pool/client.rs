@@ -63,7 +63,7 @@ pub struct PoolConfig {
     pub gpu_uuids: Vec<[u8; 16]>,
     /// Exports served at once (default 2).
     pub export_slots: u32,
-    /// Claims in flight at once (default 2).
+    /// Claims in flight at once (default 8).
     pub claim_slots: u32,
     /// The device context made current when registering the shared regions.
     pub registration_context: usize,

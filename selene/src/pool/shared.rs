@@ -99,6 +99,13 @@ pub enum PoolEvent {
 pub enum PutSource {
     /// Bytes from a host tier.
     Host(Box<dyn PutBytes>),
+    /// Bytes copied directly from GPU device memory into the manager's pool
+    /// windows (eliminates the private capture slab pool and double-copy in
+    /// uncompressed pool-only mode).
+    Gpu {
+        pages: Vec<PageId>,
+        slot: StateSlotId,
+    },
 }
 
 /// A record to write into the manager's store. The writer drops its own copy

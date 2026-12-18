@@ -142,16 +142,6 @@ impl crate::store::TierStore for Tiers {
             tiers.set_spill(enabled);
         }
     }
-    fn set_pool_spill_policy(&mut self, policy: Option<crate::PoolSpillPolicy>) {
-        if let Some(tiers) = &mut self.0 {
-            tiers.set_pool_spill_policy(policy);
-        }
-    }
-    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
-        self.0
-            .as_ref()
-            .is_none_or(|tiers| tiers.spill_eligible_pool(key))
-    }
     fn persisted_in_pool(&self, key: PrefixKey) -> bool {
         self.0
             .as_ref()

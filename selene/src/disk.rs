@@ -223,13 +223,13 @@ pub enum Job {
         file: Arc<File>,
         span: Span,
     },
-    /// Write a prevalidated, checksummed record span, optionally syncing and publishing it.
-    /// The caller retains the buffer and temporary path until the reply.
+    /// Write prevalidated, checksummed record spans, optionally syncing and publishing them.
+    /// The caller retains all span buffers and the temporary path until the reply.
     #[cfg(unix)]
     WriteRecord {
         id: JobId,
         temporary: PathBuf,
-        span: Span,
+        spans: Vec<Span>,
         publish: Option<(PathBuf, u64)>,
     },
     /// Write a complete v4 packed (or literal-fallback v3) record file and publish it.
@@ -353,11 +353,32 @@ impl Job {
         Self::WriteRecord {
             id,
             temporary,
-            span: Span {
+            spans: vec![Span {
                 address: data.as_ptr() as usize,
                 offset,
                 length: data.len(),
-            },
+            }],
+            publish,
+        }
+    }
+
+    /// Write multiple non-contiguous buffers at their file offsets and optionally publish.
+    ///
+    /// # Safety
+    /// Every `Span` in `spans` must point to readable memory valid for `span.length` bytes
+    /// that remains live and unmodified until the corresponding `Reply` is returned by the
+    /// disk thread.
+    #[cfg(unix)]
+    pub unsafe fn write_record_spans(
+        id: JobId,
+        temporary: PathBuf,
+        spans: Vec<Span>,
+        publish: Option<(PathBuf, u64)>,
+    ) -> Self {
+        Self::WriteRecord {
+            id,
+            temporary,
+            spans,
             publish,
         }
     }
@@ -1224,40 +1245,65 @@ impl Worker {
             Job::WriteRecord {
                 id,
                 temporary,
-                span,
+                spans,
                 publish,
             } => {
                 let result: std::result::Result<u64, PublishError> = (|| {
+                    let total_length: u64 = spans.iter().map(|s| s.length as u64).sum();
                     #[cfg(any(test, feature = "test-support"))]
                     {
                         self.faults.before_io().map_err(Error::carrying)?;
                         if publish
                             .as_ref()
-                            .is_some_and(|(_, size)| *size == span.length as u64)
+                            .is_some_and(|(_, size)| *size == total_length)
                         {
                             self.faults.checkpoint("parent_write");
                         }
                     }
-                    let whole_record = span.offset == 0
+                    let contiguous_from_zero = {
+                        let mut expected = 0u64;
+                        let mut ok = !spans.is_empty();
+                        for s in &spans {
+                            if s.offset != expected {
+                                ok = false;
+                                break;
+                            }
+                            expected = expected.saturating_add(s.length as u64);
+                        }
+                        ok
+                    };
+                    let whole_record = contiguous_from_zero
                         && publish
                             .as_ref()
-                            .is_some_and(|(_, size)| *size == span.length as u64);
-                    let (file, bytes) = if span.aligned() || whole_record {
+                            .is_some_and(|(_, size)| *size == total_length);
+                    let all_aligned = !spans.is_empty() && spans.iter().all(Span::aligned);
+                    let (file, bytes) = if all_aligned || whole_record {
                         match flare_eos::direct_update_file(&temporary, true) {
                             Ok(file) => {
-                                let bytes = self.write_record_direct(&file, span)?;
+                                let bytes = if all_aligned {
+                                    self.ring.transfer(&file, &spans, true)?
+                                } else if spans.len() == 1 {
+                                    self.write_record_direct(&file, spans[0])?
+                                } else {
+                                    // SAFETY: The caller retains every span buffer until the reply.
+                                    let slices: Vec<&[u8]> = spans
+                                        .iter()
+                                        .map(|s| unsafe { raw_slice(s.address, s.length) })
+                                        .collect();
+                                    self.write_direct_slices(&file, &slices)?
+                                };
                                 self.trace_direct_write(&file);
                                 (file, bytes)
                             }
                             Err(e) if is_direct_unsupported(&e) => {
-                                self.write_record_buffered(&temporary, span)?
+                                self.write_record_buffered_spans(&temporary, &spans)?
                             }
                             Err(e) => return Err(io_failure("open record writer", e).into()),
                         }
                     } else {
                         // Partial unaligned streaming windows cannot be block-rounded without
                         // overwriting an adjacent window in the temporary file.
-                        self.write_record_buffered(&temporary, span)?
+                        self.write_record_buffered_spans(&temporary, &spans)?
                     };
                     if let Some((path, final_length)) = publish {
                         #[cfg(any(test, feature = "test-support"))]
@@ -1265,9 +1311,9 @@ impl Worker {
                         file.set_len(final_length)
                             .map_err(|e| io_failure("size record", e))?;
                         self.publish(&file, &temporary, &path, true)?;
-                        if span.offset == 0 {
+                        if let Some(first) = spans.first().filter(|s| s.offset == 0) {
                             // SAFETY: The caller retains immutable input until this job completes.
-                            let bytes = unsafe { raw_slice(span.address, span.length) };
+                            let bytes = unsafe { raw_slice(first.address, first.length) };
                             if let Some(meta) = crate::record::Header::metadata_slice(bytes) {
                                 crate::shared::catalog::append_published(&path, &file, meta);
                             }
@@ -1761,7 +1807,7 @@ impl Worker {
     }
 
     #[cfg(unix)]
-    fn write_record_buffered(&self, temporary: &Path, span: Span) -> Result<(File, u64)> {
+    fn write_record_buffered_spans(&self, temporary: &Path, spans: &[Span]) -> Result<(File, u64)> {
         use std::os::unix::fs::FileExt;
         let file = OpenOptions::new()
             .create(true)
@@ -1769,11 +1815,15 @@ impl Worker {
             .write(true)
             .open(temporary)
             .map_err(|e| io_failure("open packed record writer", e))?;
-        // SAFETY: The caller retains immutable input until this job completes.
-        let bytes = unsafe { raw_slice(span.address, span.length) };
-        file.write_all_at(bytes, span.offset)
-            .map_err(|e| io_failure("write packed record", e))?;
-        Ok((file, span.length as u64))
+        let mut total = 0u64;
+        for span in spans {
+            // SAFETY: The caller retains immutable input until this job completes.
+            let bytes = unsafe { raw_slice(span.address, span.length) };
+            file.write_all_at(bytes, span.offset)
+                .map_err(|e| io_failure("write packed record", e))?;
+            total += span.length as u64;
+        }
+        Ok((file, total))
     }
 
     /// Stage arbitrary byte slices through owned `BLOCK_BYTES`-aligned scratch with

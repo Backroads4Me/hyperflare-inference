@@ -2454,8 +2454,6 @@ pub struct DiskStore {
     pub(crate) test_now: Option<Instant>,
     /// Committed children made these parents eligible for row truncation.
     thinning: HashSet<PrefixKey>,
-    /// Pool spill destination level and measured restore rate when attached to a pool.
-    pool_spill_policy: Option<crate::store::PoolSpillPolicy>,
     pub directory_lock: record::DirectoryLock,
 }
 
@@ -2463,80 +2461,6 @@ pub struct DiskStore {
 struct Announce {
     view: TierView,
     releases: Releases,
-}
-
-/// Uncompressed logical chain bytes restored from the pool when starting at zero
-/// resident tokens, matching pool admission's byte-rate denominator.
-fn disk_pool_chain_bytes_for_node(layout: &Layout, node: &Node<DiskRecord>) -> u64 {
-    let pages = node.key.consumed_tokens / layout.page_tokens;
-    layout.record_bytes_for(pages, node.row)
-}
-
-fn disk_pool_eligible_node(
-    layout: &Layout,
-    policy: Option<crate::store::PoolSpillPolicy>,
-    index: &Index<DiskRecord>,
-    node: &Node<DiskRecord>,
-) -> bool {
-    if policy.is_none() {
-        return true;
-    }
-    let mut ancestors = Vec::new();
-    let mut cursor = node.parent;
-    while let Some(anc_key) = cursor {
-        let Some(anc) = index.node(&anc_key) else {
-            break;
-        };
-        ancestors.push(anc);
-        cursor = anc.parent;
-    }
-    let mut covered_pages = 0u64;
-    let mut has_row_ancestor = false;
-    for anc in ancestors.into_iter().rev() {
-        has_row_ancestor |= anc.row;
-        if !has_row_ancestor {
-            continue;
-        }
-        let anc_pages = anc.key.consumed_tokens / layout.page_tokens;
-        let anc_eligible = policy.is_none_or(|p| {
-            p.standalone_profitable(
-                disk_pool_chain_bytes_for_node(layout, anc),
-                anc.prefill_saved_ns,
-            )
-        }) || (anc.children() >= 2
-            && crate::store::fork_dedup_profitable(
-                anc_pages.saturating_sub(covered_pages),
-                anc.children(),
-                layout.page_record_bytes,
-                layout.row_record_bytes,
-            ));
-        if anc_eligible {
-            covered_pages = anc_pages;
-        }
-    }
-    has_row_ancestor |= node.row;
-    if !has_row_ancestor {
-        return false;
-    }
-    if policy.is_none_or(|p| {
-        p.standalone_profitable(
-            disk_pool_chain_bytes_for_node(layout, node),
-            node.prefill_saved_ns,
-        )
-    }) {
-        return true;
-    }
-    if node.children() < 2 {
-        return false;
-    }
-    let marginal_pages =
-        (node.key.consumed_tokens / layout.page_tokens).saturating_sub(covered_pages);
-    crate::store::fork_dedup_profitable(
-        marginal_pages,
-        node.children(),
-        layout.page_record_bytes,
-        layout.row_record_bytes,
-    )
 }
 
 /// The layout fingerprint omits codec fields. Keep readable records in parent-first order
@@ -2677,7 +2601,6 @@ impl DiskStore {
             #[cfg(test)]
             test_now: None,
             thinning: scanned.iter().filter_map(|r| r.header.parent).collect(),
-            pool_spill_policy: None,
             directory_lock,
         })
     }
@@ -3776,8 +3699,6 @@ impl DiskStore {
             // At the truncate cap, whole-record eviction can precede further row reclaim.
             let spill = self.spill;
             let announce = self.announce.as_ref();
-            let layout = &self.layout;
-            let policy = self.pool_spill_policy;
             let drain = self.drain_eviction.as_ref();
             match self.index.evict(
                 true,
@@ -3792,36 +3713,10 @@ impl DiskStore {
                 |node| {
                     drain.is_some_and(|d| {
                         node.accessed() >= d.cutoff_accessed || d.protected.contains(&node.key)
-                    }) || (spill
-                        && announce.is_some_and(|a| a.view.contains(&node.key))
-                        && policy.is_none_or(|p| {
-                            p.standalone_profitable(
-                                disk_pool_chain_bytes_for_node(layout, node),
-                                node.prefill_saved_ns,
-                            )
-                        }))
+                    }) || (spill && announce.is_some_and(|a| a.view.contains(&node.key)))
                 },
             ) {
                 Some(Eviction::Leaves(nodes)) => {
-                    if self.spill
-                        && let Some(announce) = self.announce.as_ref()
-                    {
-                        for node in &nodes {
-                            if announce.view.contains(&node.key)
-                                && self.pool_spill_policy.is_some_and(|p| {
-                                    !p.standalone_profitable(
-                                        disk_pool_chain_bytes_for_node(&self.layout, node),
-                                        node.prefill_saved_ns,
-                                    )
-                                })
-                            {
-                                self.stats.spill_skipped_unprofitable[1] += 1;
-                                self.stats.spill_skipped_unprofitable_bytes[1] +=
-                                    self.layout
-                                        .record_bytes_for(node.tail_pages as u64, node.row);
-                            }
-                        }
-                    }
                     self.stats.dropped[3] += nodes.len() as u64;
                     self.unlink_batch(nodes)?;
                 }
@@ -3894,10 +3789,10 @@ impl DiskStore {
                 break;
             }
             let announce = self.announce.as_ref();
-            let Some(key) = self.index.candidate(false, |node| {
-                announce.is_some_and(|a| a.view.contains(&node.key))
-                    && self.spill_eligible_pool_node(node)
-            }) else {
+            let Some(key) = self
+                .index
+                .candidate(false, |node| announce.is_some_and(|a| a.view.contains(&node.key)))
+            else {
                 break;
             };
             let Some(node) = self.index.node(&key) else {
@@ -4146,17 +4041,6 @@ impl DiskStore {
             self.stats.expired[0] += 1;
         }
         Ok(removed)
-    }
-
-    /// Uncompressed logical chain bytes restored from the pool when starting at zero
-    /// resident tokens, matching pool admission's byte-rate denominator.
-    #[cfg(test)]
-    fn pool_chain_bytes_for_node(&self, node: &Node<DiskRecord>) -> u64 {
-        disk_pool_chain_bytes_for_node(&self.layout, node)
-    }
-
-    fn spill_eligible_pool_node(&self, node: &Node<DiskRecord>) -> bool {
-        disk_pool_eligible_node(&self.layout, self.pool_spill_policy, &self.index, node)
     }
 
     /// Whether a standalone restore of `checkpoint` from local NVMe beats the
@@ -4811,17 +4695,6 @@ impl crate::store::TierStore for DiskStore {
         let enabled = enabled && self.announce.is_some();
         self.stats.progress += u64::from(self.spill != enabled);
         self.spill = enabled;
-    }
-    fn set_pool_spill_policy(&mut self, policy: Option<crate::store::PoolSpillPolicy>) {
-        if self.pool_spill_policy != policy {
-            self.pool_spill_policy = policy;
-            self.stats.progress += 1;
-        }
-    }
-    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
-        self.index
-            .node(&key)
-            .is_none_or(|node| self.spill_eligible_pool_node(node))
     }
     fn take_retiring(&mut self) -> Vec<Retiring> {
         std::mem::take(&mut self.retiring)
@@ -10842,70 +10715,6 @@ mod tests {
     }
 
     #[test]
-    fn disk_store_pool_spill_gate_keeps_pool_unprofitable_record_on_nvme_and_evicts_locally() {
-        use crate::store::TierStore;
-
-        let full = history(256);
-        let mut ids = Ids::new();
-        let header_size = endpoint_header(&geometry(), &full, 64, None).length_with_row();
-        // Limit fits exactly one 1-page record so storing a second record forces space pressure.
-        let (mut store, log) = store_with(Vec::new(), header_size);
-        let directory = store.directory().to_path_buf();
-        let announcer = Announcer::new(Arc::new(tokio::sync::Notify::new()));
-        store.announce_to(announcer);
-        store.set_spill(true);
-        // Remote pool at 400 MB/s (slow) vs local NVMe at 3 GB/s:
-        // 1 page (16 KiB) + row (4 KiB) = 20 KiB:
-        // - local NVMe @ 3 GB/s: ~6.8 us -> profitable at prefill_saved_ns = 40_000 ns (half = 20 us)
-        // - remote pool @ 400 MB/s: ~51.2 us -> unprofitable at prefill_saved_ns = 40_000 ns!
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 400_000_000.0,
-        }));
-
-        let mut cp1 = checkpoint(&mut ids, &full, 64, None, pages(0..1), 1, StateSlotId(1));
-        cp1.prefill_saved_ns = 40_000;
-        assert_eq!(store.store(&cp1).unwrap(), StoreOutcome::Queued);
-        let write1 = last_job_id(&log);
-        complete(
-            &log,
-            TransportEvent::Stored {
-                id: write1,
-                result: Ok(header_size),
-                header: None,
-            },
-            &mut store,
-        );
-        store.flush_announcements();
-        assert!(!store.spill_eligible_pool(cp1.key));
-
-        // Retirement / maintenance must NOT hand the pool-unprofitable record to the pool.
-        assert!(!store.retire_for(header_size));
-        assert!(store.take_retiring().is_empty());
-        assert!(store.index().contains(&cp1.key));
-        assert_eq!(store.stats().spill_skipped_unprofitable, [0, 0]);
-
-        // Storing a second NVMe-profitable record forces local NVMe eviction of `cp1` instead of
-        // retiring `cp1` to the slow pool, and counts the skipped pool spill once.
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        h2.append(&vec![999u32; 64], &[]).unwrap();
-        let mut cp2 = checkpoint(&mut ids, &h2, 64, None, pages(1..2), 1, StateSlotId(2));
-        cp2.prefill_saved_ns = 40_000;
-        assert_eq!(store.store(&cp2).unwrap(), StoreOutcome::Queued);
-        assert!(store.take_retiring().is_empty());
-        assert!(!store.index().contains(&cp1.key));
-        assert_eq!(store.stats().spill_skipped_unprofitable, [0, 1]);
-        assert_eq!(
-            store.stats().spill_skipped_unprofitable_bytes,
-            [0, PAGE_RECORD + ROW_RECORD]
-        );
-        store.assert_disk_accounting();
-
-        drop(store);
-        let _ = fs::remove_dir_all(directory);
-    }
-
-    #[test]
     fn disk_store_remove_uncharged_preserves_rowless_committed_parent_without_unlink() {
         let full = history(192);
         let parent_header = endpoint_header(&geometry(), &full, 64, None);
@@ -10961,76 +10770,6 @@ mod tests {
     }
 
     #[test]
-    fn disk_store_packed_record_pool_profitability_uses_logical_bytes() {
-        use crate::shared::wire::{
-            PackedOffer, PackedUnit,
-            packed_unit::{Kind, Representation},
-        };
-        use crate::store::TierStore;
-
-        let full = history(128);
-        let base = endpoint_header(&geometry(), &full, 64, None);
-        let packed_header = base
-            .with_packed(PackedOffer {
-                first_page: 0,
-                units: vec![
-                    PackedUnit {
-                        kind: Kind::Page as i32,
-                        logical_index: 0,
-                        stored_rank: 0,
-                        representation: Representation::Packet as i32,
-                        profile: vec![0x42; 32],
-                        original_length: PAGE_RECORD,
-                        stored_length: 128,
-                        replicas: Vec::new(),
-                        stored_crc: 1,
-                        original_crc: 2,
-                        raw_xxh3: 0,
-                    },
-                    PackedUnit {
-                        kind: Kind::Row as i32,
-                        logical_index: 0,
-                        stored_rank: 0,
-                        representation: Representation::Packet as i32,
-                        profile: vec![0x42; 32],
-                        original_length: ROW_RECORD,
-                        stored_length: 128,
-                        replicas: Vec::new(),
-                        stored_crc: 3,
-                        original_crc: 4,
-                        raw_xxh3: 0,
-                    },
-                ],
-            })
-            .unwrap();
-        let key = packed_header.key;
-        let (mut store, _log) = store_with_profiles(
-            vec![scanned(&directory(), packed_header, 0, true)],
-            1 << 30,
-            vec![[0x42; 32]],
-        );
-        let directory = store.directory().to_path_buf();
-
-        // Logical size is PAGE_RECORD + ROW_RECORD (20 KiB); compressed payload is 256 B.
-        // At 1 MB/s logical pool rate:
-        // - logical restore takes 20.48 ms -> unprofitable for prefill_saved_ns = 10 ms (half = 5 ms)
-        // - compressed size (256 B) would falsely estimate 0.256 ms and pass!
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        store.index_mut().set_prefill_saved_ns(&key, 10_000_000);
-        assert_eq!(
-            store.pool_chain_bytes_for_node(store.index().node(&key).unwrap()),
-            PAGE_RECORD + ROW_RECORD
-        );
-        assert!(!store.spill_eligible_pool(key));
-
-        drop(store);
-        let _ = fs::remove_dir_all(directory);
-    }
-
-    #[test]
     fn rowless_nvme_leaf_cascade_unlinks_local_file_on_move() {
         use crate::pool::{
             PoolPort, PutOutcome, PutRefusal, PutRequest, PutSource, cascade::Cascade,
@@ -11073,21 +10812,14 @@ mod tests {
         let initial = announcer.take_batch(32).unwrap();
         assert_eq!(initial.len(), 2);
         store.set_spill(true);
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        // Root A is unprofitable (1 ms vs 36 ms); rowless leaf B is profitable (1 s).
-        store.index_mut().set_prefill_saved_ns(&a.key, 1_000_000);
-        store
-            .index_mut()
-            .set_prefill_saved_ns(&b.key, 1_000_000_000);
 
-        // Pin disk limit to current usage so `retire_for(1)` must spill a record to make room.
+        // Pin disk limit to current usage so `retire_for(1)` spills leaf B, then restore headroom
+        // so `maintain()` during `poll()` leaves root A resident locally.
         let used = store.used();
         store.set_limit(used);
         assert!(store.retire_for(1));
         assert!(store.held.contains_key(&b.key));
+        store.set_limit(1 << 30);
 
         struct ColdManager {
             next_id: u64,
@@ -11136,7 +10868,9 @@ mod tests {
                 }
                 let first_page = linked.map_or(0, |p| (p.consumed_tokens / PAGE_TOKENS) as u32);
                 let tail_pages = req.chain_pages as u32 - first_page;
-                let PutSource::Host(mut bytes) = req.source;
+                let PutSource::Host(mut bytes) = req.source else {
+                    panic!("expected PutSource::Host");
+                };
                 let len = tail_pages as usize * PAGE_RECORD as usize
                     + usize::from(req.row) * ROW_RECORD as usize;
                 let mut dst = vec![0u8; len];
@@ -11191,189 +10925,6 @@ mod tests {
                 .iter()
                 .any(|call| matches!(call, Call::Unlink { path, .. } if *path == b_path)),
             "production DiskStore::retired must issue Call::Unlink for retired rowless NVMe leaf B"
-        );
-
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn disk_pool_fork_promotion_credits_only_marginal_pages_above_profitable_ancestor() {
-        use crate::store::TierStore;
-
-        // Geometry with PAGE = 16 KiB, ROW = 64 KiB (4 * PAGE):
-        // - 1 marginal page with 2 children: (2 - 1) * 16 KiB = 16 KiB <= 64 KiB -> false
-        // - 101 total pages with 2 children: (2 - 1) * 101 * 16 KiB > 64 KiB -> true
-        let geom = vec![rank(PAGE_TOKENS, &[("k", 8192), ("v", 8192)], 65_536)];
-        let Some(dir) = test_directory("disk", "pool-fork-marginal-pages") else {
-            return;
-        };
-
-        let base_toks: Vec<u32> = (0..(101 * PAGE_TOKENS) as u32)
-            .map(|t| t.wrapping_mul(2654435761).wrapping_add(7))
-            .collect();
-        let mut h1 = PrefixHistory::new(IDENTITY);
-        let mut t1 = base_toks.clone();
-        t1.extend((0..PAGE_TOKENS as u32).map(|t| t + 100_000));
-        h1.append(&t1, &[]).unwrap();
-
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        let mut t2 = base_toks;
-        t2.extend((0..PAGE_TOKENS as u32).map(|t| t + 200_000));
-        h2.append(&t2, &[]).unwrap();
-
-        let p = endpoint_header(&geom, &h1, 100 * PAGE_TOKENS, None);
-        let a = endpoint_header(&geom, &h1, 101 * PAGE_TOKENS, Some(100 * PAGE_TOKENS));
-        let c1 = endpoint_header(&geom, &h1, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
-        let c2 = endpoint_header(&geom, &h2, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
-
-        let log = Rc::new(RefCell::new(Log::default()));
-        let mut store = DiskStore::new(
-            crate::testing::directory_lock(&dir).unwrap(),
-            IDENTITY,
-            FINGERPRINT,
-            1 << 30,
-            geom.clone(),
-            vec![
-                scanned(&dir, p.clone(), 4, true),
-                scanned(&dir, a.clone(), 3, true),
-                scanned(&dir, c1.clone(), 2, true),
-                scanned(&dir, c2.clone(), 1, true),
-            ],
-            Box::new(Recorder(log)),
-        )
-        .unwrap();
-        // At 1 MB/s: 100 pages + 64 KiB row = 1_703_936 B -> ~1.70 s transfer.
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        store.index_mut().set_prefill_saved_ns(&p.key, 10_000_000_000); // 10 s -> profitable
-        store.index_mut().set_prefill_saved_ns(&a.key, 1_000_000); // 1 ms -> unprofitable
-        store.index_mut().set_prefill_saved_ns(&c1.key, 10_000_000_000);
-        store.index_mut().set_prefill_saved_ns(&c2.key, 10_000_000_000);
-
-        assert!(store.spill_eligible_pool(p.key));
-        assert_eq!(store.index().node(&a.key).unwrap().children(), 2);
-        assert!(
-            !store.spill_eligible_pool(a.key),
-            "fork child A with 1 marginal page above standalone-profitable P must not be promoted"
-        );
-
-        // If P itself is unprofitable with only 1 child, A has all 101 marginal pages above 0.
-        store.index_mut().set_prefill_saved_ns(&p.key, 1_000_000);
-        assert!(!store.spill_eligible_pool(p.key));
-        assert!(
-            store.spill_eligible_pool(a.key),
-            "without a profitable ancestor, A's 101 marginal pages justify fork promotion"
-        );
-
-        // Giving unprofitable P a second child promotes P via fork deduplication (100 pages),
-        // which reduces nested child fork A to 1 marginal page and stops double-counting P.
-        let mut hp_side = PrefixHistory::new(IDENTITY);
-        let mut tp_side: Vec<u32> = (0..(100 * PAGE_TOKENS) as u32)
-            .map(|t| t.wrapping_mul(2654435761).wrapping_add(7))
-            .collect();
-        tp_side.extend((0..PAGE_TOKENS as u32).map(|t| t + 300_000));
-        hp_side.append(&tp_side, &[]).unwrap();
-        let p_side = endpoint_header(&geom, &hp_side, 101 * PAGE_TOKENS, Some(100 * PAGE_TOKENS));
-        let p_side_path = dir.join("p_side.bin");
-        store
-            .index_mut()
-            .insert(
-                p_side.key,
-                Some(p.key),
-                p_side.bucket,
-                p_side.tail_pages as usize,
-                true,
-                true,
-                DiskRecord {
-                    header: p_side.clone(),
-                    shard_packed: crate::shared::packed::ShardPacked::default(),
-                    path: p_side_path,
-                    bytes: p_side.length_with_row(),
-                    failed: false,
-                },
-            )
-            .unwrap();
-        store
-            .index_mut()
-            .set_prefill_saved_ns(&p_side.key, 10_000_000_000);
-        assert_eq!(store.index().node(&p.key).unwrap().children(), 2);
-        assert!(
-            store.spill_eligible_pool(p.key),
-            "100-page fork P with 2 children is eligible via fork deduplication"
-        );
-        assert!(
-            !store.spill_eligible_pool(a.key),
-            "nested fork A must not double-count fork-eligible ancestor P's 100 pages"
-        );
-
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn disk_rowless_root_does_not_cover_descendant_fork_dedup_credit() {
-        use crate::store::TierStore;
-
-        let Some(dir) = test_directory("disk", "rowless-root-coverage") else {
-            return;
-        };
-        let geom = vec![rank(PAGE_TOKENS, &[("k", 8192), ("v", 8192)], 65_536)];
-
-        let base_toks: Vec<u32> = (0..(101 * PAGE_TOKENS) as u32)
-            .map(|t| t.wrapping_mul(2654435761).wrapping_add(19))
-            .collect();
-        let mut h1 = PrefixHistory::new(IDENTITY);
-        let mut t1 = base_toks.clone();
-        t1.extend((0..PAGE_TOKENS as u32).map(|t| t + 100_000));
-        h1.append(&t1, &[]).unwrap();
-
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        let mut t2 = base_toks;
-        t2.extend((0..PAGE_TOKENS as u32).map(|t| t + 200_000));
-        h2.append(&t2, &[]).unwrap();
-
-        // Rowless root P (100 pages, high prefill_saved_ns so it would be standalone-profitable
-        // if it carried a row) above row-bearing fork A (101 pages, 2 children c1/c2).
-        let p = endpoint_header(&geom, &h1, 100 * PAGE_TOKENS, None);
-        let a = endpoint_header(&geom, &h1, 101 * PAGE_TOKENS, Some(100 * PAGE_TOKENS));
-        let c1 = endpoint_header(&geom, &h1, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
-        let c2 = endpoint_header(&geom, &h2, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
-
-        let log = Rc::new(RefCell::new(Log::default()));
-        let mut store = DiskStore::new(
-            crate::testing::directory_lock(&dir).unwrap(),
-            IDENTITY,
-            FINGERPRINT,
-            1 << 30,
-            geom,
-            vec![
-                scanned(&dir, p.clone(), 4, false),
-                scanned(&dir, a.clone(), 3, true),
-                scanned(&dir, c1.clone(), 2, true),
-                scanned(&dir, c2.clone(), 1, true),
-            ],
-            Box::new(Recorder(log)),
-        )
-        .unwrap();
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        store.index_mut().set_prefill_saved_ns(&p.key, 10_000_000_000);
-        store.index_mut().set_prefill_saved_ns(&a.key, 1_000_000);
-        store.index_mut().set_prefill_saved_ns(&c1.key, 10_000_000_000);
-        store.index_mut().set_prefill_saved_ns(&c2.key, 10_000_000_000);
-
-        assert!(
-            !store.spill_eligible_pool(p.key),
-            "rowless root P cannot start a put on a cold manager and must not be eligible"
-        );
-        assert!(
-            store.spill_eligible_pool(a.key),
-            "rowless root P must not reduce descendant fork A's 101-page deduplication credit"
         );
 
         drop(store);

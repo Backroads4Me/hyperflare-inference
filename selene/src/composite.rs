@@ -3107,12 +3107,6 @@ impl crate::store::TierStore for CompositeStore {
     fn set_spill(&mut self, enabled: bool) {
         self.disk.set_spill(enabled);
     }
-    fn set_pool_spill_policy(&mut self, policy: Option<crate::store::PoolSpillPolicy>) {
-        self.disk.set_pool_spill_policy(policy);
-    }
-    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
-        self.disk.spill_eligible_pool(key)
-    }
     fn take_retiring(&mut self) -> Vec<Retiring> {
         self.disk.take_retiring()
     }
@@ -9049,79 +9043,6 @@ mod tests {
     }
 
     #[test]
-    fn composite_pool_spill_gate_keeps_nvme_profitable_pool_unprofitable_record_on_nvme() {
-        let Some(directory) = test_directory("composite", "nvme-to-pool-profitability") else {
-            return;
-        };
-        let h1 = history(128);
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        h2.append(&vec![888u32; 128], &[]).unwrap();
-        let mut ids = Ids::new();
-        let mut cp1 = checkpoint(&mut ids, &h1, 64, None, pages(0..1), 1, StateSlotId(1));
-        let mut cp2 = checkpoint(&mut ids, &h2, 64, None, pages(1..2), 1, StateSlotId(2));
-        // 1 page (16 KiB) + row (48 KiB) = 64 KiB:
-        // - local NVMe @ 3 GB/s + DRAM @ 20 GB/s: ~25.1 us -> profitable at 100 us saved (half = 50 us)
-        // - remote pool @ 0.4 GB/s: ~163.8 us -> unprofitable at 100 us saved!
-        cp1.prefill_saved_ns = 100_000;
-        cp2.prefill_saved_ns = 100_000;
-
-        let limit = Header::new(
-            &geometry(),
-            IDENTITY,
-            FINGERPRINT,
-            cp1.key,
-            None,
-            cp1.bucket,
-            1,
-            std::time::SystemTime::now(),
-        )
-        .unwrap()
-        .length_with_row();
-        let mut store = composite(&directory, 32, 8, limit);
-        let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
-        store.memory = MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
-        store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
-        store.set_spill(true);
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 400_000_000.0,
-        }));
-
-        let mut events = Vec::new();
-        assert_eq!(store.store(&cp1).unwrap(), StoreOutcome::Queued);
-        poll_until(&mut store, &mut events, |s| s.parked.contains_key(&cp1.key));
-        store.spill(cp1.key);
-        poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
-        assert_eq!(store.stats().disk_records, 1);
-        assert!(!store.spill_eligible_pool(cp1.key));
-
-        // Maintenance / polling must leave `cp1` on local NVMe without retiring it to the pool.
-        store.poll(&mut events).unwrap();
-        assert!(store.take_retiring().is_empty());
-        assert!(store.disk.index().contains(&cp1.key));
-
-        // Storing a second NVMe-profitable record triggers NVMe space pressure, which evicts `cp1`
-        // locally instead of handing it over to the slower remote pool.
-        assert_eq!(store.store(&cp2).unwrap(), StoreOutcome::Queued);
-        poll_until(&mut store, &mut events, |s| s.parked.contains_key(&cp2.key));
-        store.spill(cp2.key);
-        poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
-        assert!(store.take_retiring().is_empty());
-        assert!(!store.disk.index().contains(&cp1.key));
-        assert!(store.disk.index().node(&cp2.key).unwrap().ready);
-        let stats = store.stats();
-        assert_eq!(stats.spill_skipped_unprofitable, [0, 1]);
-        assert_eq!(
-            stats.spill_skipped_unprofitable_bytes,
-            [0, PAGE_RECORD + ROW_RECORD]
-        );
-
-        store.close().unwrap();
-        drop(store);
-        fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
     fn evicting_dram_only_shadow_preserves_durable_rowless_nvme_parent() {
         let Some(directory) = test_directory("composite", "dram-only-shadow-preserves-parent")
         else {
@@ -9284,55 +9205,6 @@ mod tests {
 
         store.close().unwrap();
         drop(store);
-        fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn republishing_recovered_disk_record_backfills_prefill_saved_ns_for_pool_gating() {
-        use crate::store::TierStore;
-
-        let Some(directory) = test_directory("composite", "recovered-backfill-pool-gate") else {
-            return;
-        };
-        let full = history(128);
-        let mut ids = Ids::new();
-        let mut events = Vec::new();
-        let mut r = checkpoint(&mut ids, &full, 64, None, pages(0..1), 1, StateSlotId(1));
-        r.prefill_saved_ns = 50_000_000;
-
-        {
-            let mut store = composite(&directory, 32, 8, 1 << 30);
-            let (copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
-            store.memory =
-                MemoryStore::new_flat(IDENTITY, store.memory.pool().clone(), copier).unwrap();
-            assert_eq!(store.store(&r).unwrap(), StoreOutcome::Queued);
-            poll_until(&mut store, &mut events, |s| s.parked.contains_key(&r.key));
-            store.spill(r.key);
-            poll_until(&mut store, &mut events, |s| s.outbound.is_empty());
-            assert!(store.disk.index().node(&r.key).unwrap().ready);
-            store.close().unwrap();
-        }
-
-        // Reopen from disk: recovered record starts with `prefill_saved_ns == 0`.
-        let mut recovered = composite(&directory, 32, 8, 1 << 30);
-        assert!(recovered.disk.index().node(&r.key).unwrap().ready);
-        assert_eq!(recovered.disk.index().prefill_saved_ns(&r.key), 0);
-        recovered.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        assert!(recovered.spill_eligible_pool(r.key));
-
-        // Republishing with an unprofitable prefill price returns `Present` AND backfills
-        // `prefill_saved_ns` so pool spill gating now rejects it.
-        let mut reoffer = r.clone();
-        reoffer.prefill_saved_ns = 10_000;
-        assert_eq!(recovered.store(&reoffer).unwrap(), StoreOutcome::Present);
-        assert_eq!(recovered.disk.index().prefill_saved_ns(&r.key), 10_000);
-        assert!(!recovered.spill_eligible_pool(r.key));
-
-        recovered.close().unwrap();
-        drop(recovered);
         fs::remove_dir_all(&directory).unwrap();
     }
 

@@ -524,7 +524,43 @@ fn intake_warning_reports_shrinkage_and_the_required_memory() {
 
 #[test]
 fn pool_only_sizes_registered_capture_and_headroom_for_local_ranks() {
+    // Uncompressed pool-only uses direct GPU puts (`PutSource::Gpu`) with zero
+    // private capture slab pool and zero host slab headroom.
+    let direct_options = PrefixCacheOffload {
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    {
+        let mut ranks = vec![crate::testing::geometry(64, &[("kv", 4096)], 8192); 2];
+        ranks[0].page_capacity = 8;
+        ranks[1].page_capacity = 512;
+        let registrar = crate::testing::TrackingRegistrar::default();
+        let Preparation::Store(prepared) = super::prepare_with_inputs(
+            &direct_options,
+            [0; 32],
+            ranks,
+            vec![(0, 0), (1, 1)],
+            inputs(4),
+            &registrar,
+        )
+        .unwrap() else {
+            panic!("missing direct pool-only store");
+        };
+        assert!(prepared.memory_pool.is_none());
+        assert!(registrar.calls.lock().unwrap().is_empty());
+        assert_eq!(prepared.warm_bytes, 0);
+        assert_eq!(
+            direct_options
+                .headroom_with_inputs(2, &prepared.layout, inputs(4), Some(512))
+                .unwrap(),
+            (STORE_DEVICE_MARGIN_BYTES, 0)
+        );
+    }
+
+    // Compressed pool-only still allocates a registered capture slab buffer so
+    // records are encoded before announcing `PackedOffer` lengths to the manager.
     let options = PrefixCacheOffload {
+        compression: KvCompression::Cpu,
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
@@ -830,10 +866,11 @@ fn prepare_with_inputs_budget_avoids_post_kv_alloc_shrinkage_and_capture_failure
     }
     std::fs::remove_dir_all(directory).unwrap();
 
-    // Pool-only capture honors the pre-planned host budget without failing post-KV-alloc.
+    // Compressed pool-only capture honors the pre-planned host budget without failing post-KV-alloc.
     let mut ranked = g;
     ranked.page_capacity = 256;
     let capture_opts = PrefixCacheOffload {
+        compression: KvCompression::Cpu,
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
@@ -1107,12 +1144,23 @@ fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes(
         (0, 0)
     );
 
-    let pool_only = PrefixCacheOffload {
+    let pool_only_direct = PrefixCacheOffload {
         memory_bytes: Some(0),
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
     let pages = 32u64;
+    let (_, direct_host) = pool_only_direct
+        .headroom_with_inputs(1, &layout, integrated_inputs, Some(pages))
+        .unwrap();
+    assert_eq!(direct_host, 0);
+
+    let pool_only = PrefixCacheOffload {
+        compression: KvCompression::Cpu,
+        memory_bytes: Some(0),
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
     let (_, pool_host) = pool_only
         .headroom_with_inputs(1, &layout, integrated_inputs, Some(pages))
         .unwrap();

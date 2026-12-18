@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use crate::{Error, PrefixKey, record::Header};
+use crate::{Direction, Error, PageId, PrefixKey, StateSlotId, record::Header};
 
 use super::{
     super::{
@@ -32,7 +32,7 @@ use super::{
         shared::{PoolEvent, PutOutcome, PutRefusal, PutRequest, PutSource},
         wire::{self, client_message::M as Out},
     },
-    Engine,
+    Engine, Owner,
     coverage::Coverage,
     hostfill::{FillOwner, MetaJob, MetaOwner},
     outbound::{Outbound, PackedGather},
@@ -58,6 +58,14 @@ struct GatherPut {
     suffix_records: Vec<(usize, crate::pool::HostRecord)>,
 }
 
+enum Source {
+    Host(Arc<Mutex<Box<dyn PutBytes>>>),
+    Gpu {
+        pages: Vec<PageId>,
+        slot: StateSlotId,
+    },
+}
+
 struct Put {
     capture_role: crate::CaptureRole,
     child_paths: u32,
@@ -68,7 +76,7 @@ struct Put {
     packed_offer: Option<wire::PackedOffer>,
     packed_accepted: bool,
     min_first_page: u64,
-    source: Arc<Mutex<Box<dyn PutBytes>>>,
+    source: Source,
     phase: Phase,
     first_page: u64,
     parent: Option<PrefixKey>,
@@ -200,7 +208,21 @@ impl Engine {
             return fail(self, "the put does not describe a consistent record");
         }
         let (min_first_page, source) = match request.source {
-            PutSource::Host(bytes) => (bytes.min_first_page(), Arc::new(Mutex::new(bytes))),
+            PutSource::Host(bytes) => {
+                (bytes.min_first_page(), Source::Host(Arc::new(Mutex::new(bytes))))
+            }
+            PutSource::Gpu { pages, slot } => {
+                if self.ranks.is_some() {
+                    return fail(self, "direct gpu puts are single-host only");
+                }
+                if request.packed.is_some() {
+                    return fail(self, "direct gpu puts do not carry packed offers");
+                }
+                if pages.len() as u64 != request.chain_pages {
+                    return fail(self, "gpu put page list does not match chain_pages");
+                }
+                (0, Source::Gpu { pages, slot })
+            }
         };
         let begin = wire::PutBegin {
             put_id: id,
@@ -260,12 +282,14 @@ impl Engine {
                 .is_ok_and(|layout| request.row == (layout.row_bytes() != 0))
         });
         let want_peer_query = self.ranks.is_some() && !already_world_packed && session_codec;
-        let chain_records = if want_peer_query {
-            source.lock().unwrap().chain_records()
-        } else {
-            None
+        let chain_records = match (&source, want_peer_query) {
+            (Source::Host(bytes), true) => bytes.lock().unwrap().chain_records(),
+            _ => None,
         };
         if let Some(chain_records) = chain_records {
+            let Source::Host(bytes) = &source else {
+                unreachable!("chain_records is only populated for Source::Host");
+            };
             let page_tokens = self.st.scope.geometry.page_tokens;
             let mut suffix_records = Vec::new();
             let mut rank0_entries = Vec::new();
@@ -285,7 +309,7 @@ impl Engine {
                         );
                     }
                     rec.row = request.row && idx == last_idx;
-                    match source.lock().unwrap().record_packed_offer(idx) {
+                    match bytes.lock().unwrap().record_packed_offer(idx) {
                         Some(mut offer) => {
                             if !rec.row {
                                 offer.units.retain(|u| {
@@ -383,7 +407,7 @@ impl Engine {
         row: bool,
         packed_offer: Option<wire::PackedOffer>,
         min_first_page: u64,
-        source: Arc<Mutex<Box<dyn PutBytes>>>,
+        source: Source,
         phase: Phase,
         now: Instant,
         via_channel: bool,
@@ -485,7 +509,11 @@ impl Engine {
         let gather = put.gather.as_mut().expect("gather present");
         let missing = gather.core.missing_rank0_indices(world, true);
         if !missing.is_empty() {
-            let source = put.source.clone();
+            let Source::Host(source) = &put.source else {
+                self.fail_put(id, Error::new("packed gather requires a host source"));
+                return;
+            };
+            let source = source.clone();
             let pin_indices: Vec<(usize, usize, bool)> = missing
                 .into_iter()
                 .map(|i| (i, gather.suffix_records[i].0, gather.suffix_records[i].1.row))
@@ -976,50 +1004,140 @@ impl Engine {
         };
         let first = put.first_page + dest;
         put.windows.insert(spec.index, (spec.clone(), dest));
-        let bytes = put.source.clone();
-        let is_packed = put.packed_accepted;
-        let job = put.out.fill_host(
-            FillOwner::Put(id),
-            spec.clone(),
-            address,
-            slot,
-            self.ranks.as_ref(),
-            Box::new(move |dst| {
-                if is_packed {
-                    let written = bytes
-                        .lock()
-                        .unwrap()
-                        .fill_packed(first, spec.page_count, spec.row, dst)?;
-                    if written != dst.len() {
-                        return Err(Error::new(format!(
-                            "packed put wrote {written} bytes, expected {}",
-                            dst.len()
-                        )));
-                    }
-                    Ok(Checksums {
-                        pages: Vec::new(),
-                        row: None,
-                    })
-                } else {
-                    bytes
-                        .lock()
-                        .unwrap()
-                        .fill(first, spec.page_count, spec.row, dst)
+        match &put.source {
+            Source::Host(bytes) => {
+                let bytes = bytes.clone();
+                let is_packed = put.packed_accepted;
+                let job = put.out.fill_host(
+                    FillOwner::Put(id),
+                    spec.clone(),
+                    address,
+                    slot,
+                    self.ranks.as_ref(),
+                    Box::new(move |dst| {
+                        if is_packed {
+                            let written = bytes
+                                .lock()
+                                .unwrap()
+                                .fill_packed(first, spec.page_count, spec.row, dst)?;
+                            if written != dst.len() {
+                                return Err(Error::new(format!(
+                                    "packed put wrote {written} bytes, expected {}",
+                                    dst.len()
+                                )));
+                            }
+                            Ok(Checksums {
+                                pages: Vec::new(),
+                                row: None,
+                            })
+                        } else {
+                            bytes
+                                .lock()
+                                .unwrap()
+                                .fill(first, spec.page_count, spec.row, dst)
+                        }
+                    }),
+                );
+                let fan_out = put.out.fan_out(self.ranks.as_mut(), spec.clone());
+                if !self.submit_fill(job) {
+                    let put = self.writer.puts.get_mut(&id).expect("present");
+                    put.out.jobs_outstanding -= 1;
+                    put.out.host_filling.remove(&spec.index);
+                    self.fail_put(id, Error::new("the host copy thread cannot start"));
+                    return true;
                 }
-            }),
-        );
-        let fan_out = put.out.fan_out(self.ranks.as_mut(), spec.clone());
-        if !self.submit_fill(job) {
-            let put = self.writer.puts.get_mut(&id).expect("present");
-            put.out.jobs_outstanding -= 1;
-            put.out.host_filling.remove(&spec.index);
-            self.fail_put(id, Error::new("the host copy thread cannot start"));
-            return true;
-        }
-        if let Err(error) = fan_out {
-            self.fail_put(id, error);
+                if let Err(error) = fan_out {
+                    self.fail_put(id, error);
+                }
+            }
+            Source::Gpu { pages, slot: row_slot } => {
+                let first_idx = first as usize;
+                let count = spec.page_count as usize;
+                if first_idx.saturating_add(count) > pages.len() {
+                    self.fail_put(
+                        id,
+                        Error::new("granted put window exceeds GPU checkpoint page list"),
+                    );
+                    return true;
+                }
+                let row_slot = *row_slot;
+                let jobs = super::super::agent::jobs_of(
+                    Direction::Out,
+                    spec.index,
+                    count,
+                    spec.row,
+                    |i| pages[first_idx + i],
+                    spec.row.then_some(row_slot),
+                    |i| address + i * page_bytes as usize,
+                    address + count * page_bytes as usize,
+                );
+                put.out.jobs_outstanding += jobs.len() as u32;
+                for job in jobs {
+                    self.queue_job(
+                        job,
+                        Owner::Put {
+                            put: id,
+                            window: spec.index,
+                        },
+                    );
+                }
+            }
         }
         true
+    }
+
+    /// Whether another GPU D2H job of the same put window is still queued or running.
+    fn put_window_still_running(&self, id: u64, window: u32) -> bool {
+        let owner_is = |o: &Owner| {
+            matches!(o, Owner::Put { put, window: w } if *put == id && *w == window)
+        };
+        self.jobs.values().any(owner_is)
+            || self.pending.iter().any(|(_, o)| owner_is(o))
+            || self
+                .writer
+                .puts
+                .get(&id)
+                .is_some_and(|p| p.out.running(window))
+    }
+
+    /// A direct GPU D2H job for a put window drained.
+    pub(crate) fn on_put_job(&mut self, id: u64, window: u32, result: crate::Result<()>) {
+        let abort_only = {
+            let Some(put) = self.writer.puts.get_mut(&id) else {
+                return;
+            };
+            put.out.jobs_outstanding = put.out.jobs_outstanding.saturating_sub(1);
+            put.failed.is_some()
+                || put.cancelled
+                || put.refused.is_some()
+                || put.stored.is_some()
+        };
+        if let Err(error) = result {
+            self.fail_put(id, error);
+            return;
+        }
+        if abort_only {
+            self.drive_put(id);
+            return;
+        }
+        if self.put_window_still_running(id, window) {
+            return;
+        }
+        let spec_and_chan = self.writer.puts.get(&id).and_then(|put| {
+            put.windows
+                .get(&window)
+                .map(|(spec, _)| (spec.clone(), put.via_channel))
+        });
+        if let Some((spec, via_channel)) = spec_and_chan {
+            match self.window_sums(spec, via_channel) {
+                Ok(sums) => self.window_filled(id, window, Some(sums)),
+                Err(error) => {
+                    self.fail_put(id, error);
+                    return;
+                }
+            }
+        }
+        self.drive_put(id);
     }
 
     /// After a shared peer reported a window: finish the window if its other copies are in.

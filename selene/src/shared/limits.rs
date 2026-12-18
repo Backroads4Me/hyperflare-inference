@@ -48,7 +48,7 @@ impl Default for Limits {
             max_notices_per_batch: 256,
             max_resync_chunk_entries: 1024,
             max_resync_entries: 4_000_000,
-            max_claims_in_flight: 2,
+            max_claims_in_flight: 8,
             max_export_slots: 2,
             window_credits: WINDOW_CREDITS,
             max_window_bytes: MAX_WINDOW_BYTES,

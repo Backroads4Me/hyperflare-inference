@@ -125,6 +125,7 @@ pub(crate) struct Session {
 pub(crate) enum Owner {
     Claim { claim: u64, window: u32 },
     Export { export: u64, window: u32 },
+    Put { put: u64, window: u32 },
 }
 
 /// Why the engine stopped serving a session.
@@ -628,12 +629,25 @@ impl Engine {
         match owner {
             Owner::Claim { claim, window } => self.on_claim_job(claim, window, result),
             Owner::Export { export, window } => self.on_export_job(export, window, result),
+            Owner::Put { put, window } => self.on_put_job(put, window, result),
         }
     }
 
-    pub(crate) fn queue_job(&mut self, job: Job, owner: Owner) -> JobId {
+    pub(crate) fn queue_job(&mut self, mut job: Job, owner: Owner) -> JobId {
         if let Owner::Claim { claim, window } = owner {
             self.requester.note_claim_job_submitted(claim, window);
+            self.next_job += 1;
+            job.id = JobId(self.next_job);
+            let id = job.id;
+            // Prioritize urgent inbound H2D restores ahead of queued background
+            // D2H puts/exports while preserving FIFO order among claims.
+            let pos = self
+                .pending
+                .iter()
+                .position(|(_, o)| !matches!(o, Owner::Claim { .. }))
+                .unwrap_or(self.pending.len());
+            self.pending.insert(pos, (job, owner));
+            return id;
         }
         queue_job(&mut self.next_job, &mut self.pending, job, owner)
     }

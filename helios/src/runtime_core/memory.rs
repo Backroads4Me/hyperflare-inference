@@ -2872,7 +2872,7 @@ pub(super) fn plan_prefix_cache_overhead(
 ) -> Result<PrefixCachePlan> {
     cfg.validate_compression()
         .map_err(|error| invalid(error.to_string()))?;
-    let capture = cfg.pool_only() && shard.is_none();
+    let capture = cfg.pool_only_uses_capture_buffer() && shard.is_none();
     let compression_requested = cfg.compression != crate::offload::KvCompression::Off;
     let codec_profile = if compression_requested {
         Some(flare_selene::codec_copy::checked_profile(geometry).map_err(invalid)?)
@@ -3759,7 +3759,8 @@ impl NativeModel {
         {
             return Ok(CacheSizing::CandidateFits(false));
         }
-        let capture = options.prefix_cache.pool_only() && self.cluster().is_none();
+        let capture =
+            options.prefix_cache.pool_only_uses_capture_buffer() && self.cluster().is_none();
         let cfg = &options.prefix_cache;
         let compression_requested = cfg.compression != crate::offload::KvCompression::Off;
         let codec_layout = if compression_requested {
@@ -5555,13 +5556,36 @@ mod tests {
 
     #[test]
     fn prefix_pool_capture_shortfall_is_a_capacity_error_before_registration() {
-        let cfg = crate::offload::PrefixCacheOffload {
+        let mut rank = flare_selene::testing::geometry(64, &[("kv", 4096)], 4096);
+        for name in ["kv", "state"] {
+            rank.codec_fields.push(flare_selene::geometry::CodecField {
+                buffer: name.into(),
+                offset: 0,
+                length: 4096,
+                encoding: 0,
+            });
+        }
+        let geometry = [rank];
+        let layout = flare_selene::Layout::new(&geometry).unwrap();
+        let pages = 128;
+
+        // Uncompressed pool-only uses direct GPU puts (no private capture buffer),
+        // so zero capture host budget still plans cleanly.
+        let direct_cfg = crate::offload::PrefixCacheOffload {
             pool: Some(crate::offload::PoolOptions { address: "127.0.0.1:9001".into(), ca: None }),
             ..Default::default()
         };
-        let geometry = [flare_selene::testing::geometry(64, &[("kv", 4096)], 4096)];
-        let layout = flare_selene::Layout::new(&geometry).unwrap();
-        let pages = 128;
+        assert!(plan_prefix_cache_overhead(
+            &direct_cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(0),
+        ).is_ok());
+
+        // Compressed pool-only requires a private capture buffer and fails with
+        // Capacity before registration when the host budget is short.
+        let cfg = crate::offload::PrefixCacheOffload {
+            compression: crate::offload::KvCompression::Cpu,
+            pool: Some(crate::offload::PoolOptions { address: "127.0.0.1:9001".into(), ca: None }),
+            ..Default::default()
+        };
         let required = (pages + layout.row_slots() as u64) * layout.page_record_bytes;
         let plan = |budget| plan_prefix_cache_overhead(
             &cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(budget),

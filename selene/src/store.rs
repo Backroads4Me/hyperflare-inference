@@ -281,9 +281,11 @@ pub struct StoreStats {
     /// `None` for non-pooled stores.
     pub pool_inbound_rates: Option<[f64; 4]>,
     /// Spill writes skipped because standalone restore latency exceeds the profitability
-    /// threshold, by destination tier `[local_nvme, pool]`.
+    /// threshold, by destination tier `[local_nvme, pool]` (`pool` remains 0; pool spill
+    /// admission is owned by the manager).
     pub spill_skipped_unprofitable: [u64; 2],
-    /// Bytes of skipped unprofitable spills, by destination tier `[local_nvme, pool]`.
+    /// Bytes of skipped unprofitable spills, by destination tier `[local_nvme, pool]`
+    /// (`pool` remains 0).
     pub spill_skipped_unprofitable_bytes: [u64; 2],
 }
 
@@ -295,30 +297,6 @@ pub enum StoreOutcome {
     Retry(StoreReason),
     Oversize,
     Unprofitable,
-}
-
-/// Pool spill destination level and measured restore rate, supplied by [`crate::pool::PooledStore`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PoolSpillPolicy {
-    pub level: crate::levels::Level,
-    pub rate_bytes_per_sec: f64,
-}
-
-impl PoolSpillPolicy {
-    /// Whether `self` differs meaningfully from `other` (level change or >= 5% rate change),
-    /// avoiding clean-slot rescans on small floating-point rate-recovery ticks.
-    pub(crate) fn materially_differs_from(&self, other: &Self) -> bool {
-        self.level != other.level
-            || (self.rate_bytes_per_sec - other.rate_bytes_per_sec).abs()
-                >= 0.05 * other.rate_bytes_per_sec.max(1.0)
-    }
-
-    /// Whether a standalone restore of `bytes` from this pool tier beats half of
-    /// `prefill_saved_ns` (failing open when `prefill_saved_ns == 0`).
-    pub(crate) fn standalone_profitable(&self, bytes: u64, prefill_saved_ns: u64) -> bool {
-        let transfer_seconds = bytes as f64 / self.rate_bytes_per_sec.max(1.0);
-        standalone_spill_profitable(transfer_seconds, prefill_saved_ns)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,12 +475,6 @@ pub trait TierStore: HostStore {
     /// Whether the last tier may hand its records on to the pool's manager
     /// instead of dropping them. Set whenever the manager's availability changes.
     fn set_spill(&mut self, _enabled: bool) {}
-    /// Update the pool spill destination level and measured restore rate.
-    fn set_pool_spill_policy(&mut self, _policy: Option<PoolSpillPolicy>) {}
-    /// Whether a local record is eligible to spill to the pool under the active policy.
-    fn spill_eligible_pool(&self, _key: PrefixKey) -> bool {
-        true
-    }
     /// Whether a local record is already acknowledged as persisted in the pool.
     fn persisted_in_pool(&self, _key: PrefixKey) -> bool {
         false
@@ -660,26 +632,5 @@ mod tests {
         // Exact equality does not promote.
         assert!(!fork_dedup_profitable(1, 4, 16_384, 49_152));
         assert!(fork_dedup_profitable(1, 5, 16_384, 49_152));
-
-        // PoolSpillPolicy hysteresis ignores <5% rate jitter and triggers on >=5% or level change.
-        let base = PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000_000.0,
-        };
-        assert!(!PoolSpillPolicy {
-            rate_bytes_per_sec: 1_049_000_000.0,
-            ..base
-        }
-        .materially_differs_from(&base));
-        assert!(PoolSpillPolicy {
-            rate_bytes_per_sec: 1_050_000_000.0,
-            ..base
-        }
-        .materially_differs_from(&base));
-        assert!(PoolSpillPolicy {
-            level: crate::levels::Level::HostNvme,
-            ..base
-        }
-        .materially_differs_from(&base));
     }
 }

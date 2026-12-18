@@ -1521,7 +1521,8 @@ pub struct ServingOptions {
     pub prefix_cache_max_age: Option<std::time::Duration>,
 
     /// Share prefix checkpoints at `unix:PATH`, plain TCP `HOST:PORT`, or TLS `tls:HOST:PORT`.
-    /// Without a local tier, ranks in one process send records through a capture buffer.
+    /// Without a local tier, ranks in one process send uncompressed records directly to the pool
+    /// (or through a capture buffer when compression is enabled).
     /// Across rank processes, a pool without a local tier only restores [default: not shared].
     #[arg(long, value_name = "ADDRESS", value_parser = parse_pool_address,
         help_heading = "Prefix cache options")]

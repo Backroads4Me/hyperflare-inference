@@ -5,7 +5,7 @@
 
 use crate::{
     Key, Result,
-    arena::{Arena, Extent, ExtentSlice},
+    arena::{Arena, Extent, ExtentSlice, RecordChunk, RecordMemory},
     disk::{self, DiskExtent},
     invalid,
     local::Local,
@@ -44,7 +44,7 @@ const MAX_INFLIGHT_WAITERS: usize = 1024;
 /// head does not starve smaller satisfiable requests behind it.
 const WRITEBACK_WAKE_SCAN: usize = 32;
 
-pub const OPEN_GETS: usize = 4;
+pub const OPEN_GETS: usize = 8;
 pub const MAX_CHAIN: usize = flare_selene::shared::MAX_CHAIN_NODES as usize;
 /// Records in a chain at which a put starts a new root instead of linking. Lookups, claims
 /// and Gets accept a chain of at most `MAX_CHAIN` records and a linked put adds one record,
@@ -74,9 +74,12 @@ pub use crate::config::Config;
 #[derive(Clone)]
 pub struct Location {
     pub header: Header,
-    pub memory: Option<Arc<Extent>>,
+    pub memory: Option<Arc<RecordMemory>>,
     pub disk: Option<Arc<DiskExtent>>,
     pub durable: bool,
+    /// Whether this record has been proven reusable (via a `Get` hit or child extension)
+    /// and therefore takes priority over unpromoted leaves during NVMe admission and eviction.
+    pub promoted: bool,
     pub invalidated: bool,
     pub writing: bool,
     /// The disk job currently transforming these bytes, so a stale completion is ignored.
@@ -112,7 +115,7 @@ impl Location {
     pub fn reading(&self) -> bool {
         self.memory
             .as_ref()
-            .is_some_and(|extent| Arc::strong_count(extent) > 1)
+            .is_some_and(|mem| Arc::strong_count(mem) > 1 || mem.has_external_holds())
     }
 }
 
@@ -134,6 +137,13 @@ pub struct Namespace {
     /// set, so code that inserts into `tree` must call `refresh_durability` for the new key.
     /// A removed record may linger here until the next refresh drops it.
     undurable: HashSet<Key>,
+    /// Records currently holding shared arena extents (`location.memory.is_some()`), so
+    /// arena eviction planning never scans disk-only NVMe entries.
+    resident: HashSet<Key>,
+    /// Records with `location.promoted == false`, ordered by `(accessed, Key)`
+    /// (matching `Tree::ordered()`) so `oldest_for_eviction` exits immediately at
+    /// the oldest eligible unpromoted record without scanning the full set.
+    unpromoted: std::collections::BTreeSet<(u64, Key)>,
 }
 
 impl Namespace {
@@ -222,11 +232,11 @@ struct FilledWindows {
 }
 
 /// Physical resources a Put occupies, for the shape (arena or streamed) it
-/// will actually get. The arena shape is one buddy-rounded record extent;
-/// the streaming shape is the disk record plus one fixed
-/// staging hold of two of its largest windows. `unit` keeps the largest
-/// indivisible window separate so an oversized window is never mistaken for a
-/// whole-record requirement.
+/// will actually get. The arena shape sums buddy-rounded per-window chunk extents
+/// (with record metadata held in an off-arena aligned heap buffer); the streaming
+/// shape is the disk record plus one fixed staging hold of two of its largest
+/// windows. `unit` keeps the largest indivisible window separate so an oversized
+/// window is never mistaken for a whole-record requirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PutRequirement {
     streaming: bool,
@@ -291,7 +301,7 @@ fn release_slot_job(put: &mut Put, job: u64) {
 }
 
 enum RootChoice {
-    Store(Extent),
+    Store(RecordMemory),
     Wait,
 }
 
@@ -304,7 +314,7 @@ pub struct Put {
     grants: Vec<PlannedGrant>,
     requested: usize,
     windows: FilledWindows,
-    memory: Option<Arc<Extent>>,
+    memory: Option<Arc<RecordMemory>>,
     temporary: Option<Arc<DiskExtent>>,
     streaming: bool,
     commit_bytes: Vec<u8>,
@@ -339,7 +349,7 @@ impl Put {
 
 struct GetRecord {
     header: Header,
-    memory: Option<Arc<Extent>>,
+    memory: Option<Arc<RecordMemory>>,
     file: Option<Arc<File>>,
     meta: Option<Vec<u8>>,
     meta_sent: bool,
@@ -439,7 +449,7 @@ enum Job {
         namespace: NamespaceId,
         key: Key,
         reason: &'static str,
-        _memory: Arc<Extent>,
+        _memory: Arc<RecordMemory>,
         _temporary: Arc<DiskExtent>,
     },
     Chunk {
@@ -557,9 +567,24 @@ pub struct EntryData {
     pub bytes: u64,
 }
 
+struct ArenaVictim {
+    namespace: NamespaceId,
+    key: Key,
+    ephemeral: bool,
+}
+
+struct ArenaVictims {
+    victims: Vec<ArenaVictim>,
+    /// Flat `(offset, capacity)` list of all victim extents; victim `i` owns
+    /// `&ranges[spans[i].0 .. spans[i].0 + spans[i].1]`.
+    ranges: Vec<(usize, usize)>,
+    spans: Vec<(usize, usize)>,
+    ephemeral_children: HashMap<(NamespaceId, Key), Vec<Key>>,
+}
+
 struct WritebackWaiter {
     pending: PendingPut,
-    arena_bytes: Option<usize>,
+    arena_chunks: Option<Vec<usize>>,
     last_wake_epoch: u64,
 }
 
@@ -839,6 +864,7 @@ impl Store {
                             memory: None,
                             disk: Some(extent),
                             durable: false,
+                            promoted: true,
                             invalidated: false,
                             writing: false,
                             job: None,
@@ -980,6 +1006,8 @@ impl Store {
             read_progress: Instant::now(),
             inflight: HashSet::new(),
             undurable: HashSet::new(),
+            resident: HashSet::new(),
+            unpromoted: std::collections::BTreeSet::new(),
         })
     }
 
@@ -1117,6 +1145,10 @@ impl Store {
 
     /// Remove leaves through the shared tree, accounting bytes and files.
     fn evict_accounted(&mut self, id: NamespaceId, key: Key) -> u64 {
+        self.evict_accounted_keeping(id, key, &[])
+    }
+
+    fn evict_accounted_keeping(&mut self, id: NamespaceId, key: Key, keep_keys: &[Key]) -> u64 {
         let eligible = self
             .namespaces
             .get(&id)
@@ -1135,7 +1167,9 @@ impl Store {
             namespace
                 .tree
                 .remove(&key, |node| {
-                    node.location.disk_busy() || node.location.reading()
+                    node.location.disk_busy()
+                        || node.location.reading()
+                        || keep_keys.contains(&node.key)
                 })
                 .ok()
         });
@@ -1144,11 +1178,10 @@ impl Store {
         };
         let count = nodes.len() as u64;
         for node in nodes {
-            self.namespaces
-                .get_mut(&id)
-                .unwrap()
-                .undurable
-                .remove(&node.key);
+            let namespace = self.namespaces.get_mut(&id).unwrap();
+            namespace.undurable.remove(&node.key);
+            namespace.resident.remove(&node.key);
+            namespace.unpromoted.remove(&(node.accessed(), node.key));
             self.writeback.remove(&(id, node.key));
             if node.location.memory.is_some() || node.location.disk.is_some() {
                 self.charged = self.charged.saturating_sub(node.location.bytes);
@@ -1175,11 +1208,58 @@ impl Store {
         count
     }
 
-    fn reused(&mut self, id: NamespaceId, key: Key) {
+    fn touch_ancestors(&mut self, id: NamespaceId, key: Key) {
         self.clock += 1;
+        let clock = self.clock;
         let namespace = self.namespaces.get_mut(&id).unwrap();
-        namespace.tree.access_at(&key, self.clock);
-        namespace.tree.touch_ancestors(&key);
+        if !namespace.unpromoted.is_empty() {
+            let mut cursor = Some(key);
+            while let Some(k) = cursor {
+                let Some(node) = namespace.tree.node(&k) else {
+                    break;
+                };
+                if !node.location.promoted {
+                    namespace.unpromoted.remove(&(node.accessed(), k));
+                    namespace.unpromoted.insert((clock, k));
+                }
+                cursor = node.parent;
+            }
+        }
+        namespace.tree.access_ancestors_at(&key, clock);
+    }
+
+    fn promote_ancestors(&mut self, id: NamespaceId, key: Key, include_self: bool) {
+        self.clock += 1;
+        let clock = self.clock;
+        let namespace = self.namespaces.get_mut(&id).unwrap();
+        if !namespace.unpromoted.is_empty() {
+            let mut cursor = Some(key);
+            let mut is_self = true;
+            while let Some(k) = cursor {
+                let Some(node) = namespace.tree.node(&k) else {
+                    break;
+                };
+                if !node.location.promoted {
+                    namespace.unpromoted.remove(&(node.accessed(), k));
+                    if !include_self && is_self {
+                        namespace.unpromoted.insert((clock, k));
+                    }
+                }
+                cursor = node.parent;
+                is_self = false;
+            }
+        }
+        let mut is_self = true;
+        namespace.tree.visit_ancestors_at(&key, clock, |loc| {
+            if include_self || !is_self {
+                loc.promoted = true;
+            }
+            is_self = false;
+        });
+    }
+
+    fn reused(&mut self, id: NamespaceId, key: Key) {
+        self.promote_ancestors(id, key, true);
     }
 
     pub fn snapshot(&self, id: NamespaceId) -> Option<Vec<EntryData>> {
@@ -1245,6 +1325,24 @@ impl Store {
     /// visits every record and rebuilds the set.
     fn refresh_durability(&mut self, id: NamespaceId, touched: Option<Key>) {
         let namespace = self.namespaces.get_mut(&id).unwrap();
+        if let Some(key) = touched {
+            if namespace
+                .tree
+                .node(&key)
+                .is_some_and(|node| node.location.memory.is_some())
+            {
+                namespace.resident.insert(key);
+            } else {
+                namespace.resident.remove(&key);
+            }
+        } else {
+            namespace.resident.clear();
+            for node in namespace.tree.nodes() {
+                if node.location.memory.is_some() {
+                    namespace.resident.insert(node.key);
+                }
+            }
+        }
         if namespace.disk.is_none() {
             return; // nothing is durable without a disk
         }
@@ -1540,7 +1638,7 @@ impl Store {
         self.inflight_waiters.push_back(pending);
     }
 
-    fn wait_for_writeback(&mut self, mut pending: PendingPut, arena_bytes: Option<usize>) {
+    fn wait_for_writeback(&mut self, mut pending: PendingPut, arena_chunks: Option<Vec<usize>>) {
         let expired = pending
             .writeback_since
             .is_some_and(|start| start.elapsed() >= PUT_WRITEBACK_WAIT);
@@ -1555,7 +1653,7 @@ impl Store {
         self.metrics.put_writeback_waits += 1;
         self.writeback_waiters.push_back(WritebackWaiter {
             pending,
-            arena_bytes,
+            arena_chunks,
             last_wake_epoch: self.writeback_wake_epoch,
         });
     }
@@ -1630,15 +1728,7 @@ impl Store {
         if let Some(start) = pending.inflight_since.take() {
             pending.longest_inflight_wait = pending.longest_inflight_wait.max(start.elapsed());
         }
-        let parent = self
-            .namespaces
-            .get(&id)
-            .and_then(|ns| ns.tree.node(&pending.request.key))
-            .and_then(|n| n.parent);
-        self.reused(id, pending.request.key);
-        if let Some(parent) = parent {
-            self.reused(id, parent);
-        }
+        self.touch_ancestors(id, pending.request.key);
         self.metrics.put_coalesced += 1;
         self.put_present(pending);
         true
@@ -1665,52 +1755,245 @@ impl Store {
         }
     }
 
-    fn clean_arena_victims(&self) -> Vec<(NamespaceId, Key, usize, usize)> {
-        let mut victims = Vec::new();
+    /// Whether NVMe is absent or at/above 80% of its configured capacity budget.
+    /// Under capacity pressure, unpromoted zero-hit leaves shed directly in RAM
+    /// instead of displacing promoted multi-turn sessions on NVMe; below 80%,
+    /// NVMe absorbs DRAM overflow so first-turn records survive short DRAM
+    /// turnover without being dropped during transient writeback bursts.
+    fn nvme_under_pressure(&self) -> bool {
+        if self.config.root.is_none() || self.config.nvme == 0 {
+            return true;
+        }
+        self.charged.saturating_mul(5) >= self.config.nvme.saturating_mul(4)
+    }
+
+    fn collect_arena_victims(&self, require_durable: bool, excluded: &[Key]) -> ArenaVictims {
+        let shed_unpromoted = !require_durable || self.nvme_under_pressure();
+        let mut entries: Vec<((u8, u64, std::cmp::Reverse<u64>), ArenaVictim, &RecordMemory)> =
+            Vec::new();
+        let mut ephemeral_children: HashMap<(NamespaceId, Key), Vec<Key>> = HashMap::new();
         for (&id, namespace) in &self.namespaces {
-            for node in namespace.tree.ordered() {
-                if !node.pinned()
-                    && !node.location.disk_busy()
-                    && !node.location.reading()
-                    && Self::memory_evictable(node, true)
-                    && let Some(extent) = &node.location.memory
+            if namespace.resident.is_empty() {
+                continue;
+            }
+            if require_durable {
+                // In rooted mode every parent with children is already promoted, so
+                // ephemeral shedding can only ever target unpromoted leaves — avoid the
+                // deepest-first sort and subtree maps completely.
+                for key in &namespace.resident {
+                    let Some(node) = namespace.tree.node(key) else {
+                        continue;
+                    };
+                    let Some(memory) = node.location.memory.as_deref() else {
+                        continue;
+                    };
+                    if node.pinned() || node.location.disk_busy() || node.location.reading() {
+                        continue;
+                    }
+                    let durable_clean = node.location.durable;
+                    let ephemeral_leaf = !durable_clean
+                        && shed_unpromoted
+                        && !node.location.promoted
+                        && node.children() == 0
+                        && !excluded.contains(&node.key);
+                    if durable_clean || ephemeral_leaf {
+                        let priority_tier = if durable_clean { 0u8 } else { 1u8 };
+                        entries.push((
+                            (
+                                priority_tier,
+                                node.accessed(),
+                                std::cmp::Reverse(node.key.consumed_tokens),
+                            ),
+                            ArenaVictim {
+                                namespace: id,
+                                key: node.key,
+                                ephemeral: !durable_clean,
+                            },
+                            memory,
+                        ));
+                    }
+                }
+                continue;
+            }
+            // Rootless mode: visit resident records deepest-first so an ancestor whose
+            // entire subtree is resident and evictable is eligible as a subtree unit.
+            let mut nodes: Vec<_> = namespace
+                .resident
+                .iter()
+                .filter_map(|key| namespace.tree.node(key))
+                .filter(|node| node.location.memory.is_some())
+                .collect();
+            if nodes.is_empty() {
+                continue;
+            }
+            nodes.sort_unstable_by_key(|n| std::cmp::Reverse(n.key.consumed_tokens));
+            let mut resident_children: HashMap<Key, u32> = HashMap::new();
+            for node in &nodes {
+                if let Some(parent) = node.parent {
+                    *resident_children.entry(parent).or_insert(0) += 1;
+                }
+            }
+            let mut blocked_parent: HashSet<Key> = HashSet::new();
+            for node in nodes {
+                let busy = node.pinned() || node.location.disk_busy() || node.location.reading();
+                let all_children_resident =
+                    resident_children.get(&node.key).copied().unwrap_or(0) == node.children();
+                let subtree_evictable = !busy
+                    && !excluded.contains(&node.key)
+                    && all_children_resident
+                    && !blocked_parent.contains(&node.key);
+                if !subtree_evictable
+                    && let Some(parent) = node.parent
                 {
-                    victims.push((id, node.key, extent.offset(), extent.capacity()));
+                    blocked_parent.insert(parent);
+                } else if subtree_evictable
+                    && let Some(parent) = node.parent
+                {
+                    ephemeral_children
+                        .entry((id, parent))
+                        .or_default()
+                        .push(node.key);
+                }
+                if subtree_evictable
+                    && let Some(memory) = node.location.memory.as_deref()
+                {
+                    entries.push((
+                        (
+                            1u8,
+                            node.accessed(),
+                            std::cmp::Reverse(node.key.consumed_tokens),
+                        ),
+                        ArenaVictim {
+                            namespace: id,
+                            key: node.key,
+                            ephemeral: true,
+                        },
+                        memory,
+                    ));
                 }
             }
         }
-        victims.sort_by_key(|&(id, key, ..)| {
-            (self.namespaces[&id].tree[&key].accessed(), key.consumed_tokens)
-        });
-        victims
+        entries.sort_unstable_by_key(|(rank, _, _)| *rank);
+        let mut victims = Vec::with_capacity(entries.len());
+        let mut ranges = Vec::with_capacity(entries.len());
+        let mut spans = Vec::with_capacity(entries.len());
+        for (_, victim, memory) in entries {
+            let start = ranges.len();
+            ranges.extend(memory.extent_ranges());
+            let count = ranges.len() - start;
+            spans.push((start, count));
+            victims.push(victim);
+        }
+        ArenaVictims {
+            victims,
+            ranges,
+            spans,
+            ephemeral_children,
+        }
+    }
+
+    #[cfg(test)]
+    fn evictable_arena_bytes(&self, excluded: &[Key]) -> usize {
+        self.collect_arena_victims(true, excluded)
+            .ranges
+            .iter()
+            .map(|&(_, cap)| cap)
+            .sum()
+    }
+
+    fn evict_planned_victims(&mut self, plan: &ArenaVictims, chosen: &[usize], excluded: &[Key]) {
+        let mut durable_drops = Vec::new();
+        let mut ephem_seen: HashSet<(NamespaceId, Key)> = HashSet::new();
+        let mut ephem_drops: Vec<(u64, NamespaceId, Key)> = Vec::new();
+        for &idx in chosen {
+            let v = &plan.victims[idx];
+            if !v.ephemeral {
+                durable_drops.push((v.namespace, v.key));
+                continue;
+            }
+            // Any selected unpromoted/rootless ancestor requires evicting its
+            // unpromoted resident descendants first so `Tree::remove` sees `children == 0`.
+            let mut stack = vec![v.key];
+            while let Some(key) = stack.pop() {
+                if !ephem_seen.insert((v.namespace, key)) {
+                    continue;
+                }
+                let consumed = key.consumed_tokens;
+                ephem_drops.push((consumed, v.namespace, key));
+                if let Some(children) = plan.ephemeral_children.get(&(v.namespace, key)) {
+                    stack.extend(children.iter().copied());
+                }
+            }
+        }
+        for (id, key) in durable_drops {
+            let _ = self.evict_memory_keeping(id, key, excluded);
+        }
+        // Evict deepest descendants before their parents.
+        ephem_drops.sort_unstable_by_key(|(toks, _, _)| std::cmp::Reverse(*toks));
+        for (_, id, key) in ephem_drops {
+            let _ = self.evict_memory_keeping(id, key, excluded);
+        }
     }
 
     fn can_satisfy_writeback_waiter(
         &self,
         waiter: &WritebackWaiter,
-        spans: &mut Option<Vec<(usize, usize)>>,
+        victims: &mut Option<ArenaVictims>,
     ) -> bool {
-        match waiter.arena_bytes {
-            Some(bytes) => {
-                if self.memory.can_allocate(bytes) {
-                    return true;
-                }
-                let spans = spans.get_or_insert_with(|| {
-                    self.clean_arena_victims()
-                        .into_iter()
-                        .map(|(_, _, off, cap)| (off, cap))
-                        .collect()
-                });
-                self.memory.coalescing_block(bytes, spans).is_some()
-            }
-            None => true,
+        let Some(chunks) = waiter.arena_chunks.as_deref() else {
+            return true;
+        };
+        if self.memory.can_allocate_all(chunks) {
+            return true;
         }
+        let plan = victims.get_or_insert_with(|| self.collect_arena_victims(true, &[]));
+        self.memory
+            .plan_evictions(chunks, &plan.ranges, &plan.spans)
+            .is_some()
     }
 
     fn start_dirty_writebacks(&mut self) {
+        self.start_dirty_writebacks_excluding(&[]);
+    }
+
+    /// Start writebacks for oldest dirty records by scanning only `namespace.undurable`:
+    /// 1. Promoted dirty records first.
+    /// 2. Any `blocked_parents` pinning the arena against an incoming child (using
+    ///    remaining idle writers so a single unrelated promoted write never starves it).
+    /// 3. When NVMe is not under capacity/bandwidth pressure (`!nvme_under_pressure()`),
+    ///    oldest dirty unpromoted records so first-turn sessions survive short DRAM
+    ///    turnover on idle NVMe.
+    fn start_dirty_writebacks_excluding(&mut self, blocked_parents: &[Key]) {
         let idle = self.writers.iter().filter(|w| w.is_idle()).count();
+        let mut started = 0;
         for _ in 0..idle {
-            let Some((id, key)) = self.oldest(|id, node| {
+            let Some((id, key)) = self.oldest_undurable(|id, node| {
+                node.location.memory.is_some()
+                    && !node.location.durable
+                    && node.location.promoted
+                    && !self.writeback.contains(&(id, node.key))
+                    && self.writable_ancestor(id, node.key, false).is_some()
+            }) else {
+                break;
+            };
+            self.request_writeback(id, key);
+            started += 1;
+        }
+        while started < idle && !blocked_parents.is_empty() {
+            let Some((id, key)) = self.oldest_undurable(|id, node| {
+                node.location.memory.is_some()
+                    && !node.location.durable
+                    && blocked_parents.contains(&node.key)
+                    && !self.writeback.contains(&(id, node.key))
+                    && self.writable_ancestor(id, node.key, false).is_some()
+            }) else {
+                break;
+            };
+            self.request_writeback(id, key);
+            started += 1;
+        }
+        while started < idle && !self.nvme_under_pressure() {
+            let Some((id, key)) = self.oldest_undurable(|id, node| {
                 node.location.memory.is_some()
                     && !node.location.durable
                     && !self.writeback.contains(&(id, node.key))
@@ -1719,7 +2002,28 @@ impl Store {
                 break;
             };
             self.request_writeback(id, key);
+            started += 1;
         }
+    }
+
+    fn oldest_undurable(
+        &self,
+        eligible: impl Fn(NamespaceId, &flare_selene::shared::index::Node<Location>) -> bool,
+    ) -> Option<(NamespaceId, Key)> {
+        let eligible = &eligible;
+        self.namespaces
+            .iter()
+            .flat_map(|(&id, namespace)| {
+                namespace.undurable.iter().filter_map(move |key| {
+                    let node = namespace.tree.node(key)?;
+                    if node.pinned() || node.location.disk_busy() || node.location.reading() {
+                        return None;
+                    }
+                    eligible(id, node).then_some((node.accessed(), node.key, id))
+                })
+            })
+            .min_by_key(|(accessed, key, _)| (*accessed, key.consumed_tokens))
+            .map(|(_, key, id)| (id, key))
     }
 
     fn wake_writeback_waiters(&mut self, all: bool) {
@@ -1954,11 +2258,7 @@ impl Store {
             pending.longest_inflight_wait = pending.longest_inflight_wait.max(start.elapsed());
         }
         if present {
-            self.namespaces
-                .get_mut(&id)
-                .unwrap()
-                .tree
-                .touch_ancestors(&request.key);
+            self.touch_ancestors(id, request.key);
             self.put_present(&pending);
             return;
         }
@@ -2002,11 +2302,7 @@ impl Store {
         if initial_tail == 0 && !row {
             // No pages and no resume row: the held parent already covers it.
             if let Some(parent) = initial_parent {
-                self.namespaces
-                    .get_mut(&id)
-                    .unwrap()
-                    .tree
-                    .touch_ancestors(&parent);
+                self.touch_ancestors(id, parent);
             }
             self.metrics.put_shapes_empty += 1;
             if request.row {
@@ -2071,16 +2367,26 @@ impl Store {
         let rootless = self.config.root.is_none();
         let replacement = initial_old.is_some();
         let arena_bytes = self.memory.capacity() as u64;
-        // The arena rounds every record extent up to a power of two. Without a
-        // root there is no disk to stream to, so a record whose own extent
-        // cannot fit the arena can never be stored. Whether it fits beside
-        // what else must stay resident is a capacity question.
-        let Some(extent) = child_header.length(row).max(4096).checked_next_power_of_two() else {
+        // Fast-reject impossible logical record sizes before allocating window grants.
+        let logical_len = child_header.length(row);
+        let payload_len = logical_len.saturating_sub(child_header.page_segment);
+        if (rootless && payload_len > arena_bytes) || (!rootless && logical_len > self.config.nvme) {
             self.metrics.oversize += 1;
             self.reject_put(&pending.events, proto::Reason::Oversize as u8);
             return;
-        };
-        if rootless && extent > arena_bytes {
+        }
+        let child_grants = record_grants(
+            &child_header,
+            initial_first as u32,
+            0,
+            row,
+            DEFAULT_MAX_WINDOW,
+            0,
+        );
+        let selected = self.put_requirement_for_grants(&child_header, &child_grants, arena_bytes, row);
+        // Without a root there is no disk to stream to, so a record whose chunks
+        // cannot fit the arena can never be stored.
+        if rootless && selected.streaming {
             self.metrics.oversize += 1;
             self.reject_put(&pending.events, proto::Reason::Oversize as u8);
             return;
@@ -2089,88 +2395,115 @@ impl Store {
             .into_iter()
             .chain(replacement.then_some(request.key))
             .collect();
-        // Admission charges the durable budget with the shape's full
-        // reservation: the rounded extent for a record the arena keeps, or
-        // for a streamed record its file and
-        // its mandatory two-window staging hold. Only the record's own charge
-        // can make it OVERSIZE; a shortage caused by what else must stay
-        // resident is a Budget refusal.
-        let charge = if extent <= arena_bytes {
-            extent
-        } else {
-            self.put_requirement(&child_header, 0, row).charge
-        };
+        // Admission charges the durable budget with the shape's full reservation:
+        // the chunked arena capacity (at least the logical record file size) or
+        // for a streamed record its file and mandatory two-window staging hold.
+        // Only the record's own charge can make it OVERSIZE; a shortage caused by
+        // what else must stay resident is a Budget refusal.
+        let charge = selected.charge;
         if !rootless && charge > self.config.nvme {
             self.metrics.oversize += 1;
             self.reject_put(&pending.events, proto::Reason::Oversize as u8);
             return;
         }
-        // Pick the shape by asking the arena allocator. A failed allocation
-        // starts write-back for a rooted manager. A rootless manager tries to evict
-        // the parent and store the root. `memory` holds the extent the shape
-        // was admitted with.
-        let selected = self.put_requirement(&child_header, arena_bytes, row);
-        let mut memory: Option<Arc<Extent>> = None;
-        let (header, parent, pins, requirement): (Header, Option<Key>, Vec<Key>, PutRequirement) =
-            if !selected.streaming {
-                match self.memory_room_excluding(
-                    child_header.length(row) as usize,
-                    !rootless,
-                    &selected_pins,
-                ) {
-                    Some(extent) => {
-                        let requirement = PutRequirement::arena(extent.capacity() as u64);
-                        memory = Some(Arc::new(extent));
-                        (child_header, initial_parent, selected_pins, requirement)
-                    }
-                    None if rootless => {
-                        if !request.row {
-                            self.metrics.retry_budget += 1;
-                            self.reject_put(&pending.events, proto::Reason::Budget as u8);
-                            return;
-                        }
-                        let root_pins: Vec<Key> =
-                            replacement.then_some(request.key).into_iter().collect();
-                        match self.rootless_fallback(
-                            &root_header,
-                            root_pins,
-                            arena_bytes,
-                            request.row,
-                        ) {
-                            RootChoice::Store(extent) => {
-                                row = request.row;
-                                let requirement = PutRequirement::arena(extent.capacity() as u64);
-                                memory = Some(Arc::new(extent));
-                                let root_pins: Vec<Key> =
-                                    replacement.then_some(request.key).into_iter().collect();
-                                (root_header, None, root_pins, requirement)
-                            }
-                            RootChoice::Wait => {
-                                self.metrics.retry_budget += 1;
-                                self.reject_put(&pending.events, proto::Reason::Budget as u8);
-                                return;
-                            }
-                        }
-                    }
-                    None if self
-                        .jobs
-                        .values()
-                        .any(|job| matches!(job, Job::Write { .. })) =>
-                    {
-                        let needed = child_header.length(row) as usize;
-                        self.wait_for_writeback(pending, Some(needed));
-                        return;
-                    }
-                    None => {
+        // Pick the shape by allocating payload chunks in the arena. A failed
+        // allocation starts write-back for a rooted manager. A rootless manager
+        // tries to evict the parent and store the root.
+        let mut memory: Option<Arc<RecordMemory>> = None;
+        let (header, parent, pins, requirement, grants): (
+            Header,
+            Option<Key>,
+            Vec<Key>,
+            PutRequirement,
+            Vec<PlannedGrant>,
+        ) = if !selected.streaming {
+            match self.memory_room_chunks(
+                &child_header,
+                initial_first as u32,
+                &child_grants,
+                !rootless,
+                &selected_pins,
+            ) {
+                Some(record_mem) => {
+                    let charge = (record_mem.capacity() as u64).max(child_header.length(row));
+                    let requirement = PutRequirement::arena(charge);
+                    memory = Some(Arc::new(record_mem));
+                    (
+                        child_header,
+                        initial_parent,
+                        selected_pins,
+                        requirement,
+                        child_grants,
+                    )
+                }
+                None if rootless => {
+                    let root_payload = root_header
+                        .length(request.row)
+                        .saturating_sub(root_header.page_segment);
+                    if !request.row || root_payload > arena_bytes {
                         self.metrics.retry_budget += 1;
                         self.reject_put(&pending.events, proto::Reason::Budget as u8);
                         return;
                     }
+                    let root_pins: Vec<Key> =
+                        replacement.then_some(request.key).into_iter().collect();
+                    let root_grants = record_grants(
+                        &root_header,
+                        0,
+                        0,
+                        request.row,
+                        DEFAULT_MAX_WINDOW,
+                        0,
+                    );
+                    match self.rootless_fallback(
+                        &root_header,
+                        &root_grants,
+                        root_pins,
+                        arena_bytes,
+                        request.row,
+                    ) {
+                        RootChoice::Store(record_mem) => {
+                            row = request.row;
+                            let charge =
+                                (record_mem.capacity() as u64).max(root_header.length(row));
+                            let requirement = PutRequirement::arena(charge);
+                            memory = Some(Arc::new(record_mem));
+                            let root_pins: Vec<Key> =
+                                replacement.then_some(request.key).into_iter().collect();
+                            (root_header, None, root_pins, requirement, root_grants)
+                        }
+                        RootChoice::Wait => {
+                            self.metrics.retry_budget += 1;
+                            self.reject_put(&pending.events, proto::Reason::Budget as u8);
+                            return;
+                        }
+                    }
                 }
-            } else {
-                let requirement = self.put_requirement(&child_header, 0, row);
-                (child_header, initial_parent, selected_pins, requirement)
-            };
+                None if self
+                    .jobs
+                    .values()
+                    .any(|job| matches!(job, Job::Write { .. })) =>
+                {
+                    let chunks = arena_chunk_lengths(&child_grants).unwrap_or_default();
+                    self.wait_for_writeback(pending, Some(chunks));
+                    return;
+                }
+                None => {
+                    self.metrics.retry_budget += 1;
+                    self.reject_put(&pending.events, proto::Reason::Budget as u8);
+                    return;
+                }
+            }
+        } else {
+            let requirement = self.put_requirement_for_grants(&child_header, &child_grants, 0, row);
+            (
+                child_header,
+                initial_parent,
+                selected_pins,
+                requirement,
+                child_grants,
+            )
+        };
         let length = header.length(row);
         // A streamed record reserves two windows in staging. When that hold
         // cannot fit the whole region it can never be admitted: if the record
@@ -2257,7 +2590,6 @@ impl Store {
             .max(self.charge_total().saturating_add(held_now));
         let first =
             parent.map_or(0, |parent| parent.consumed_tokens / descriptor.page_tokens) as u32;
-        let grants = record_grants(&header, first, 0, row, DEFAULT_MAX_WINDOW, 0);
         let pages = vec![None; header.tail_pages as usize];
         let mut put = Put {
             row,
@@ -2344,6 +2676,63 @@ impl Store {
         self.wake_writeback_waiters(false);
     }
 
+    fn attached_namespaces(&self) -> HashSet<NamespaceId> {
+        self.sessions.values().map(|s| s.namespace).collect()
+    }
+
+    fn oldest_for_eviction(
+        &self,
+        attached: &HashSet<NamespaceId>,
+        eligible: impl Fn(NamespaceId, &flare_selene::shared::index::Node<Location>) -> bool,
+    ) -> Option<(NamespaceId, Key)> {
+        self.namespaces
+            .iter()
+            .filter_map(|(id, namespace)| {
+                let is_attached = attached.contains(id);
+                // Prefer detached namespaces first, then oldest eligible unpromoted
+                // 0-hit record (early-exit via ordered `BTreeSet<(u64, Key)>`), then
+                // oldest eligible promoted record (`ordered().find(...)`).
+                let unpromoted_best = namespace.unpromoted.iter().find_map(|&(accessed, key)| {
+                    let node = namespace.tree.node(&key)?;
+                    if !node.location.promoted
+                        && !node.pinned()
+                        && !node.location.disk_busy()
+                        && !node.location.reading()
+                        && eligible(*id, node)
+                    {
+                        Some((is_attached, false, accessed, node.key, *id))
+                    } else {
+                        None
+                    }
+                });
+                if unpromoted_best.is_some() {
+                    return unpromoted_best;
+                }
+                namespace
+                    .tree
+                    .ordered()
+                    .find(|node| {
+                        !node.pinned()
+                            && !node.location.disk_busy()
+                            && !node.location.reading()
+                            && eligible(*id, node)
+                    })
+                    .map(|node| {
+                        (
+                            is_attached,
+                            node.location.promoted,
+                            node.accessed(),
+                            node.key,
+                            *id,
+                        )
+                    })
+            })
+            .min_by_key(|(is_attached, promoted, accessed, key, _)| {
+                (*is_attached, *promoted, *accessed, key.consumed_tokens)
+            })
+            .map(|(_, _, _, key, id)| (id, key))
+    }
+
     fn oldest(
         &self,
         eligible: impl Fn(NamespaceId, &flare_selene::shared::index::Node<Location>) -> bool,
@@ -2366,99 +2755,124 @@ impl Store {
             .map(|(_, key, id)| (id, key))
     }
 
-    /// Attempt the arena allocation, reclaiming eligible copies one at a time
-    /// until it succeeds. Asking the allocator rather than summing free bytes
-    /// handles buddy fragmentation and chains whose parent only becomes a
-    /// leaf after its child is evicted. Excluded records keep their arena copy
-    /// unless a durable disk copy preserves them.
-    fn memory_room_excluding(
+    /// Allocate payload chunks for `grants` in the arena using class-aware
+    /// buddy-coalescing feasibility planning so fragmented requests never wipe
+    /// clean arena copies before failing. When all grants fit inside one shared
+    /// buddy block strictly smaller than the sum of split chunk blocks (e.g. a
+    /// small page window plus a large row window), allocate one shared extent.
+    fn memory_room_chunks(
         &mut self,
-        bytes: usize,
+        header: &Header,
+        first_page: u32,
+        grants: &[PlannedGrant],
         require_durable: bool,
         excluded: &[Key],
-    ) -> Option<Extent> {
-        if bytes.max(4096).checked_next_power_of_two()? > self.memory.capacity() {
+    ) -> Option<RecordMemory> {
+        let lengths = arena_chunk_lengths(grants)?;
+        let needed: usize = lengths
+            .iter()
+            .try_fold(0usize, |acc, &len| {
+                acc.checked_add(len.max(4096).checked_next_power_of_two()?)
+            })?;
+        if needed > self.memory.capacity() {
             return None;
         }
-        if require_durable {
-            if let Some(extent) = self.memory.allocate(bytes) {
-                return Some(extent);
-            }
-            // Only evict clean (durable) arena copies if releasing them can actually
-            // coalesce a contiguous buddy block of the required allocation class.
-            let victims = self.clean_arena_victims();
-            let spans: Vec<(usize, usize)> =
-                victims.iter().map(|&(_, _, off, cap)| (off, cap)).collect();
-            if let Some((block_offset, block_size)) = self.memory.coalescing_block(bytes, &spans) {
-                if block_size > 0 {
-                    let block_end = block_offset + block_size;
-                    for (id, key, off, cap) in victims {
-                        if off >= block_offset && off + cap <= block_end {
-                            if !self.evict_memory(id, key) {
-                                break;
-                            }
-                        }
-                    }
+        if !self.memory.can_allocate_all(&lengths) {
+            let plan = self.collect_arena_victims(require_durable, excluded);
+            let Some(chosen) = self
+                .memory
+                .plan_evictions(&lengths, &plan.ranges, &plan.spans)
+            else {
+                if require_durable {
+                    self.start_dirty_writebacks_excluding(excluded);
                 }
-                if let Some(extent) = self.memory.allocate(bytes) {
-                    return Some(extent);
-                }
-            }
-            self.start_dirty_writebacks();
-            return None;
-        }
-        loop {
-            if let Some(extent) = self.memory.allocate(bytes) {
-                return Some(extent);
-            }
-            let Some((id, key)) = self.oldest(|_, node| {
-                Self::memory_evictable(node, false) && !excluded.contains(&node.key)
-            }) else {
                 return None;
             };
-            if !self.evict_memory(id, key) {
-                return None;
+            self.evict_planned_victims(&plan, &chosen, excluded);
+        }
+        let Some(allocated) = self.memory.allocate_all(&lengths) else {
+            if require_durable {
+                self.start_dirty_writebacks_excluding(excluded);
+            }
+            return None;
+        };
+        let extents: Vec<Arc<Extent>> = allocated.into_iter().map(Arc::new).collect();
+        let mut chunks = Vec::with_capacity(grants.len());
+        if lengths.len() == 1 && grants.len() > 1 {
+            let mut within = 0usize;
+            for grant in grants {
+                let len = usize::try_from(grant.length).ok()?;
+                let rel_first = if grant.pages == 0 {
+                    0
+                } else {
+                    grant.page_first.saturating_sub(u64::from(first_page)) as u32
+                };
+                chunks.push(RecordChunk {
+                    record_offset: grant.record_offset,
+                    length: len,
+                    first_page: rel_first,
+                    pages: grant.pages,
+                    row: grant.row,
+                    within,
+                    extent_idx: 0,
+                });
+                within += len;
+            }
+        } else {
+            for (extent_idx, (grant, len)) in grants.iter().zip(lengths).enumerate() {
+                let rel_first = if grant.pages == 0 {
+                    0
+                } else {
+                    grant.page_first.saturating_sub(u64::from(first_page)) as u32
+                };
+                chunks.push(RecordChunk {
+                    record_offset: grant.record_offset,
+                    length: len,
+                    first_page: rel_first,
+                    pages: grant.pages,
+                    row: grant.row,
+                    within: 0,
+                    extent_idx,
+                });
             }
         }
-    }
-
-    /// Shared eligibility for reclaiming an arena extent. A rooted manager may
-    /// only drop records that have a disk copy; a rootless one may drop true
-    /// leaves outright.
-    fn memory_evictable(
-        node: &flare_selene::shared::index::Node<Location>,
-        require_durable: bool,
-    ) -> bool {
-        node.location.memory.is_some()
-            && if require_durable {
-                node.location.durable
-            } else {
-                node.children() == 0
-            }
+        Some(RecordMemory::new(
+            header.page_segment as usize,
+            extents,
+            chunks,
+        ))
     }
 
     /// Try the whole chain when the arena cannot hold the child beside its parent.
     fn rootless_fallback(
         &mut self,
         root: &Header,
+        root_grants: &[PlannedGrant],
         root_pins: Vec<Key>,
         arena_bytes: u64,
         row: bool,
     ) -> RootChoice {
-        let requirement = self.put_requirement(root, arena_bytes, row);
+        let requirement = self.put_requirement_for_grants(root, root_grants, arena_bytes, row);
         if requirement.streaming {
             return RootChoice::Wait;
         }
-        match self.memory_room_excluding(root.length(row) as usize, false, &root_pins) {
-            Some(extent) => RootChoice::Store(extent),
+        match self.memory_room_chunks(root, 0, root_grants, false, &root_pins) {
+            Some(memory) => RootChoice::Store(memory),
             None => RootChoice::Wait,
         }
     }
 
-    /// Returns whether the candidate was actually evicted. A node rejected by
-    /// `Tree::remove` (because it gained children) is left untouched.
+    /// Returns whether the candidate was actually evicted. A node already cascade-removed
+    /// by an earlier descendant eviction or rejected by `Tree::remove` is left untouched.
+    #[cfg(test)]
     fn evict_memory(&mut self, id: NamespaceId, key: Key) -> bool {
-        let node = &mut self.namespaces.get_mut(&id).unwrap().tree[&key];
+        self.evict_memory_keeping(id, key, &[])
+    }
+
+    fn evict_memory_keeping(&mut self, id: NamespaceId, key: Key, keep_keys: &[Key]) -> bool {
+        let Some(node) = self.namespaces.get(&id).and_then(|ns| ns.tree.node(&key)) else {
+            return false;
+        };
         if node.location.disk_busy() {
             return false;
         }
@@ -2466,13 +2880,15 @@ impl Store {
             self.release_arena(id, key);
             return true;
         }
-        let removed = self.evict_accounted(id, key);
+        let removed = self.evict_accounted_keeping(id, key, keep_keys);
         self.metrics.evictions += removed;
         removed != 0
     }
 
     fn release_arena(&mut self, id: NamespaceId, key: Key) {
-        let node = &mut self.namespaces.get_mut(&id).unwrap().tree[&key];
+        let namespace = self.namespaces.get_mut(&id).unwrap();
+        namespace.resident.remove(&key);
+        let node = &mut namespace.tree[&key];
         let bytes = node.location.header.length(node.row);
         node.location.memory = None;
         self.charged = self.charged - node.location.bytes + bytes;
@@ -2480,27 +2896,53 @@ impl Store {
         self.delta(id, CatalogKind::Changed, key);
     }
 
-    /// The physical requirement for this Put shape. A record whose
-    /// buddy-rounded extent fits `arena_bytes` is stored in one arena extent;
+    /// The physical requirement for this Put shape. A record whose chunked
+    /// payload extents fit `arena_bytes` is stored in chunked arena extents;
     /// otherwise it streams to disk behind a fixed staging hold of two of its
     /// largest windows. `arena_bytes` is the arena capacity for the shape
     /// decision; admission confirms it by allocating.
-    fn put_requirement(&self, header: &Header, arena_bytes: u64, row: bool) -> PutRequirement {
+    fn put_requirement_for_grants(
+        &self,
+        header: &Header,
+        grants: &[PlannedGrant],
+        arena_bytes: u64,
+        row: bool,
+    ) -> PutRequirement {
         let length = header.length(row);
-        let extent = length.max(4096).next_power_of_two();
-        if extent <= arena_bytes {
-            return PutRequirement::arena(extent);
+        if let Some(lengths) = arena_chunk_lengths(grants) {
+            let chunk_sum = lengths
+                .iter()
+                .try_fold(0u64, |acc, &len| {
+                    let cap = (len as u64).max(4096).checked_next_power_of_two()?;
+                    acc.checked_add(cap)
+                });
+            let max_chunk = lengths
+                .iter()
+                .map(|&len| (len as u64).max(4096).next_power_of_two())
+                .max()
+                .unwrap_or(0);
+            if let Some(chunk_sum) = chunk_sum
+                && chunk_sum <= arena_bytes
+                && max_chunk <= arena_bytes
+            {
+                return PutRequirement::arena(chunk_sum.max(length));
+            }
         }
-        let first = header
-            .parent
-            .map_or(0, |parent| parent.consumed_tokens / header.page_tokens)
-            as u32;
-        let unit = record_grants(header, first, 0, row, DEFAULT_MAX_WINDOW, 0)
+        let unit = grants
             .iter()
             .map(|grant| grant.length.max(4096).next_power_of_two())
             .max()
             .unwrap_or(4096);
         PutRequirement::streaming(length, unit)
+    }
+
+    #[cfg(test)]
+    fn put_requirement(&self, header: &Header, arena_bytes: u64, row: bool) -> PutRequirement {
+        let first = header
+            .parent
+            .map_or(0, |parent| parent.consumed_tokens / header.page_tokens) as u32;
+        let grants = record_grants(header, first, 0, row, DEFAULT_MAX_WINDOW, 0);
+        self.put_requirement_for_grants(header, &grants, arena_bytes, row)
     }
 
     /// Reserve budget space while the shape's protected keys stay put, so an
@@ -2539,6 +2981,7 @@ impl Store {
         }
         let mut compact = true;
         let mut row_children: Option<HashMap<(NamespaceId, Key), u32>> = None;
+        let attached = self.attached_namespaces();
         while self.charge_total().saturating_add(bytes) > self.config.nvme {
             let counts = row_children.get_or_insert_with(|| {
                 let mut counts = HashMap::new();
@@ -2554,15 +2997,18 @@ impl Store {
                 }
                 counts
             });
-            let candidate = self.oldest(|id, node| {
-                node.location.durable
+            let candidate = self.oldest_for_eviction(&attached, |id, node| {
+                (node.location.durable
                     && (node.children() == 0
                         || (compact
                             && node.row
                             && node.parent.is_some()
                             && node.children() == 1
                             && node.location.header.capture_role() == CaptureRole::Endpoint
-                            && counts.get(&(id, node.key)).is_some_and(|&n| n > 0)))
+                            && counts.get(&(id, node.key)).is_some_and(|&n| n > 0))))
+                    || (!node.location.durable
+                        && !node.location.promoted
+                        && node.children() == 0)
             });
             let Some((id, key)) = candidate else {
                 // Releasing clean arena buddy slack on durable interior nodes can
@@ -2575,17 +3021,26 @@ impl Store {
                     self.release_arena(id, key);
                     continue;
                 }
-                if let Some((id, key)) = self.oldest(|id, node| {
-                    !node.location.durable
-                        && node.children() == 0
-                        && self.writable_ancestor(id, node.key, false).is_some()
-                }) {
+                // If NVMe budget is saturated with dirty promoted records (including dirty
+                // children anchoring durable parents), kick all idle writers so writeback
+                // cannot stall at 100% reserved budget with 0% NVMe I/O.
+                let idle = self.writers.iter().filter(|w| w.is_idle()).count().max(1);
+                for _ in 0..idle {
+                    let Some((id, key)) = self.oldest_undurable(|id, node| {
+                        !node.location.durable
+                            && !self.writeback.contains(&(id, node.key))
+                            && self.writable_ancestor(id, node.key, false).is_some()
+                    }) else {
+                        break;
+                    };
                     self.request_writeback(id, key);
                 }
                 return false;
             };
             let node = &self.namespaces[&id].tree[&key];
-            let row_parent = node.parent.filter(|_| node.row);
+            let row_parent = node
+                .parent
+                .filter(|_| node.row && node.location.durable);
             if node.children() == 0 {
                 // Cascading removals after this leaf contain only page-only ancestors.
                 let removed = self.evict_accounted(id, key);
@@ -2622,7 +3077,7 @@ impl Store {
                 self.delta(id, CatalogKind::Changed, key);
             }
             if let Some(n) = row_parent.and_then(|p| counts.get_mut(&(id, p))) {
-                *n -= 1;
+                *n = n.saturating_sub(1);
             }
         }
         true
@@ -2691,7 +3146,18 @@ impl Store {
             return false;
         }
         let (region, extent, within) = match &memory {
-            Some(memory) => (Region::Arena, memory.clone(), plan.record_offset as usize),
+            Some(memory) => match memory.slice_for(plan.record_offset, plan.length as usize) {
+                Some((extent, within)) => (Region::Arena, extent, within),
+                None => {
+                    self.fail_put(
+                        connection,
+                        transfer,
+                        proto::Reason::Invalid as u8,
+                        invalid("grant window exceeds record chunk"),
+                    );
+                    return false;
+                }
+            },
             None => {
                 let Some(hold) = hold else {
                     self.fail_put(
@@ -2848,7 +3314,7 @@ impl Store {
         enum Next {
             Stop,
             Fail(proto::Reason, io::Error),
-            Lease { memory: Arc<Extent>, packed: bool },
+            Lease { memory: Arc<RecordMemory>, packed: bool },
             Read { file: Arc<File> },
         }
         let action = {
@@ -2891,10 +3357,21 @@ impl Store {
                 return false;
             }
             Next::Lease { memory, packed } => {
+                let Some((chunk_extent, within)) =
+                    memory.slice_for(plan.record_offset, plan.length as usize)
+                else {
+                    self.fail_get(
+                        connection,
+                        transfer,
+                        proto::Reason::Invalid as u8,
+                        invalid("get window exceeds record chunk"),
+                    );
+                    return false;
+                };
                 let offset = match self.local.offset(
                     Region::Arena,
-                    &memory,
-                    plan.record_offset as usize,
+                    &chunk_extent,
+                    within,
                     plan.length,
                     packed,
                 ) {
@@ -2916,7 +3393,7 @@ impl Store {
                     position as u32,
                     Region::Arena,
                     offset,
-                    WindowHold::with_release(memory, release),
+                    WindowHold::with_release(chunk_extent, release),
                     &get.records[plan.record as usize].header,
                 ))));
                 *progress = Instant::now();
@@ -3053,7 +3530,7 @@ impl Store {
     ) -> Result<()> {
         struct Prepared {
             plan: PlannedGrant,
-            memory: Option<Arc<Extent>>,
+            memory: Option<Arc<RecordMemory>>,
             hold: Option<Arc<Extent>>,
             within: usize,
             header: Header,
@@ -3127,11 +3604,17 @@ impl Store {
         // keeps this slice alive until its write completes, so no copy is
         // buffered in the manager.
         let data = if let Some(memory) = &prepared.memory {
-            ExtentSlice::new(
-                memory.clone(),
-                plan.record_offset as usize,
-                plan.length as usize,
-            )
+            let Some((extent, within)) = memory.slice_for(plan.record_offset, plan.length as usize)
+            else {
+                self.fail_put(
+                    connection,
+                    transfer,
+                    proto::Reason::Invalid as u8,
+                    invalid("filled window exceeds record chunk"),
+                );
+                return Ok(());
+            };
+            ExtentSlice::new(extent, within, plan.length as usize)
         } else if let Some(hold) = &prepared.hold {
             ExtentSlice::new(hold.clone(), prepared.within, plan.length as usize)
         } else {
@@ -3343,7 +3826,7 @@ impl Store {
                         Action::Fail(proto::Reason::Invalid, error)
                     } else {
                         if let Some(memory) = &mut put.memory {
-                            let bytes = Arc::get_mut(memory).unwrap().bytes_mut();
+                            let bytes = Arc::get_mut(memory).unwrap().meta_mut();
                             bytes[..header_page_segment]
                                 .copy_from_slice(&put.commit_bytes[..header_page_segment]);
                             put.committed = true;
@@ -3416,7 +3899,7 @@ impl Store {
             let header = put.header.clone();
             let memory = put.memory.clone();
             let bytes = if let Some(memory) = &memory {
-                memory.capacity() as u64
+                (memory.capacity() as u64).max(header.length(put.row))
             } else {
                 header.length(put.row)
             };
@@ -3453,8 +3936,9 @@ impl Store {
         let location = Location {
             header: header.clone(),
             memory,
-            disk,
+            disk: disk.clone(),
             durable: false,
+            promoted: disk.is_some(),
             invalidated: false,
             writing: false,
             job: None,
@@ -3475,9 +3959,15 @@ impl Store {
                         .reparent_to_root(&key, header.tail_pages as usize);
                 }
                 let node = namespace.tree.node_mut(&key).unwrap();
-                let old = std::mem::replace(&mut node.location, location);
+                let old_accessed = node.accessed();
+                let mut new_location = location;
+                if node.location.promoted || node.children() > 0 {
+                    new_location.promoted = true;
+                }
+                let old = std::mem::replace(&mut node.location, new_location);
                 rescan = old.durable;
                 node.row = row;
+                namespace.unpromoted.remove(&(old_accessed, key));
                 self.pending_invalidated.remove(&(id, key));
                 self.retired_records.push((id, key, old));
                 true
@@ -3495,6 +3985,20 @@ impl Store {
                     )
                     .is_ok()
             };
+            if inserted {
+                if let Some(node) = namespace.tree.node(&key) {
+                    if node.location.memory.is_some() {
+                        namespace.resident.insert(key);
+                    } else {
+                        namespace.resident.remove(&key);
+                    }
+                    if node.location.promoted {
+                        namespace.unpromoted.remove(&(node.accessed(), key));
+                    } else {
+                        namespace.unpromoted.insert((node.accessed(), key));
+                    }
+                }
+            }
             for key in &pins {
                 let _ = namespace.tree.unpin(key);
             }
@@ -3527,7 +4031,11 @@ impl Store {
                 }));
             }
         }
-        self.reused(id, key);
+        if header.parent.is_some() {
+            self.promote_ancestors(id, key, false);
+        } else {
+            self.touch_ancestors(id, key);
+        }
         self.charged = self.charged.saturating_sub(reservation) + bytes;
         self.refresh_durability(id, (!rescan).then_some(key));
         let mut ancestor = header.parent;
@@ -3538,7 +4046,7 @@ impl Store {
                 break;
             }
             if node.row {
-                if row {
+                if row && node.location.header.capture_role() == CaptureRole::Endpoint {
                     self.prune_former_tip(id, key);
                 }
                 break;
@@ -3598,13 +4106,14 @@ impl Store {
             return;
         }
         let mut freed_arena = false;
-        if let Some(extent) = node.location.memory.as_mut().and_then(Arc::get_mut) {
-            let before = extent.capacity() as u64;
-            extent.truncate(node.location.header.row_segment as usize);
-            let bytes = extent.capacity() as u64;
-            self.charged -= node.location.bytes - bytes;
+        if let Some(memory) = node.location.memory.as_mut().and_then(Arc::get_mut) {
+            let before = memory.capacity() as u64;
+            memory.truncate_row(node.location.header.row_segment);
+            let after = memory.capacity() as u64;
+            let bytes = after.max(node.location.header.length(false));
+            self.charged = self.charged.saturating_sub(node.location.bytes.saturating_sub(bytes));
             node.location.bytes = bytes;
-            freed_arena = bytes < before;
+            freed_arena = after < before;
         }
         node.row = false;
         let action = self
@@ -3678,14 +4187,6 @@ impl Store {
                     return;
                 }
             }
-        }
-        for key in pages.iter().rev().skip(1).rev() {
-            self.clock += 1;
-            self.namespaces
-                .get_mut(&id)
-                .unwrap()
-                .tree
-                .access_at(key, self.clock);
         }
         if let Some(key) = pages.last() {
             self.reused(id, *key);
@@ -3785,14 +4286,26 @@ impl Store {
             let first_page = node.parent.map_or(0, |parent| {
                 parent.consumed_tokens / namespace.descriptor.page_tokens
             }) as u32;
-            grants.extend(record_grants(
-                &header,
-                first_page,
-                skip,
-                index + 1 == request.keys.len(),
-                DEFAULT_MAX_WINDOW,
-                index as u32,
-            ));
+            let include_row = index + 1 == request.keys.len();
+            if let Some(memory) = &node.location.memory {
+                grants.extend(record_grants_for_memory(
+                    &header,
+                    first_page,
+                    skip,
+                    include_row,
+                    index as u32,
+                    memory,
+                ));
+            } else {
+                grants.extend(record_grants(
+                    &header,
+                    first_page,
+                    skip,
+                    include_row,
+                    DEFAULT_MAX_WINDOW,
+                    index as u32,
+                ));
+            }
             records.push(GetRecord {
                 memory: node.location.memory.clone(),
                 file: node
@@ -3850,7 +4363,7 @@ impl Store {
                 )
             };
             if let Some(memory) = memory {
-                let meta = memory.bytes()[..header.page_segment as usize].to_vec();
+                let meta = memory.meta()[..header.page_segment as usize].to_vec();
                 if let Some((get, _)) = get_mut(&mut self.sessions, connection, transfer) {
                     get.records[index].meta = Some(meta);
                     get.next_meta_read += 1;
@@ -4332,13 +4845,16 @@ impl Store {
                 .as_ref()
                 .is_err_and(|error| error.no_space())
                 && !matches!(job, Job::GetRead { .. })
-                && let Some((id, key)) =
-                    self.oldest(|_, node| node.location.durable && node.children() == 0)
             {
-                let removed = self.evict_accounted(id, key);
-                self.metrics.evictions += removed;
-                if removed > 0 {
-                    write_or_compact_done = true;
+                let attached = self.attached_namespaces();
+                if let Some((id, key)) = self.oldest_for_eviction(&attached, |_, node| {
+                    node.location.durable && node.children() == 0
+                }) {
+                    let removed = self.evict_accounted(id, key);
+                    self.metrics.evictions += removed;
+                    if removed > 0 {
+                        write_or_compact_done = true;
+                    }
                 }
             }
             self.metrics.nvme_seconds += completion.elapsed.as_secs_f64();
@@ -4898,13 +5414,17 @@ impl Store {
         };
         let length = node.location.header.length(node.row);
         let path = namespace.path(key).unwrap();
-        let task = DiskJob::write_record(
-            JobId(job),
-            temporary.path.clone(),
-            0,
-            &memory.bytes()[..length as usize],
-            Some((path, length)),
-        );
+        let spans = memory.disk_spans(length);
+        // SAFETY: `memory` is stored in `self.jobs[job]` (`_memory`) until the disk
+        // worker delivers the completion reply for `JobId(job)`, keeping every span alive.
+        let task = unsafe {
+            DiskJob::write_record_spans(
+                JobId(job),
+                temporary.path.clone(),
+                spans,
+                Some((path, length)),
+            )
+        };
         if writer.submit(task).is_err() {
             return;
         }
@@ -5143,10 +5663,9 @@ impl Store {
                     .node(key)
                     .filter(|n| n.row && !self.has_dead_ancestor(id, *key))
                 {
-                    let interior_endpoint = node.location.header.capture_role()
-                        == CaptureRole::Endpoint
-                        && node.parent.is_some()
-                        && node.children() == 1;
+                    let interior_endpoint = node.parent.is_some()
+                        && node.children() == 1
+                        && node.location.header.capture_role() == CaptureRole::Endpoint;
                     targets[usize::from(interior_endpoint)].push_back((id, *key));
                 }
             }
@@ -5685,6 +6204,104 @@ fn region_wire(region: Region) -> i32 {
         Region::Arena => proto::Region::Arena as i32,
         Region::Staging => proto::Region::Staging as i32,
     }
+}
+
+fn arena_chunk_lengths(grants: &[PlannedGrant]) -> Option<Vec<usize>> {
+    let split_sum = chunk_capacity_sum(grants)?;
+    if grants.len() > 1 {
+        let total_len = grants
+            .iter()
+            .try_fold(0usize, |acc, g| acc.checked_add(usize::try_from(g.length).ok()?))?;
+        if let Some(single_cap) = total_len.max(4096).checked_next_power_of_two()
+            && single_cap < split_sum
+        {
+            return Some(vec![total_len]);
+        }
+    }
+    grants
+        .iter()
+        .map(|g| usize::try_from(g.length).ok())
+        .collect()
+}
+
+fn chunk_capacity_sum(grants: &[PlannedGrant]) -> Option<usize> {
+    let mut total = 0usize;
+    for grant in grants {
+        let len = usize::try_from(grant.length).ok()?;
+        let cap = len.max(4096).checked_next_power_of_two()?;
+        total = total.checked_add(cap)?;
+    }
+    Some(total)
+}
+
+fn record_grants_for_memory(
+    header: &Header,
+    first_page: u32,
+    skip: u32,
+    include_row: bool,
+    record: u32,
+    memory: &RecordMemory,
+) -> Vec<PlannedGrant> {
+    let mut grants = Vec::with_capacity(memory.chunks().len());
+    for chunk in memory.chunks() {
+        let p_start = skip.max(chunk.first_page);
+        let p_end = chunk.first_page.saturating_add(chunk.pages);
+        let want_pages = p_end.saturating_sub(p_start);
+        let want_row = chunk.row && include_row;
+        if want_pages == 0 && !want_row {
+            continue;
+        }
+        if let Some(packed) = &header.packed {
+            if want_pages > 0 {
+                let record_offset = header.page_segment + packed.page_offset(p_start as usize);
+                let record_end = header.page_segment + packed.page_offset(p_end as usize);
+                grants.push(PlannedGrant {
+                    record,
+                    record_offset,
+                    length: record_end - record_offset,
+                    pages: want_pages,
+                    row: false,
+                    page_first: u64::from(first_page) + u64::from(p_start),
+                });
+            } else {
+                grants.push(PlannedGrant {
+                    record,
+                    record_offset: chunk.record_offset,
+                    length: chunk.length as u64,
+                    pages: 0,
+                    row: true,
+                    page_first: 0,
+                });
+            }
+        } else if want_pages > 0 {
+            let record_offset =
+                header.page_segment + u64::from(p_start) * header.page_record_bytes();
+            let length = u64::from(want_pages) * header.page_record_bytes()
+                + if want_row {
+                    header.row_record_bytes()
+                } else {
+                    0
+                };
+            grants.push(PlannedGrant {
+                record,
+                record_offset,
+                length,
+                pages: want_pages,
+                row: want_row,
+                page_first: u64::from(first_page) + u64::from(p_start),
+            });
+        } else {
+            grants.push(PlannedGrant {
+                record,
+                record_offset: header.row_segment,
+                length: header.row_record_bytes(),
+                pages: 0,
+                row: true,
+                page_first: 0,
+            });
+        }
+    }
+    grants
 }
 
 fn record_grants(
@@ -6247,18 +6864,19 @@ mod tests {
             ("trailing-window-tight", 4096, Some(1400 * K), 8 * M, vec![4000], 1000, vec![], 0, 192, Some(Oversize)),
             ("trailing-window-fit", 4096, Some(2 * M), 8 * M, vec![4000], 1000, vec![], 0, 192, None),
             ("oversized-page", 16 * M, Some(64 * M), 8 * M, vec![16 * M], 1000, vec![], 0, 1, Some(Oversize)),
-            ("retained-parent", 32 * K, None, 8 * M, vec![4000], 1000, vec![2], 0, 6, Some(Budget)),
+            ("retained-parent", 32 * K, None, 8 * M, vec![4000], 1000, vec![2], 0, 8, Some(Budget)),
             ("exact-arena", 16 * M, None, 8 * M, vec![65_539, 4100], 1_000_003, vec![], 0, 140, None),
             ("over-arena", 16 * M, None, 8 * M, vec![65_539, 4100], 1_000_003, vec![], 0, 220, Some(Oversize)),
-            ("rounded-over-arena", 12 * M, None, 8 * M, vec![4000], 1000, vec![], 0, 2048, Some(Oversize)),
+            ("rounded-over-arena", 12 * M, None, 8 * M, vec![4000], 1000, vec![], 0, 3072, Some(Oversize)),
+            ("chunked-fits-non-pow2-arena", 12 * M, None, 8 * M, vec![4000], 1000, vec![], 0, 2048, None),
             ("rounded-within-arena", 12 * M, None, 8 * M, vec![4000], 1000, vec![], 0, 1024, None),
             ("staging-hold-tight", M, Some(64 * M), 8 * M, vec![4000], 8 * M, vec![], 0, 1, Some(Oversize)),
             ("staging-hold-fit", M, Some(64 * M), 16 * M, vec![4000], 8 * M, vec![], 0, 1, None),
             ("temporary-pressure", 48 * K, None, 8 * M, vec![4000], 1000, vec![1], 32 * K, 6, Some(Budget)),
             ("pressure-released", 48 * K, None, 8 * M, vec![4000], 1000, vec![1], 0, 6, None),
-            ("rounded-charge-tight", 2 * M, Some(1_500_000), 8 * M, vec![4000], 1000, vec![], 0, 300, Some(Oversize)),
-            ("rounded-charge-fit", 2 * M, Some(2_300_000), 8 * M, vec![4000], 1000, vec![], 0, 300, None),
-            ("retained-chain", 64 * K, None, 8 * M, vec![4000], 1000, vec![5, 10], 0, 14, Some(Budget)),
+            ("rounded-charge-tight", 2 * M, Some(1_250_000), 8 * M, vec![4000], 1000, vec![], 0, 300, Some(Oversize)),
+            ("rounded-charge-fit", 2 * M, Some(1_500_000), 8 * M, vec![4000], 1000, vec![], 0, 300, None),
+            ("retained-chain", 64 * K, None, 8 * M, vec![4000], 1000, vec![5, 10], 0, 16, Some(Budget)),
             ("parent-disk-charge", 64 * K, Some(56 * K), 8 * M, vec![4000], 1000, vec![5], 0, 10, Some(Budget)),
             ("four-open-children", 8 * M, Some(24 * M), 8 * M, vec![4000], 4096 * 1023, vec![1], 0, 2, None),
         ];
@@ -6539,6 +7157,7 @@ mod tests {
                 memory: None,
                 disk: Some(prior_disk),
                 durable: true,
+                promoted: true,
                 invalidated: false,
                 writing: false,
                 job: None,
@@ -6691,10 +7310,13 @@ mod tests {
                 true,
                 true,
                 Location {
-                    header,
-                    memory: Some(Arc::new(extent)),
+                    header: header.clone(),
+                    memory: Some(Arc::new(RecordMemory::from_payload_extent(
+                        &header, extent, true,
+                    ))),
                     disk: None,
                     durable: false,
+                    promoted: true,
                     invalidated: false,
                     writing: false,
                     job: None,
@@ -6704,6 +7326,11 @@ mod tests {
                 },
             )
             .unwrap();
+        let ns = store.namespaces.get_mut(&id).unwrap();
+        ns.resident.insert(key);
+        if ns.disk.is_some() {
+            ns.undurable.insert(key);
+        }
     }
 
     /// A Get of records that are all on disk: the metadata reads it submits, then, once the
@@ -7555,6 +8182,7 @@ mod tests {
                     memory: None,
                     disk: None,
                     durable: false,
+                    promoted: true,
                     invalidated: false,
                     writing: false,
                     job: None,
@@ -7583,6 +8211,7 @@ mod tests {
                 memory: None,
                 disk: if on_disk { extent() } else { None },
                 durable: false,
+                promoted: true,
                 invalidated: false,
                 writing: false,
                 job: None,
@@ -8339,12 +8968,14 @@ mod tests {
             digest: [6; 16],
         };
         let header = crate::record::new_header(&value, key, None, [0; 16], 1).unwrap();
-        let extent = Arc::new(
+        let extent = Arc::new(RecordMemory::from_record_extent(
+            &header,
             store
                 .memory
                 .allocate(header.length_with_row() as usize)
                 .unwrap(),
-        );
+            true,
+        ));
         let bytes = record_charge(&header, true);
         store
             .namespaces
@@ -8363,6 +8994,7 @@ mod tests {
                     memory: Some(extent),
                     disk: None,
                     durable: false,
+                    promoted: true,
                     invalidated: false,
                     writing: false,
                     job: None,
@@ -8412,6 +9044,7 @@ mod tests {
                 memory: None,
                 disk: Some(Arc::new(DiskExtent::new(base.join(format!("old-{}", key.digest[0]))))),
                 durable: false,
+                promoted: true,
                 invalidated: false,
                 writing: false,
                 job: None,
@@ -8450,9 +9083,10 @@ mod tests {
         );
         store.dispatch();
         let header = put_of(&mut store).header.clone();
-        put_of(&mut store).memory = Some(Arc::new(
-            store.memory.allocate(header.length_with_row() as usize).unwrap(),
-        ));
+        let raw_ext = store.memory.allocate(header.length_with_row() as usize).unwrap();
+        put_of(&mut store).memory = Some(Arc::new(RecordMemory::from_record_extent(
+            &header, raw_ext, true,
+        )));
         store.publish_put(1, 1, None);
         let namespace = &store.namespaces[&id];
         assert!(!namespace.tree[&parent].location.durable);
@@ -8634,12 +9268,14 @@ mod tests {
             digest: [12; 16],
         };
         let header = crate::record::new_header(&value, key, None, [0; 16], 1).unwrap();
-        let extent = Arc::new(
+        let extent = Arc::new(RecordMemory::from_record_extent(
+            &header,
             store
                 .memory
                 .allocate(header.length_with_row() as usize)
                 .unwrap(),
-        );
+            true,
+        ));
         let bytes = record_charge(&header, true);
         store
             .namespaces
@@ -8658,6 +9294,7 @@ mod tests {
                     memory: Some(extent),
                     disk: None,
                     durable: false,
+                    promoted: true,
                     invalidated: false,
                     writing: false,
                     job: None,
@@ -8859,7 +9496,11 @@ mod tests {
         let root_header = crate::record::new_header(&value, root_key, None, [0; 16], 1).unwrap();
         let child_header = crate::record::new_header(&value, child_key, Some(root_key), [0; 16], 1).unwrap();
         for header in [&root_header, &child_header] {
-            let extent = Arc::new(store.memory.allocate(4096).unwrap());
+            let extent = Arc::new(RecordMemory::from_payload_extent(
+                header,
+                store.memory.allocate(4096).unwrap(),
+                true,
+            ));
             let bytes = record_charge(header, true);
             store.charged += bytes;
             store
@@ -8879,6 +9520,7 @@ mod tests {
                         memory: Some(extent),
                         disk: None,
                         durable: false,
+                        promoted: true,
                         invalidated: false,
                         writing: false,
                         job: None,
@@ -8938,13 +9580,13 @@ mod tests {
                 ancestor_keys: Vec::new(),
                 namespace: id,
                 key: Key {
-                    consumed_tokens: 384,
+                    consumed_tokens: 576,
                     digest: [4; 16],
                 },
                 published_parent: Some(l),
                 bucket: [0; 16],
-                chain_pages: 6,
-                published_tail_pages: 2,
+                chain_pages: 9,
+                published_tail_pages: 5,
                 capture_role: CaptureRole::Legacy,
                 child_paths: 0,
                 descendant_row: false,
@@ -8962,7 +9604,7 @@ mod tests {
         assert!(!put.streaming);
         assert!(put.memory.is_some());
         assert_eq!(put.header.parent, None);
-        assert_eq!(put.header.tail_pages, 6);
+        assert_eq!(put.header.tail_pages, 9);
         let tree = &store.namespaces[&id].tree;
         assert!(tree.node(&r).is_none());
         assert!(tree.node(&c).is_none());
@@ -9586,6 +10228,9 @@ mod tests {
             .tree
             .pin(&tip)
             .unwrap();
+        for pages in 1u64..=4 {
+            store.release_arena(id, page_key(pages));
+        }
         store.config.nvme = store.charge_total();
         assert!(!store.make_room_evict(1));
         assert!(store.jobs.is_empty());
@@ -9601,7 +10246,7 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(store.make_room_evict(1));
-        for pages in 1..=5 {
+        for pages in 1u64..=5 {
             let node = &store.namespaces[&id].tree[&page_key(pages)];
             let row = pages != 4;
             assert_eq!(node.row, row);
@@ -9822,7 +10467,7 @@ mod tests {
             1,
             third,
         );
-        // The allocation needs a contiguous extent, so admission waits for write-back.
+        // The single-window chunk needs a contiguous buddy block, so admission waits for write-back.
         let (events, _receiver) = tokio::sync::mpsc::channel(4);
         store.submit_put(
             1,
@@ -9831,7 +10476,7 @@ mod tests {
                 ancestor_keys: Vec::new(),
                 namespace: id,
                 key: Key {
-                    consumed_tokens: 192,
+                    consumed_tokens: 320,
                     digest: [3; 16],
                 },
                 published_parent: Some(Key {
@@ -9839,8 +10484,8 @@ mod tests {
                     digest: [1; 16],
                 }),
                 bucket: [0; 16],
-                chain_pages: 3,
-                published_tail_pages: 2,
+                chain_pages: 5,
+                published_tail_pages: 4,
                 capture_role: CaptureRole::Legacy,
                 child_paths: 0,
                 descendant_row: false,
@@ -10821,12 +11466,46 @@ mod tests {
         rx
     }
 
-    fn test_location(header: Header, memory: Option<Arc<Extent>>, bytes: u64) -> Location {
+    impl Store {
+        /// Test helper for single-extent allocation with buddy-coalescing eviction.
+        fn memory_room_excluding(
+            &mut self,
+            bytes: usize,
+            require_durable: bool,
+            excluded: &[Key],
+        ) -> Option<Extent> {
+            let needed = bytes.max(4096).checked_next_power_of_two()?;
+            if needed > self.memory.capacity() {
+                return None;
+            }
+            if !self.memory.can_allocate(bytes) {
+                let plan = self.collect_arena_victims(require_durable, excluded);
+                let Some(chosen) = self
+                    .memory
+                    .plan_evictions(&[bytes], &plan.ranges, &plan.spans)
+                else {
+                    if require_durable {
+                        self.start_dirty_writebacks_excluding(excluded);
+                    }
+                    return None;
+                };
+                self.evict_planned_victims(&plan, &chosen, excluded);
+            }
+            let extent = self.memory.allocate(bytes);
+            if extent.is_none() && require_durable {
+                self.start_dirty_writebacks_excluding(excluded);
+            }
+            extent
+        }
+    }
+
+    fn test_location(header: Header, memory: Option<Arc<RecordMemory>>, bytes: u64) -> Location {
         Location {
             header,
             memory,
             disk: None,
             durable: false,
+            promoted: true,
             invalidated: false,
             writing: false,
             job: None,
@@ -10930,7 +11609,7 @@ mod tests {
     }
 
     struct BlockedWaitersFixture {
-        held_k1: Option<Arc<Extent>>,
+        held_k1: Option<Arc<RecordMemory>>,
         held: Option<Extent>,
         release: std::sync::mpsc::SyncSender<()>,
         store: RootTestStore,
@@ -11473,7 +12152,11 @@ mod tests {
                 1,
                 true,
                 true,
-                test_location(header.clone(), Some(Arc::new(extent)), charge),
+                test_location(
+                    header.clone(),
+                    Some(Arc::new(RecordMemory::from_record_extent(&header, extent, true))),
+                    charge,
+                ),
             )
             .unwrap();
         store.refresh_durability(id, Some(key));
@@ -11578,16 +12261,16 @@ mod tests {
     fn large_blocked_writeback_waiter_does_not_starve_smaller_queued_waiter() {
         let mut fx = setup_blocked_waiters_fixture("wb-no-hol", 4);
 
-        // Park a large (2 * extent) waiter at the FIFO head while `k2` is gated in writeback.
+        // Park a large (2 * extent = 32 KiB payload) waiter at the FIFO head while `k2` is gated in writeback.
         let k_large = Key {
             digest: [7; 16],
-            ..page_key(3)
+            ..page_key(5)
         };
         let mut large_rx = submit_and_dispatch(
             &mut fx.store,
             1,
             1,
-            root_put_request(fx.id, k_large, 3, CaptureRole::Endpoint),
+            root_put_request(fx.id, k_large, 5, CaptureRole::Endpoint),
         );
         fx.entered.recv_timeout(Duration::from_secs(5)).unwrap();
 
@@ -11828,13 +12511,12 @@ mod tests {
         store.hello(1, std::process::id(), None, value.clone()).unwrap();
         let id = store.sessions[&1].namespace;
 
-        // `k1` is a 2-page page-only record (16 KiB) that fits in RAM; its row-carrying
-        // replacement is 20 KiB (32 KiB buddy class > 16 KiB arena), so it streams to disk.
-        let k1 = page_key(2);
-        let h1 = crate::record::new_header(&value, k1, None, [0; 16], 2).unwrap();
+        // `k1` is a 4-page page-only record (16 KiB payload) that fits in the 16 KiB arena;
+        // its row-carrying replacement has 20 KiB payload (32 KiB chunk > 16 KiB arena), so it streams.
+        let k1 = page_key(4);
+        let h1 = crate::record::new_header(&value, k1, None, [0; 16], 4).unwrap();
         let bytes1 = h1.length(false);
-        assert_eq!(bytes1, 16 << 10);
-        let e1 = store.memory.allocate(bytes1 as usize).unwrap();
+        let e1 = store.memory.allocate(16 << 10).unwrap();
         store.charged += bytes1;
         store
             .namespaces
@@ -11845,10 +12527,14 @@ mod tests {
                 k1,
                 None,
                 [0; 16],
-                2,
+                4,
                 false,
                 true,
-                test_location(h1, Some(Arc::new(e1)), bytes1),
+                test_location(
+                    h1.clone(),
+                    Some(Arc::new(RecordMemory::from_payload_extent(&h1, e1, false))),
+                    bytes1,
+                ),
             )
             .unwrap();
         store.refresh_durability(id, Some(k1));
@@ -11857,10 +12543,10 @@ mod tests {
         assert!(store.namespaces[&id].tree[&k1].location.durable);
         assert!(store.namespaces[&id].tree[&k1].location.memory.is_some());
 
-        // Stream a durable child `k2` (2 tail pages + row = 20 KiB -> streamed) under `k1`.
-        let k2 = page_key(4);
+        // Stream a durable child `k2` (4 tail pages + row = 20 KiB payload -> streamed) under `k1`.
+        let k2 = page_key(8);
         assert!(matches!(
-            run_streamed_put(&mut store, 1, 1, child_put_request(id, k2, k1, 4, 2), 0x44),
+            run_streamed_put(&mut store, 1, 1, child_put_request(id, k2, k1, 8, 4), 0x44),
             PutAnswer::Stored { .. }
         ));
         assert!(store.namespaces[&id].tree[&k2].location.durable);
@@ -11873,7 +12559,7 @@ mod tests {
             &mut store,
             1,
             2,
-            root_put_request(id, k1, 2, CaptureRole::Message),
+            root_put_request(id, k1, 4, CaptureRole::Message),
             0x55,
         );
         assert!(matches!(
@@ -11902,7 +12588,7 @@ mod tests {
                         namespace: id,
                         keys: vec![k1, k2],
                         skip_pages: 0,
-                        expected_pages: 4,
+                        expected_pages: 8,
                         row: true,
                     },
                 )
@@ -11964,13 +12650,13 @@ mod tests {
             digest[0] = i as u8;
             let key = Key {
                 digest,
-                ..page_key(3)
+                ..page_key(5)
             };
             large_rxs.push(submit_and_dispatch(
                 &mut fx.store,
                 1,
                 (i + 1) as u64,
-                root_put_request(fx.id, key, 3, CaptureRole::Endpoint),
+                root_put_request(fx.id, key, 5, CaptureRole::Endpoint),
             ));
             if i == 0 {
                 fx.entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -12065,7 +12751,7 @@ mod tests {
         );
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(store.writeback_waiters.len(), 1);
-        assert!(store.writeback_waiters.front().unwrap().arena_bytes.is_none());
+        assert!(store.writeback_waiters.front().unwrap().arena_chunks.is_none());
 
         // Unpin the disk-only durable leaf `k1` while `k2`'s writeback is still gated.
         // There are no clean RAM extents and `charge_total == nvme`, yet real admission can
@@ -12077,7 +12763,7 @@ mod tests {
             .tree
             .unpin(&k1)
             .unwrap();
-        assert!(store.clean_arena_victims().is_empty());
+        assert_eq!(store.evictable_arena_bytes(&[]), 0);
         assert_eq!(store.charge_total(), store.config.nvme);
 
         store
@@ -12132,13 +12818,14 @@ mod tests {
         e2.bytes_mut()[..4096].copy_from_slice(&h2.encode().unwrap());
         insert_memory_node(&mut store, id, &value, k2, Some(k1), 1, e2);
         let b_reader_hold = WindowHold::with_release(
-            Arc::clone(
-                store.namespaces[&id].tree[&k2]
-                    .location
-                    .memory
-                    .as_ref()
-                    .unwrap(),
-            ),
+            store.namespaces[&id].tree[&k2]
+                .location
+                .memory
+                .as_ref()
+                .unwrap()
+                .slice_for(h2.page_segment, 4096)
+                .unwrap()
+                .0,
             store.window_release_signal(),
         );
 
@@ -12222,13 +12909,14 @@ mod tests {
         e2.bytes_mut()[..4096].copy_from_slice(&h2.encode().unwrap());
         insert_memory_node(&mut store, id, &value, k2, Some(k1), 1, e2);
         let reader_hold = WindowHold::with_release(
-            Arc::clone(
-                store.namespaces[&id].tree[&k2]
-                    .location
-                    .memory
-                    .as_ref()
-                    .unwrap(),
-            ),
+            store.namespaces[&id].tree[&k2]
+                .location
+                .memory
+                .as_ref()
+                .unwrap()
+                .slice_for(h2.page_segment, 4096)
+                .unwrap()
+                .0,
             store.window_release_signal(),
         );
 
@@ -12240,7 +12928,11 @@ mod tests {
         let mut e1_new = store.memory.allocate(extent).unwrap();
         e1_new.bytes_mut()[..4096].copy_from_slice(&h1.encode().unwrap());
         let bytes1 = record_charge(&h1, true);
-        let new_loc = test_location(h1, Some(Arc::new(e1_new)), bytes1);
+        let new_loc = test_location(
+            h1.clone(),
+            Some(Arc::new(RecordMemory::from_record_extent(&h1, e1_new, true))),
+            bytes1,
+        );
         store
             .namespaces
             .get_mut(&id)
@@ -12265,18 +12957,18 @@ mod tests {
     fn expiry_preserves_cursor_and_failed_budget_retry_continues_scan() {
         let mut fx = setup_blocked_waiters_fixture("wb-cursor-expiry-and-budget", 16);
 
-        // Park 32 large waiters (2*extent) + 1 small waiter (#33, 1*extent) behind gated `k2` writeback.
+        // Park 32 large waiters (2*extent = 32 KiB payload) + 1 small waiter (#33, 1*extent) behind gated `k2` writeback.
         let mut large_rxs = Vec::with_capacity(WRITEBACK_WAKE_SCAN);
         for i in 0..WRITEBACK_WAKE_SCAN {
             let key = Key {
                 digest: [10 + i as u8; 16],
-                ..page_key(3)
+                ..page_key(5)
             };
             large_rxs.push(submit_and_dispatch(
                 &mut fx.store,
                 1,
                 (i + 1) as u64,
-                root_put_request(fx.id, key, 3, CaptureRole::Endpoint),
+                root_put_request(fx.id, key, 5, CaptureRole::Endpoint),
             ));
         }
         fx.entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -12338,7 +13030,8 @@ mod tests {
         let (b2_tx, _b2_rx) = tokio::sync::mpsc::channel(4);
         let (blk_tx, _blk_rx) = tokio::sync::mpsc::channel(4);
         let id = fx.id;
-        let make_waiter = |conn: u64, transfer: u64, digest: u8, pages: u32, events, arena_bytes| {
+        let make_waiter =
+            |conn: u64, transfer: u64, digest: u8, pages: u32, events, arena_bytes: Option<usize>| {
             WritebackWaiter {
                 pending: PendingPut {
                     connection: conn,
@@ -12357,7 +13050,7 @@ mod tests {
                     inflight_since: None,
                     longest_inflight_wait: Duration::ZERO,
                 },
-                arena_bytes,
+                arena_chunks: arena_bytes.map(|b| vec![b]),
                 last_wake_epoch: 0,
             }
         };
@@ -12366,13 +13059,13 @@ mod tests {
             .push_back(make_waiter(2, 902, 202, 1, sm_tx, Some(fx.extent)));
         fx.store
             .writeback_waiters
-            .push_back(make_waiter(1, 901, 201, 3, b1_tx, None));
+            .push_back(make_waiter(1, 901, 201, 5, b1_tx, None));
         fx.store
             .writeback_waiters
-            .push_back(make_waiter(1, 903, 203, 3, b2_tx, None));
+            .push_back(make_waiter(1, 903, 203, 5, b2_tx, None));
         fx.store
             .writeback_waiters
-            .push_back(make_waiter(1, 904, 204, 3, blk_tx, Some(fx.extent * 4)));
+            .push_back(make_waiter(1, 904, 204, 5, blk_tx, Some(fx.extent * 4)));
         fx.store.handle(StoreCommand::WindowReleased);
         // Drain the single wake pass: budget1 & budget2 fail admission and re-park with the
         // current epoch, blocked fails precheck, re-parked entries are skipped, and cursor wraps
@@ -12817,5 +13510,484 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&shm_dir);
         let _ = fs::remove_file(&shm_lock);
+    }
+
+    #[test]
+    fn chunked_record_multi_window_get_skip_and_writeback_roundtrip() {
+        // 128 pages (2 full 64-page windows + row) stored in non-contiguous arena chunks.
+        let mut store = RootTestStore::new("chunked-multi-win", 2 << 20);
+        let value = descriptor();
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+        let key = page_key(128);
+        let mut rx = submit_and_dispatch(
+            &mut store,
+            1,
+            1,
+            root_put_request(id, key, 128, CaptureRole::Endpoint),
+        );
+        store.flush_outboxes();
+        let PutAnswer::Accept(_) = rx.try_recv().unwrap().unwrap() else {
+            panic!("expected PutAnswer::Accept");
+        };
+        let chunk_count = put_of(&mut store).memory.as_ref().unwrap().chunks().len();
+        assert!(
+            chunk_count >= 2,
+            "128-page record must allocate multiple independent chunks, got {chunk_count}"
+        );
+        let mut page_sums = vec![0u64; 128];
+        let mut row_sum = 0u64;
+        let grants = put_of(&mut store).grants.clone();
+        for (idx, grant) in grants.iter().enumerate() {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            store.handle(StoreCommand::RequestWindow {
+                connection: 1,
+                transfer: 1,
+                reply,
+            });
+            let _ = answer.blocking_recv();
+            store.pump();
+            let PutAnswer::Grant(w) = rx.try_recv().unwrap().unwrap() else {
+                panic!("expected PutAnswer::Grant for window {idx}");
+            };
+            let (ext, within) = put_of(&mut store)
+                .memory
+                .as_ref()
+                .unwrap()
+                .slice_for(grant.record_offset, grant.length as usize)
+                .unwrap();
+            let base_off = ext.offset() + within;
+            let mut sums = Vec::with_capacity(grant.pages as usize);
+            let page_len = 4096usize;
+            for p in 0..grant.pages as usize {
+                let global_p = grant.page_first as usize + p;
+                let fill = (global_p as u8).wrapping_add(1);
+                let buf = vec![fill; page_len];
+                store.memory.write_window(base_off + p * page_len, &buf);
+                let h = flare_selene::shared::record::checksum(&buf);
+                sums.push(h);
+                page_sums[global_p] = h;
+            }
+            let rsum = if grant.row {
+                let off = base_off + grant.pages as usize * page_len;
+                let buf = vec![0xABu8; 4096];
+                store.memory.write_window(off, &buf);
+                let h = flare_selene::shared::record::checksum(&buf);
+                row_sum = h;
+                Some(h)
+            } else {
+                None
+            };
+            store.window_filled(1, 1, w.index, sums, rsum).unwrap();
+        }
+        let mut header = put_of(&mut store).header.clone();
+        header.row_checksum = row_sum;
+        let mut meta = vec![0u8; header.page_segment as usize];
+        meta[..4096].copy_from_slice(&header.encode().unwrap());
+        for (i, sum) in page_sums.iter().enumerate() {
+            meta[4096 + i * 8..4096 + (i + 1) * 8].copy_from_slice(&sum.to_le_bytes());
+        }
+        store.put_commit(1, 1, 0, meta).unwrap();
+        store.pump();
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap(),
+            PutAnswer::Stored { .. }
+        ));
+
+        // Plan a Get that skips 30 pages (mid-chunk!) across multiple chunks.
+        let (records, get_grants) = store
+            .plan_get(
+                id,
+                &GetRequest {
+                    namespace: id,
+                    keys: vec![key],
+                    skip_pages: 30,
+                    expected_pages: 98,
+                    row: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        let mem = records[0].memory.as_ref().unwrap();
+        assert_eq!(get_grants.iter().map(|g| g.pages).sum::<u32>(), 98);
+        assert!(get_grants.last().unwrap().row);
+        for g in &get_grants {
+            let (ext, within) = mem.slice_for(g.record_offset, g.length as usize).unwrap();
+            assert!(within + g.length as usize <= ext.bytes().len());
+        }
+
+        // Write back the multi-chunk record to disk and verify exact file length & contents.
+        store.request_writeback(id, key);
+        finish_jobs(&mut store);
+        assert!(store.namespaces[&id].tree[&key].location.durable);
+        let path = store.namespaces[&id].path(key).unwrap();
+        let disk_bytes = fs::read(&path).unwrap();
+        assert_eq!(disk_bytes.len() as u64, header.length_with_row());
+        assert_eq!(disk_bytes[header.page_segment as usize], 1u8);
+        assert_eq!(
+            disk_bytes[header.page_segment as usize + 127 * 4096],
+            128u8
+        );
+        assert_eq!(disk_bytes[header.row_segment as usize], 0xAB);
+    }
+
+    fn commit_endpoint_put(
+        store: &mut Store,
+        id: NamespaceId,
+        transfer: u64,
+        key: Key,
+        parent: Option<Key>,
+        chain_pages: u32,
+        tail_pages: u32,
+    ) {
+        let mut req = root_put_request(id, key, chain_pages, CaptureRole::Endpoint);
+        req.published_parent = parent;
+        req.published_tail_pages = tail_pages;
+        let mut rx = submit_and_dispatch(store, 1, transfer, req);
+        store.flush_outboxes();
+        let PutAnswer::Accept(_) = rx.try_recv().unwrap().unwrap() else {
+            panic!("expected accept");
+        };
+        fn put_for(store: &mut Store, transfer: u64) -> &mut Put {
+            let open = store
+                .sessions
+                .get_mut(&1)
+                .unwrap()
+                .ops
+                .get_mut(&transfer)
+                .unwrap();
+            let Operation::Put(put) = &mut open.operation else {
+                panic!("expected Put");
+            };
+            put
+        }
+        let header = put_for(store, transfer).header.clone();
+        let grants = put_for(store, transfer).grants.clone();
+        let mut page_sums = vec![0u64; header.tail_pages as usize];
+        let mut row_sum = 0u64;
+        for grant in &grants {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            store.handle(StoreCommand::RequestWindow {
+                connection: 1,
+                transfer,
+                reply,
+            });
+            let _ = answer.blocking_recv();
+            store.pump();
+            let PutAnswer::Grant(w) = rx.try_recv().unwrap().unwrap() else {
+                panic!("expected grant");
+            };
+            let (ext, within) = put_for(store, transfer)
+                .memory
+                .as_ref()
+                .unwrap()
+                .slice_for(grant.record_offset, grant.length as usize)
+                .unwrap();
+            let first_page = put_for(store, transfer).first_page as u64;
+            let mut sums = Vec::new();
+            for p in 0..grant.pages as usize {
+                let s = &ext.bytes()[within + p * 4096..within + (p + 1) * 4096];
+                let h = flare_selene::shared::record::checksum(s);
+                sums.push(h);
+                page_sums[(grant.page_first - first_page) as usize + p] = h;
+            }
+            let rsum = if grant.row {
+                let off = within + grant.pages as usize * 4096;
+                let h = flare_selene::shared::record::checksum(&ext.bytes()[off..off + 4096]);
+                row_sum = h;
+                Some(h)
+            } else {
+                None
+            };
+            store.window_filled(1, transfer, w.index, sums, rsum).unwrap();
+        }
+        let mut hdr = header;
+        hdr.row_checksum = row_sum;
+        let mut meta = vec![0u8; hdr.page_segment as usize];
+        meta[..4096].copy_from_slice(&hdr.encode().unwrap());
+        for (i, sum) in page_sums.iter().enumerate() {
+            meta[4096 + i * 8..4096 + (i + 1) * 8].copy_from_slice(&sum.to_le_bytes());
+        }
+        store.put_commit(1, transfer, 0, meta).unwrap();
+        store.pump();
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap(),
+            PutAnswer::Stored { .. }
+        ));
+    }
+
+    #[test]
+    fn ephemeral_one_shot_leaves_evict_in_ram_while_multi_turn_and_get_hits_promote() {
+        let mut store = RootTestStore::new("ephem-vs-promote", 256 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // Depth 0 root S -> unpromoted until child extension or a Get hit proves reuse.
+        let s = page_key(1);
+        commit_endpoint_put(&mut store, id, 1, s, None, 1, 1);
+        assert!(!store.namespaces[&id].tree[&s].location.promoted);
+
+        // Extending S with child B1 promotes ancestor S; leaf B1 stays unpromoted until
+        // extended by T2 or recalled via Get.
+        let b1 = Key {
+            consumed_tokens: 128,
+            digest: [0xB1; 16],
+        };
+        commit_endpoint_put(&mut store, id, 2, b1, Some(s), 2, 1);
+        assert!(store.namespaces[&id].tree[&s].location.promoted);
+        assert!(!store.namespaces[&id].tree[&b1].location.promoted);
+
+        let t2 = Key {
+            consumed_tokens: 192,
+            digest: [0xB2; 16],
+        };
+        commit_endpoint_put(&mut store, id, 3, t2, Some(b1), 3, 1);
+        assert!(store.namespaces[&id].tree[&b1].location.promoted);
+        assert!(!store.namespaces[&id].tree[&t2].location.promoted);
+
+        // A real Get hit on T2 promotes leaf T2 as well.
+        let (get_tx, _get_rx) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            1,
+            4,
+            GetRequest {
+                namespace: id,
+                keys: vec![s, b1, t2],
+                skip_pages: 0,
+                expected_pages: 3,
+                row: true,
+            },
+            get_tx,
+        );
+        store.dispatch();
+        assert!(store.namespaces[&id].tree[&s].location.promoted);
+        assert!(store.namespaces[&id].tree[&b1].location.promoted);
+        assert!(store.namespaces[&id].tree[&t2].location.promoted);
+    }
+
+    #[test]
+    fn nvme_budget_saturation_with_dirty_children_kicks_writeback_instead_of_wedging() {
+        let mut store = RootTestStore::new("nvme-wedge-fix", 512 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // Durable disk-only parent `p` anchored by dirty promoted child `c` in RAM.
+        let p = page_key(1);
+        let h_p = crate::record::new_header(&value, p, None, [0; 16], 1).unwrap();
+        let ext_sz = record_charge(&h_p, true) as usize;
+        insert_durable_node(&mut store, id, &value, p, ext_sz, None);
+        store.release_arena(id, p);
+
+        let c = page_key(2);
+        let e_c = store.memory.allocate(ext_sz).unwrap();
+        insert_memory_node(&mut store, id, &value, c, Some(p), 1, e_c);
+        store.refresh_durability(id, None);
+        // Pin `c` NOT pinned, durable=false, promoted=true, and saturate NVMe budget.
+        store.config.nvme = store.charge_total();
+        assert!(!store.make_room_evict(1));
+        assert!(
+            store.namespaces[&id].tree[&c].location.writing,
+            "saturated NVMe budget must kick writeback on dirty child anchoring durable parent"
+        );
+        finish_jobs(&mut store);
+        assert!(store.namespaces[&id].tree[&c].location.durable);
+        assert!(
+            store.make_room_evict(1),
+            "once dirty child finishes writeback, eviction succeeds cleanly"
+        );
+    }
+
+    #[test]
+    fn rootless_ephemeral_eviction_handles_page_only_former_tip_cascade_without_panicking() {
+        let (mut store, shm) = dram_store("rootless-cascade", 32 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // 3-turn Endpoint chain R -> M (former tip pruned to row=false) -> C inside a 32 KiB arena.
+        let r = page_key(1);
+        let m = page_key(2);
+        let c = page_key(3);
+        commit_endpoint_put(&mut store, id, 1, r, None, 1, 1);
+        commit_endpoint_put(&mut store, id, 2, m, Some(r), 2, 1);
+        commit_endpoint_put(&mut store, id, 3, c, Some(m), 3, 1);
+        assert!(!store.namespaces[&id].tree[&m].row, "M should be former-tip pruned");
+
+        // Allocate a fresh 32 KiB root (7 pages + 1 row) that must evict the entire chain
+        // R -> M -> C. Evicting C cascades into page-only M (and R); evict_planned_victims
+        // must skip already-cascade-removed entries without panicking.
+        let fresh = Key {
+            consumed_tokens: 448,
+            digest: [0xEE; 16],
+        };
+        commit_endpoint_put(&mut store, id, 4, fresh, None, 7, 7);
+        assert!(store.namespaces[&id].tree.node(&fresh).is_some());
+        assert!(store.namespaces[&id].tree.node(&c).is_none());
+        assert!(store.namespaces[&id].tree.node(&m).is_none());
+        drop(store);
+        let _ = fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn branching_put_under_page_only_former_tip_parent_preserves_parent_during_eviction() {
+        // Arena of 16 KiB holds P (4 KiB after former-tip row drop) + C1 (8 KiB); under NVMe
+        // pressure, branching Put C2 under page-only P needs 8 KiB and must evict C1 without
+        // cascade-deleting protected parent P.
+        let mut store = RootTestStore::new("branch-preserve-parent", 16 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        let r = page_key(1);
+        let p = page_key(2);
+        let c1 = Key {
+            consumed_tokens: 192,
+            digest: [0xC1; 16],
+        };
+        commit_endpoint_put(&mut store, id, 1, r, None, 1, 1);
+        store.request_writeback(id, r);
+        finish_jobs(&mut store);
+        store.release_arena(id, r);
+        commit_endpoint_put(&mut store, id, 2, p, Some(r), 2, 1);
+        commit_endpoint_put(&mut store, id, 3, c1, Some(p), 3, 1);
+        assert!(!store.namespaces[&id].tree[&p].row, "P must be page-only former tip");
+        assert!(!store.namespaces[&id].tree[&c1].location.promoted);
+        // Put NVMe into pressure (>= 80% reserved) so C1 is eligible for ephemeral RAM eviction.
+        store.config.nvme = store.charge_total();
+
+        let c2 = Key {
+            consumed_tokens: 192,
+            digest: [0xC2; 16],
+        };
+        commit_endpoint_put(&mut store, id, 4, c2, Some(p), 3, 1);
+        assert!(
+            store.namespaces[&id].tree.node(&p).is_some(),
+            "protected parent P must survive"
+        );
+        assert!(
+            store.namespaces[&id].tree.node(&c2).is_some(),
+            "branch child C2 must be stored"
+        );
+        assert!(
+            store.namespaces[&id].tree.node(&c1).is_none(),
+            "unpromoted leaf C1 was evicted"
+        );
+    }
+
+    #[test]
+    fn load_adaptive_nvme_admission_flushes_when_idle_and_sheds_zero_hit_under_pressure() {
+        let mut store = RootTestStore::new("load-adaptive-nvme", 32 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value.clone()).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        // 1. NVMe is < 80% full and writers are idle: unpromoted leaves are NOT shed in RAM;
+        //    collect_arena_victims selects none and start_dirty_writebacks flushes them to NVMe.
+        let k1 = Key {
+            consumed_tokens: 64,
+            digest: [1; 16],
+        };
+        let k2 = Key {
+            consumed_tokens: 64,
+            digest: [2; 16],
+        };
+        commit_endpoint_put(&mut store, id, 1, k1, None, 1, 1);
+        commit_endpoint_put(&mut store, id, 2, k2, None, 1, 1);
+        assert!(!store.nvme_under_pressure());
+        assert!(store.collect_arena_victims(true, &[]).victims.is_empty());
+        store.start_dirty_writebacks();
+        finish_jobs(&mut store);
+        assert!(store.namespaces[&id].tree[&k1].location.durable);
+        assert!(store.namespaces[&id].tree[&k2].location.durable);
+
+        // 2. Under NVMe pressure (>= 80% budget), fresh unpromoted leaves shed directly in RAM.
+        store.release_arena(id, k1);
+        store.release_arena(id, k2);
+        let k3 = Key {
+            consumed_tokens: 64,
+            digest: [3; 16],
+        };
+        commit_endpoint_put(&mut store, id, 3, k3, None, 1, 1);
+        store.config.nvme = store.charge_total();
+        assert!(store.nvme_under_pressure());
+        let plan = store.collect_arena_victims(true, &[]);
+        assert_eq!(plan.victims.len(), 1);
+        assert_eq!(plan.victims[0].key, k3);
+        assert!(plan.victims[0].ephemeral);
+
+        // 3. On NVMe eviction, unpromoted NVMe records evict ahead of promoted NVMe records.
+        let k1_accessed = store.namespaces[&id].tree[&k1].accessed();
+        store
+            .namespaces
+            .get_mut(&id)
+            .unwrap()
+            .tree
+            .node_mut(&k1)
+            .unwrap()
+            .location
+            .promoted = true;
+        store
+            .namespaces
+            .get_mut(&id)
+            .unwrap()
+            .unpromoted
+            .remove(&(k1_accessed, k1));
+        let attached = store.attached_namespaces();
+        let victim = store.oldest_for_eviction(&attached, |_, n| {
+            n.location.durable && n.children() == 0
+        });
+        assert_eq!(victim, Some((id, k2)));
+    }
+
+    #[test]
+    fn make_room_evict_undurable_unpromoted_sibling_does_not_underflow_durable_row_counts() {
+        let mut store = RootTestStore::new("make-room-underflow", 32 << 10);
+        let value = descriptor();
+        store.hello(1, 0, None, value).unwrap();
+        let id = store.sessions[&1].namespace;
+
+        let p = Key {
+            consumed_tokens: 64,
+            digest: [10; 16],
+        };
+        let d = Key {
+            consumed_tokens: 128,
+            digest: [11; 16],
+        };
+        let u = Key {
+            consumed_tokens: 128,
+            digest: [12; 16],
+        };
+
+        // Durable parent P with durable row-bearing child D (two writeback rounds: P then D).
+        commit_endpoint_put(&mut store, id, 1, p, None, 1, 1);
+        commit_endpoint_put(&mut store, id, 2, d, Some(p), 2, 1);
+        store.start_dirty_writebacks();
+        finish_jobs(&mut store);
+        assert!(store.namespaces[&id].tree[&p].location.durable);
+        store.start_dirty_writebacks();
+        finish_jobs(&mut store);
+        assert!(store.namespaces[&id].tree[&d].location.durable);
+        store.release_arena(id, p);
+        store.release_arena(id, d);
+
+        // Add undurable unpromoted row-bearing sibling U under P.
+        commit_endpoint_put(&mut store, id, 3, u, Some(p), 2, 1);
+        assert!(!store.namespaces[&id].tree[&u].location.durable);
+        assert!(!store.namespaces[&id].tree[&u].location.promoted);
+        assert!(store.namespaces[&id].tree[&u].row);
+
+        // Force make_room_evict to evict U first (unpromoted), then D (durable) under P.
+        // Without filtering row_parent on node.location.durable, evicting U decrements
+        // counts[(id, P)] from 1 to 0, and evicting D panics with u32 underflow (or wraps
+        // to u32::MAX in release).
+        let p_bytes = store.namespaces[&id].tree[&p].location.bytes;
+        store.config.nvme = p_bytes;
+        assert!(store.make_room_evict(0));
+        assert!(store.namespaces[&id].tree.node(&u).is_none());
+        assert!(store.namespaces[&id].tree.node(&d).is_none());
+        assert!(store.namespaces[&id].tree.node(&p).is_some());
     }
 }

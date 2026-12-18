@@ -79,8 +79,9 @@ pub(crate) struct State {
     next_claim: u64,
     restores: HashMap<u64, Restore>,
     claims: HashMap<u64, Claim>,
-    /// Restores that wait for one of the manager's claim slots, oldest first.
-    waiting: VecDeque<(PoolFetch, Instant)>,
+    /// Restores that wait for one of the manager's claim slots, oldest first:
+    /// `(fetch, queued_at, deadline)`.
+    waiting: VecDeque<(PoolFetch, Instant, Instant)>,
 }
 
 impl State {
@@ -123,6 +124,8 @@ struct Restore {
     deadline: Instant,
     failure: Option<FetchFailure>,
     bytes: u64,
+    /// Time spent waiting locally for a free claim slot before sending `Claim`.
+    queue_wait: Duration,
     /// A claim refused for temporary capacity, and when to retry (set
     /// by the next tick, which knows the time).
     retry: Option<Option<Instant>>,
@@ -319,12 +322,12 @@ impl Engine {
                     .requester
                     .waiting
                     .back()
-                    .map(|(_, deadline)| *deadline)
+                    .map(|(_, _, deadline)| *deadline)
                     .or_else(|| self.requester.restores.values().map(|r| r.deadline).max())
                     .unwrap_or(now)
                     .max(now);
                 let deadline = ahead + transfer_timeout(RESTORE_DEADLINE, restore.bytes);
-                self.requester.waiting.push_back((fetch, deadline));
+                self.requester.waiting.push_back((fetch, now, deadline));
             }
             Ok(restore) => {
                 self.requester.restores.insert(id, restore);
@@ -359,17 +362,20 @@ impl Engine {
     /// Start the waiting restores that now fit, in order, and give up on those that waited
     /// longer than a restore may take.
     pub(crate) fn admit_waiting(&mut self, now: Instant) {
-        while let Some((_, deadline)) = self.requester.waiting.front() {
+        while let Some((_, _, deadline)) = self.requester.waiting.front() {
             let expired = now >= *deadline;
             if !expired && !self.claim_room() {
                 break;
             }
-            let (fetch, _) = self.requester.waiting.pop_front().expect("front");
+            let (fetch, queued_at, _) = self.requester.waiting.pop_front().expect("front");
             let id = fetch.id;
             let built = if expired {
                 Err(Error::new("the restore waited too long for a claim slot"))
             } else {
-                self.build_restore(now, &fetch)
+                self.build_restore(now, &fetch).map(|mut restore| {
+                    restore.queue_wait = now.saturating_duration_since(queued_at);
+                    restore
+                })
             };
             match built {
                 Ok(restore) => {
@@ -417,6 +423,7 @@ impl Engine {
             deadline: now + transfer_timeout(RESTORE_DEADLINE, bytes),
             failure: None,
             bytes,
+            queue_wait: Duration::ZERO,
             retry: None,
         })
     }
@@ -1285,7 +1292,12 @@ impl Engine {
                             .is_some_and(|t| t.state == wire::ClaimState::Copied as i32)
                 })
         {
-            (Ok(restore.bytes), claim.collective_excluded_wait())
+            (
+                Ok(restore.bytes),
+                restore
+                    .queue_wait
+                    .saturating_add(claim.collective_excluded_wait()),
+            )
         } else {
             return;
         };
@@ -1493,7 +1505,7 @@ impl Engine {
     /// the requester's loss, and each is fenced once its copies drain (the
     /// acknowledgment is owed to the next session).
     pub(crate) fn requester_lost(&mut self) {
-        for (fetch, _) in std::mem::take(&mut self.requester.waiting) {
+        for (fetch, _, _) in std::mem::take(&mut self.requester.waiting) {
             self.event(PoolEvent::Fetched {
                 id: fetch.id,
                 result: Err(FetchFailure {

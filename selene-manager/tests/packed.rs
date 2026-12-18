@@ -221,13 +221,14 @@ async fn put_packed(
 async fn force_eviction(writer: &mut Session) {
     let mut descriptor = support::descriptor();
     descriptor.ranks[0].row_bytes = 4096;
-    // 128 pages (512 KiB) + 4 KiB row = 516 KiB, which rounds up to a 1 MiB arena extent.
-    let payload = vec![0x5Au8; 128 * 4096 + 4096];
+    // 255 pages + 4 KiB row split into 4 x 256 KiB windows (MAX_WINDOW_PAGES = 64),
+    // filling the entire 1 MiB arena and forcing prior records to flush to NVMe.
+    let payload = vec![0x5Au8; 255 * 4096 + 4096];
     let outcome = support::put::put(
         writer,
         &descriptor,
         99,
-        key(8192),
+        key(16320),
         None,
         support::store_client::PutOptions {
             role: flare_selene::CaptureRole::Endpoint,
@@ -477,7 +478,7 @@ async fn recovery_keeps_the_packed_directory_after_row_truncation() {
             (key(64), true),
             (key(192), false),
             (key(256), true),
-            (key(8192), true)
+            (key(16320), true)
         ]
     );
 }

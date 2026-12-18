@@ -150,7 +150,7 @@ impl PoolBuilder<'_> {
                 .as_ref()
                 .map_or(gpu_uuids, |peers| peers.gpu_uuids.clone()),
             export_slots: 2,
-            claim_slots: 2,
+            claim_slots: 8,
 
             registration_context,
             approve: Some(Arc::new(move |plan| budget.approve(plan).map_err(|error| {
@@ -293,6 +293,22 @@ impl PreparedPool {
         local: Option<Box<dyn crate::store::TierStore>>,
         drain_on_shutdown: std::time::Duration,
     ) -> Result<Box<dyn HostStore>> {
+        self.attach_inner(local, drain_on_shutdown, false)
+    }
+
+    pub(crate) fn attach_direct(
+        self,
+        drain_on_shutdown: std::time::Duration,
+    ) -> Result<Box<dyn HostStore>> {
+        self.attach_inner(None, drain_on_shutdown, true)
+    }
+
+    fn attach_inner(
+        self,
+        local: Option<Box<dyn crate::store::TierStore>>,
+        drain_on_shutdown: std::time::Duration,
+        direct_gpu_put: bool,
+    ) -> Result<Box<dyn HostStore>> {
         let mut store = PooledStore::new(
             super::local::Tiers::new(local),
             self.client
@@ -300,7 +316,16 @@ impl PreparedPool {
             self.identity,
             &self.layout,
         );
-        store.decode = self.copier.lock().unwrap().transfers.as_ref().and_then(|copier| copier.decode_counters());
+        if direct_gpu_put {
+            store.enable_direct_gpu_put();
+        }
+        store.decode = self
+            .copier
+            .lock()
+            .unwrap()
+            .transfers
+            .as_ref()
+            .and_then(|copier| copier.decode_counters());
         store.drain_on_shutdown = drain_on_shutdown;
         Ok(Box::new(store))
     }

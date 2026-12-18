@@ -470,8 +470,9 @@ writer                          manager
 - **Pressure policy and validation.** DRAM handoff runs root-first. Ancestor `INVALID`/`OVERSIZE`
   falls back to leaf-only; `BUDGET`/`INFLIGHT` retry once (50 ms) before the same fallback; leaf
   exhaustion or leaf-only refusal drops the leaf, keeping shared forks intact. With `--root`,
-  clean arena duplicates reclaim first, dirty evictions flush undurable ancestors first, records
-  exceeding arena stream through staging, and full/pinned storage returns `BUDGET`. `PutCommit`
+  unpromoted zero-hit leaves and clean durable arena copies reclaim in RAM without NVMe writes,
+  dirty evictions flush promoted undurable ancestors first, records exceeding arena stream
+  through staging, and full/pinned storage returns `BUDGET`. `PutCommit`
   is validated against geometry, scope, parent, `first_page`, length, and manager-verified
   checksums (`INVALID` on mismatch); `Stored` means servable (arena puts ack before write-back).
 

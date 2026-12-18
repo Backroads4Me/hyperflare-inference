@@ -220,7 +220,7 @@ message Limits {
   uint32 max_notices_per_batch = 5;     // default 256
   uint32 max_resync_chunk_entries = 7;  // default 1024
   uint32 max_resync_entries = 8;        // per session snapshot; default 4 million
-  uint32 max_claims_in_flight = 10;     // per requester; default 2 (design: per-GPU export limit)
+  uint32 max_claims_in_flight = 10;     // per requester; default 8
   uint32 max_export_slots = 11;         // upper bound on OpenSession.export_slots; default 2
   uint32 window_credits = 12;           // unreleased windows per claim or put; default 2
   uint64 max_window_bytes = 13;         // a window is whole pages and/or the row; default 4 MiB.

@@ -2159,7 +2159,9 @@ fn put_accept_below_homogeneous_suffix_boundary_cancels_as_permanent_refusal() {
     let mut rig = Rig::new();
     rig.open();
     let mut req = host_put(None);
-    let crate::pool::PutSource::Host(inner) = req.source;
+    let crate::pool::PutSource::Host(inner) = req.source else {
+        panic!("expected PutSource::Host");
+    };
     req.source = crate::pool::PutSource::Host(Box::new(SuffixOnlyBytes {
         inner,
         min_first: 2,
@@ -4721,4 +4723,133 @@ fn multi_record_packed_put_falls_back_to_longest_fitting_child_suffix_on_limit()
 
     drop(engine);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn direct_gpu_put_copies_only_unheld_tail_pages_with_exact_checksums() {
+    use super::super::{PutRequest, PutSource, codec};
+    let mut rig = Rig::new();
+    rig.open();
+    let p2_bytes = vec![0x22u8; PAGE as usize];
+    let p3_bytes = vec![0x33u8; PAGE as usize];
+    let row_bytes = vec![0x77u8; ROW as usize];
+    {
+        let mut c = rig.copier.lock().unwrap();
+        c.gpu_pages.insert(0, vec![0xAA; PAGE as usize]);
+        c.gpu_pages.insert(1, vec![0xBB; PAGE as usize]);
+        c.gpu_pages.insert(2, p2_bytes.clone());
+        c.gpu_pages.insert(3, p3_bytes.clone());
+        c.gpu_rows.insert(7, row_bytes.clone());
+    }
+    let parent = key(2 * 64, 1);
+    let child = key(4 * 64, 2);
+    rig.engine.start_put(
+        rig.now,
+        11,
+        PutRequest {
+            key: child,
+            parent: Some(parent),
+            ancestor_keys: vec![parent],
+            bucket: [4; 16],
+            chain_pages: 4,
+            tail_pages: 2,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Gpu {
+                pages: vec![PageId(0), PageId(1), PageId(2), PageId(3)],
+                slot: StateSlotId(7),
+            },
+        },
+    );
+    // PutBegin goes out with ancestor_keys BEFORE any GPU D2H job is submitted.
+    assert!(rig.copier.lock().unwrap().submitted.is_empty());
+    let begins = pick!(rig.engine.take_out(), PutBegin);
+    assert_eq!(begins.len(), 1);
+    assert_eq!(begins[0].ancestor_keys.len(), 1);
+
+    // Manager already holds `parent` (pages 0..2), so it accepts at first_page = 2.
+    let header = crate::record::Header::new(
+        &rig.engine.st.scope.record_geometry(),
+        [1; 32],
+        [2; 16],
+        child,
+        Some(parent),
+        [4; 16],
+        2,
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    rig.send(In::PutAccept(wire::PutAccept {
+        put_id: 11,
+        first_page: 2,
+        has_parent: true,
+        parent: Some(codec::key_to(parent)),
+        record_bytes: header.length_with_row(),
+        capture_role: crate::CaptureRole::Endpoint as i32,
+        ..Default::default()
+    }));
+    rig.send(In::PutGrant(wire::PutGrant {
+        put_id: 11,
+        window: Some(wire::WindowSpec {
+            index: 0,
+            region: wire::Region::Arena as i32,
+            offset: 4096,
+            length: 2 * PAGE + ROW,
+            record: 0,
+            first_page: 0,
+            page_count: 2,
+            row: true,
+            packed: None,
+        }),
+    }));
+    rig.engine.pump(rig.now);
+
+    // Copier MUST copy ONLY pages 2 and 3 + row slot 7 (never pages 0 or 1).
+    {
+        let mut c = rig.copier.lock().unwrap();
+        assert_eq!(c.submitted.len(), 1);
+        let copied_pages: Vec<PageId> = c.submitted[0].pages.iter().map(|(p, _)| *p).collect();
+        assert_eq!(copied_pages, vec![PageId(2), PageId(3)]);
+        assert_eq!(c.submitted[0].row.as_ref().unwrap().0, StateSlotId(7));
+        c.complete_all();
+    }
+    rig.engine.pump(rig.now);
+
+    let out = rig.engine.take_out();
+    let filled = pick!(out.clone(), PutFilled);
+    assert_eq!(filled.len(), 1);
+    assert_eq!(
+        filled[0].page_xxh3,
+        vec![
+            crate::record::checksum(&p2_bytes),
+            crate::record::checksum(&p3_bytes),
+        ]
+    );
+    assert!(filled[0].has_row);
+    assert_eq!(filled[0].row_xxh3, crate::record::checksum(&row_bytes));
+    let commits = pick!(out, PutCommit);
+    assert_eq!(commits.len(), 1);
+
+    rig.send(In::Stored(wire::Stored {
+        put_id: 11,
+        bytes: header.length_with_row(),
+    }));
+    rig.engine.pump(rig.now);
+    let mut events = Vec::new();
+    rig.shared.drain_events(&mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [PoolEvent::Put {
+            id: 11,
+            outcome: super::super::PutOutcome::Stored {
+                pages: 2,
+                linked: Some(p),
+                ..
+            },
+        }] if *p == parent
+    ));
 }
