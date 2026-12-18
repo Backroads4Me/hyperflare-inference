@@ -2243,8 +2243,13 @@ fn select_from_matching<'a>(
         matching.iter().map(|c| c.tensor_parallel).collect();
     if !allow_multi_tp && distinct_tps.len() > 1 {
         let available: Vec<u32> = distinct_tps.into_iter().collect();
+        let hint = if matching.iter().all(|c| c.cluster_world.is_some()) {
+            "--tensor-parallel or --hosts"
+        } else {
+            "--tensor-parallel or --gpus"
+        };
         return Err(invalid(format!(
-            "core holds deployments for multiple tensor-parallel sizes {available:?}; select one with --tensor-parallel or --gpus"
+            "core holds deployments for multiple tensor-parallel sizes {available:?}; select one with {hint}"
         )));
     }
 
@@ -2323,13 +2328,19 @@ fn select_from_matching<'a>(
     }
 
     // Within the same cache and concurrency fit, prefer resident deployments before offloaded
-    // deployments, then the widest feasible tensor-parallel size.
+    // deployments, then the widest feasible tensor-parallel size, broken deterministically by
+    // `deployment_id`.
     feasible.sort_by_key(|&(reduced, misses_target, cap)| {
+        let (ext, async_t, pool_dev, mapped, id) = cap.structural_rank();
         (
             reduced,
             misses_target,
-            cap.structural_rank(),
+            ext,
+            async_t,
+            pool_dev,
+            mapped,
             std::cmp::Reverse(cap.tensor_parallel),
+            id,
         )
     });
     let chosen = feasible[0].2;
@@ -2358,24 +2369,32 @@ pub fn select_deployment(
         return Err(invalid("core holds no prepared deployment"));
     }
 
-    let allow_multi_tp =
+    let auto_local =
         requested_tp.is_none() && requested_rank.is_none() && !selection.devices.is_empty();
+    let prefer_multi_host = selection.options.cluster_rank.is_some();
 
-    let matching: Vec<&DeploymentCapabilities> = candidates
+    let mut matching: Vec<&DeploymentCapabilities> = candidates
         .iter()
         .filter(|c| {
             if let Some(tp) = requested_tp {
                 c.tensor_parallel == tp
-            } else if allow_multi_tp {
+            } else if auto_local {
+                // Multi-host deployments run one rank per host; single-host deployments run all
+                // tensor-parallel ranks on the local host.
+                let local_ranks_needed = if c.cluster_world.is_some() {
+                    1
+                } else {
+                    c.tensor_parallel as usize
+                };
                 let compatible_count = selection
                     .devices
                     .iter()
                     .filter(|d| d.architecture == c.architecture)
                     .count();
                 if compatible_count > 0 {
-                    c.tensor_parallel as usize <= compatible_count
+                    local_ranks_needed <= compatible_count
                 } else {
-                    c.tensor_parallel as usize <= selection.devices.len()
+                    local_ranks_needed <= selection.devices.len()
                 }
             } else {
                 true
@@ -2399,15 +2418,44 @@ pub fn select_deployment(
         }));
     }
 
-    let host_ram = selection
-        .host_ram
-        .unwrap_or_else(|| super::memory::host_ram_bytes().unwrap_or_default());
     let target_arch = selection
         .devices
         .iter()
         .find(|d| matching.iter().any(|c| c.architecture == d.architecture))
         .or_else(|| selection.devices.first())
         .map(|d| d.architecture);
+    if let Some(arch) = target_arch {
+        let arch_matching: Vec<&DeploymentCapabilities> = matching
+            .iter()
+            .copied()
+            .filter(|c| c.architecture == arch)
+            .collect();
+        if !arch_matching.is_empty() {
+            matching = arch_matching;
+        }
+    }
+
+    // When a core bundles both single-host and multi-host deployments for the target architecture,
+    // keep the topology matching the launch context so standalone runs do not pick a multi-host
+    // deployment and multi-host runs do not pick a single-host deployment.
+    let has_single_host = matching.iter().any(|c| c.cluster_world.is_none());
+    let has_multi_host = matching.iter().any(|c| c.cluster_world.is_some());
+    if has_single_host && has_multi_host {
+        if prefer_multi_host {
+            matching.retain(|c| c.cluster_world.is_some());
+        } else {
+            matching.retain(|c| c.cluster_world.is_none());
+        }
+    }
+
+    // Local GPU count disambiguates distinct TP sizes only for single-host deployments.
+    // Multi-host deployments all require one local GPU per host, so distinct cluster world sizes
+    // remain ambiguous unless the caller specifies `--tensor-parallel` or `--hosts`.
+    let allow_multi_tp = auto_local && matching.iter().all(|c| c.cluster_world.is_none());
+
+    let host_ram = selection
+        .host_ram
+        .unwrap_or_else(|| super::memory::host_ram_bytes().unwrap_or_default());
     select_from_matching(
         matching,
         target_arch,
@@ -2416,7 +2464,7 @@ pub fn select_deployment(
         "target GPU memory",
         |cand, trial, preferred_tokens| {
             let compatible_devices: Vec<DeviceCapability>;
-            let devices = if allow_multi_tp {
+            let devices = if auto_local {
                 compatible_devices = selection
                     .devices
                     .iter()
@@ -3597,6 +3645,267 @@ mod tests {
                 && err.contains("rank 1"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn multi_host_selection_on_single_gpu_host_without_explicit_tp() {
+        let make_dep = |index: usize,
+                        id: &str,
+                        arch: [i32; 2],
+                        tp: u32,
+                        cluster_world: Option<u32>,
+                        fixed_gib: u64,
+                        pooled: bool| {
+            let mut dep = if pooled {
+                qwen38_pooled(index)
+            } else {
+                qwen38_resident(index)
+            };
+            dep.deployment_id = id.into();
+            dep.architecture = arch;
+            dep.tensor_parallel = tp;
+            dep.cluster_world = cluster_world;
+            dep.ranks[0].fixed_device_bytes = fixed_gib * GIB;
+            for r in 1..tp {
+                let mut rank = dep.ranks[0].clone();
+                rank.rank = r;
+                dep.ranks.push(rank);
+            }
+            dep
+        };
+        let spark = |free_gib: u64| DeviceCapability {
+            architecture: [12, 1],
+            integrated: true,
+            memory: MemorySnapshot {
+                free: free_gib * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: Some(48),
+        };
+        let display_gpu = DeviceCapability {
+            architecture: [8, 6],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 10 * GIB,
+                total: 12 * GIB,
+            },
+            multi_processor_count: Some(28),
+        };
+
+        // Single TP2 multi-host deployment on a 1-GPU Spark succeeds without --tensor-parallel
+        // for both `--rank 0 --rendezvous` (cluster_rank = Some(0)) and zero-arg auto-Orbit
+        // (cluster_rank = None).
+        let spark_tp2 = make_dep(0, "gb10-tp2-cluster", [12, 1], 2, Some(2), 75, false);
+        for cluster_rank in [Some(0), None] {
+            let sel = select_deployment(
+                std::slice::from_ref(&spark_tp2),
+                None,
+                None,
+                &CapabilitySelection {
+                    devices: vec![spark(112)],
+                    host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                    options: LoadOptions {
+                        cluster_rank,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+            assert_eq!(sel.deployment_id, "gb10-tp2-cluster");
+        }
+
+        // Multi-variant TP2 multi-host core (fixed + pooled) on 1-GPU Spark picks fixed when
+        // rank 0 fits and pooled when rank 0 is tight, without explicit --tensor-parallel.
+        let spark_tp2_pooled = make_dep(1, "gb10-tp2-pooled", [12, 1], 2, Some(2), 12, true);
+        let sel_fit = select_deployment(
+            &[spark_tp2.clone(), spark_tp2_pooled.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_fit.deployment_id, "gb10-tp2-cluster");
+        let sel_tight = select_deployment(
+            &[spark_tp2.clone(), spark_tp2_pooled],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(60)],
+                host_ram: Some(ram(60 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_tight.deployment_id, "gb10-tp2-pooled");
+
+        // Single-host TP2-only core on a 1-GPU host still fails closed.
+        let single_host_tp2 = make_dep(0, "gb202-tp2-local", [12, 0], 2, None, 36, false);
+        let err_single = select_deployment(
+            std::slice::from_ref(&single_host_tp2),
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_single.contains("no matching deployment for 1 GPU(s)"),
+            "{err_single}"
+        );
+
+        // Multi-TP multi-host core ([TP2, TP4]) on a 1-GPU host rejects as ambiguous rather than
+        // silently picking TP4; explicit requested_tp resolves it.
+        let spark_tp4 = make_dep(1, "gb10-tp4-cluster", [12, 1], 4, Some(4), 40, false);
+        let err_ambig = select_deployment(
+            &[spark_tp2.clone(), spark_tp4.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_ambig.contains("multiple tensor-parallel sizes")
+                && err_ambig.contains("--tensor-parallel or --hosts"),
+            "{err_ambig}"
+        );
+        let sel_tp2 = select_deployment(
+            &[spark_tp2.clone(), spark_tp4],
+            Some(2),
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_tp2.deployment_id, "gb10-tp2-cluster");
+
+        // Mixed single-host TP1 + multi-host TP2 core for the same architecture:
+        // standalone prefers single-host TP1; multi-host context prefers multi-host TP2.
+        let spark_tp1 = make_dep(0, "gb10-tp1-local", [12, 1], 1, None, 60, false);
+        let spark_tp2_idx1 = make_dep(1, "gb10-tp2-cluster", [12, 1], 2, Some(2), 35, false);
+        let sel_local = select_deployment(
+            &[spark_tp1.clone(), spark_tp2_idx1.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_local.deployment_id, "gb10-tp1-local");
+        let sel_cluster = select_deployment(
+            &[spark_tp1, spark_tp2_idx1.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_cluster.deployment_id, "gb10-tp2-cluster");
+
+        // Mixed-architecture core (SM12.0 single-host TP1 + SM12.1 multi-host TP2) on a 1-GPU
+        // SM12.1 Spark narrows by architecture first so wrong-arch single-host does not shadow
+        // the matching SM12.1 multi-host deployment.
+        let sm120_tp1 = make_dep(0, "gb202-tp1-local", [12, 0], 1, None, 40, false);
+        let sel_arch = select_deployment(
+            &[sm120_tp1.clone(), spark_tp2_idx1],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![spark(112)],
+                host_ram: Some(ram(112 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_arch.deployment_id, "gb10-tp2-cluster");
+
+        // Mixed same-TP core (single-host TP2 + multi-host TP2) on a 2-GPU host with explicit TP2
+        // uses launch context to pick single-host vs multi-host.
+        let disc_tp2_cluster = make_dep(1, "gb202-tp2-cluster", [12, 0], 2, Some(2), 36, false);
+        let sel_same_tp_local = select_deployment(
+            &[single_host_tp2.clone(), disc_tp2_cluster.clone()],
+            Some(2),
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96), discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_same_tp_local.deployment_id, "gb202-tp2-local");
+        let sel_same_tp_cluster = select_deployment(
+            &[single_host_tp2.clone(), disc_tp2_cluster.clone()],
+            Some(2),
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96), discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_same_tp_cluster.deployment_id, "gb202-tp2-cluster");
+
+        // Display (SM8.6) + 2 compute (SM12.0) single-host multi-TP still picks widest fitting TP.
+        let sel_display_single = select_deployment(
+            &[sm120_tp1, single_host_tp2],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![display_gpu, discrete_gpu(94, 96), discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_display_single.deployment_id, "gb202-tp2-local");
+
+        // Display (SM8.6) + 1 compute (SM12.0) multi-host multi-variant filters out the display
+        // GPU during feasibility checking and picks the resident multi-host deployment.
+        let disc_tp2_pooled = make_dep(0, "gb202-tp2-pooled", [12, 0], 2, Some(2), 6, true);
+        let sel_display_cluster = select_deployment(
+            &[disc_tp2_pooled, disc_tp2_cluster],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: vec![display_gpu, discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_display_cluster.deployment_id, "gb202-tp2-cluster");
     }
 
     #[test]
