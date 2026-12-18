@@ -1954,12 +1954,7 @@ fn check_retained_allocation_bounds(
         device_window,
     )
     .then_some(crate::allocator::WDDM_PORTABLE_ADDRESS_BITS);
-    let max_bits = match (adapter_va_bits, portable_bits) {
-        (Some(adapter), Some(portable)) => Some(adapter.min(portable)),
-        (Some(adapter), None) => Some(adapter),
-        (None, Some(portable)) => Some(portable),
-        (None, None) => None,
-    };
+    let max_bits = adapter_va_bits.into_iter().chain(portable_bits).min();
     let Some(bits) = max_bits else {
         return Ok(());
     };
@@ -8237,20 +8232,24 @@ mod tests {
         )
         .is_ok());
 
-        // Discovered external allocations above 44 bits fail for portable rank groups (world <= 8).
+        // Discovered external allocations above 44 bits fail for portable rank groups (world <= 8),
+        // whether the default window is implicit (`None`) or passed explicitly as the pre-shift
+        // group window (`(8 TiB, 1 TiB)` on Linux).
         for world in [1, 4, 8] {
-            let err = check_retained_allocation_bounds(
-                &make("external-1", "device", 0xf34e_a9c0_0000, 104 << 20, true),
-                0,
-                world,
-                None,
-                granule,
-                None,
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains("44-bit virtual address limit"), "{err}");
-            assert!(err.contains("0xf34e80000000+0x40000000"), "{err}");
+            for window in [None, Some((0x800_0000_0000, 1u64 << 40))] {
+                let err = check_retained_allocation_bounds(
+                    &make("external-1", "device", 0xf34e_a9c0_0000, 104 << 20, true),
+                    0,
+                    world,
+                    window,
+                    granule,
+                    None,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("44-bit virtual address limit"), "{err}");
+                assert!(err.contains("0xf34e80000000+0x40000000"), "{err}");
+            }
         }
 
         // Linux-only rank groups (world > 8) and explicit Linux device windows above 16 TiB

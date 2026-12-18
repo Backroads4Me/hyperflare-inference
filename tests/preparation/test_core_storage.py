@@ -673,3 +673,116 @@ def test_roce_plan_materialize_routes_prepare_resources_through_retained_storage
     prepared_no_storage = plan._materialize(None, SimpleNamespace(ordinal=0))
     assert prepared_no_storage.runtime is runtime
     assert events == [("prepare_resources", (torch.bfloat16,), True)]
+
+
+@pytest.mark.parametrize(
+    "rank,world,explicit_window,expected_window",
+    [
+        (7, 8, None, (CoreStorage.DEVICE_BASE, CoreStorage.RESERVATION_BYTES)),
+        (3, 4, None, (CoreStorage.DEVICE_BASE, CoreStorage.RESERVATION_BYTES)),
+        (1, 2, (1 << 44, 1 << 40), (1 << 44, 1 << 40)),
+    ],
+)
+def test_export_model_forwards_unshifted_device_window_for_nonzero_ranks(
+    monkeypatch,
+    tmp_path,
+    rank,
+    world,
+    explicit_window,
+    expected_window,
+):
+    from types import SimpleNamespace
+    import flare_heliopause
+    from ignition.preparation import core_storage, host_memory, runtime_core, tensor_metadata
+
+    class StopAfterWindow(RuntimeError):
+        pass
+
+    class FakeCuda:
+        def __init__(self):
+            raise StopAfterWindow
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(is_integrated=False, major=12, minor=0, total_memory=32 << 30),
+    )
+    monkeypatch.setattr(core_storage, "_Cuda", FakeCuda)
+
+    class _StubStorage(CoreStorage):
+        error = None
+        mappings = {}
+
+    storage = _StubStorage.__new__(_StubStorage)
+    with pytest.raises(StopAfterWindow):
+        CoreStorage.__init__(storage, rank=rank, world=world, device=0, device_window=explicit_window)
+
+    base, extent = expected_window
+    assert storage.device_window == expected_window
+    assert storage.DEVICE_BASE == base + rank * extent
+    assert storage.RESERVATION_BYTES == extent
+
+    # Populate the remaining attributes needed by export_model without initializing CUDA.
+    storage.granularity = 2 << 20
+    storage.graph_pool = SimpleNamespace(id=(1, 1))
+    storage._preparation_pools = set()
+    storage._weight_arenas = []
+    storage._persistent_arenas = []
+    storage._persistent_arena = None
+    storage.persistent_regions = []
+    storage.dynamic_regions = []
+    storage.transports = []
+    storage.peer_storage = None
+    storage.host_regions = []
+    storage.numeric_storage = SimpleNamespace(ranges=lambda: [])
+
+    captured = {}
+
+    def fake_capture(self, request, owners, native):
+        captured["request"] = request
+        self.external = ()
+        self.module_globals = ()
+        self.export_counts = {"kernels": 0, "modules": 0, "cubin_bytes": 0}
+
+    monkeypatch.setattr(host_memory, "release_unused", lambda **_kw: None)
+    monkeypatch.setattr(flare_heliopause, "current_context", lambda: (0x1234, 0))
+    monkeypatch.setattr(flare_heliopause, "export_synchronize", lambda *_a: None)
+    monkeypatch.setattr(
+        flare_heliopause,
+        "memory_inventory",
+        lambda: dict(device=0, total_bytes=1 << 20, free_bytes=1 << 19, mappings=[]),
+    )
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *, include_traces=False: [])
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 0)
+    monkeypatch.setattr(tensor_metadata, "live_metadata", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(runtime_core.RuntimeCore, "_capture", fake_capture)
+
+    def make_prepared():
+        return SimpleNamespace(
+            _consumed=False,
+            device=0,
+            export_zero_ranges=(),
+            buffers={},
+            resources=(),
+            server_config={},
+            graphs={"decode": SimpleNamespace(raw_cuda_graph_exec=lambda: 1, raw_cuda_graph=lambda: 2)},
+            export_events={},
+            export_manifest=lambda: {},
+            core_data=None,
+            async_transfers=(),
+            strided_initializers=(),
+        )
+
+    images = SimpleNamespace(allocations={}, native=None)
+
+    runtime_core.export_model(make_prepared(), images, storage, tmp_path / f"rank{rank}", options={})
+    assert captured["request"]["rank"] == rank
+    assert captured["request"]["world_size"] == world
+    assert captured["request"]["device_window"] == expected_window
+    assert captured["request"]["device_window"][0] != storage.DEVICE_BASE
+
+    # CoreStorage.__new__ stubs that skip __init__ omit device_window rather than guessing.
+    del storage.device_window
+    runtime_core.export_model(make_prepared(), images, storage, tmp_path / f"rank{rank}-stub", options={})
+    assert captured["request"]["device_window"] is None
