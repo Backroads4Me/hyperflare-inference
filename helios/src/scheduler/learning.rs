@@ -87,11 +87,9 @@ impl RequestScheduler {
             .max_by(|(a, _), (b, _)| {
                 a.rate
                     .compare(b.rate)
-                    .then(b.rate.duration_ns.cmp(&a.rate.duration_ns))
                     .then(a.capacity.cmp(&b.capacity))
                     .then(a.packed_token_capacity.cmp(&b.packed_token_capacity))
                     .then(b.batch.cmp(&a.batch))
-                    .then(b.mask.cmp(&a.mask))
             })
             .map(|(candidate, _)| candidate)
     }
