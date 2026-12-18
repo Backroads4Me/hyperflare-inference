@@ -2244,7 +2244,7 @@ fn select_from_matching<'a>(
     if !allow_multi_tp && distinct_tps.len() > 1 {
         let available: Vec<u32> = distinct_tps.into_iter().collect();
         let hint = if matching.iter().all(|c| c.cluster_world.is_some()) {
-            "--tensor-parallel or --hosts"
+            "--tensor-parallel, --hosts, or --deployment"
         } else {
             "--tensor-parallel or --gpus"
         };
@@ -2418,10 +2418,30 @@ pub fn select_deployment(
         }));
     }
 
+    // On heterogeneous multi-architecture hosts, prefer a visible device whose architecture has a
+    // candidate matching the launch topology before falling back to any matching architecture.
+    let preferred_topology = |c: &DeploymentCapabilities| {
+        if prefer_multi_host {
+            c.cluster_world.is_some()
+        } else {
+            c.cluster_world.is_none()
+        }
+    };
     let target_arch = selection
         .devices
         .iter()
-        .find(|d| matching.iter().any(|c| c.architecture == d.architecture))
+        .find(|d| {
+            matching
+                .iter()
+                .copied()
+                .any(|c| preferred_topology(c) && c.architecture == d.architecture)
+        })
+        .or_else(|| {
+            selection
+                .devices
+                .iter()
+                .find(|d| matching.iter().any(|c| c.architecture == d.architecture))
+        })
         .or_else(|| selection.devices.first())
         .map(|d| d.architecture);
     if let Some(arch) = target_arch {
@@ -2441,16 +2461,13 @@ pub fn select_deployment(
     let has_single_host = matching.iter().any(|c| c.cluster_world.is_none());
     let has_multi_host = matching.iter().any(|c| c.cluster_world.is_some());
     if has_single_host && has_multi_host {
-        if prefer_multi_host {
-            matching.retain(|c| c.cluster_world.is_some());
-        } else {
-            matching.retain(|c| c.cluster_world.is_none());
-        }
+        matching.retain(|c| preferred_topology(c));
     }
 
     // Local GPU count disambiguates distinct TP sizes only for single-host deployments.
     // Multi-host deployments all require one local GPU per host, so distinct cluster world sizes
-    // remain ambiguous unless the caller specifies `--tensor-parallel` or `--hosts`.
+    // remain ambiguous unless the caller specifies `--tensor-parallel`, `--hosts`, or
+    // `--deployment`.
     let allow_multi_tp = auto_local && matching.iter().all(|c| c.cluster_world.is_none());
 
     let host_ram = selection
@@ -3781,7 +3798,7 @@ mod tests {
         .to_string();
         assert!(
             err_ambig.contains("multiple tensor-parallel sizes")
-                && err_ambig.contains("--tensor-parallel or --hosts"),
+                && err_ambig.contains("--tensor-parallel, --hosts, or --deployment"),
             "{err_ambig}"
         );
         let sel_tp2 = select_deployment(
@@ -3906,6 +3923,79 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sel_display_cluster.deployment_id, "gb202-tp2-cluster");
+
+        // Heterogeneous multi-architecture host ([SM12.0 at ordinal 0, SM10.3 at ordinal 1]) with
+        // mixed-architecture, mixed-topology cores selects the deployment matching the launch
+        // topology regardless of device enumeration order.
+        let sm103_gpu = DeviceCapability {
+            architecture: [10, 3],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 94 * GIB,
+                total: 96 * GIB,
+            },
+            multi_processor_count: Some(148),
+        };
+        let hetero_devices = vec![discrete_gpu(94, 96), sm103_gpu];
+        let sm103_tp1_local = make_dep(1, "sm103-tp1-local", [10, 3], 1, None, 40, false);
+        let sm120_tp2_cluster = make_dep(0, "gb202-tp2-cluster", [12, 0], 2, Some(2), 36, false);
+        let sel_hetero_local = select_deployment(
+            &[sm120_tp2_cluster.clone(), sm103_tp1_local.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: hetero_devices.clone(),
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_hetero_local.deployment_id, "sm103-tp1-local");
+        let sel_hetero_cluster_ord0 = select_deployment(
+            &[sm120_tp2_cluster, sm103_tp1_local],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: hetero_devices.clone(),
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_hetero_cluster_ord0.deployment_id, "gb202-tp2-cluster");
+
+        let sm120_tp1_local = make_dep(0, "gb202-tp1-local", [12, 0], 1, None, 40, false);
+        let sm103_tp2_cluster = make_dep(1, "sm103-tp2-cluster", [10, 3], 2, Some(2), 36, false);
+        let sel_hetero_local_ord0 = select_deployment(
+            &[sm120_tp1_local.clone(), sm103_tp2_cluster.clone()],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: hetero_devices.clone(),
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_hetero_local_ord0.deployment_id, "gb202-tp1-local");
+        let sel_hetero_cluster_ord1 = select_deployment(
+            &[sm120_tp1_local, sm103_tp2_cluster],
+            None,
+            None,
+            &CapabilitySelection {
+                devices: hetero_devices,
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_hetero_cluster_ord1.deployment_id, "sm103-tp2-cluster");
     }
 
     #[test]

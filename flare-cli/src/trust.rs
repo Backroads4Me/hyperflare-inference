@@ -29,13 +29,14 @@ pub fn load(
     )?;
     Ok((authorized, publisher))
 }
+fn has_multi_host_transport_flags(args: &crate::cli::Run) -> bool {
+    args.rendezvous.is_some() || args.roce_ring || args.roce_chain
+}
+
 fn selection_load_options(args: &crate::cli::Run) -> flare_helios::runtime_core::LoadOptions {
     let mut options = args.load_options();
     if options.cluster_rank.is_none()
-        && (args.rendezvous.is_some()
-            || !args.hosts.is_empty()
-            || args.roce_ring
-            || args.roce_chain)
+        && (!args.hosts.is_empty() || has_multi_host_transport_flags(args))
     {
         options.cluster_rank = Some(0);
     }
@@ -43,10 +44,7 @@ fn selection_load_options(args: &crate::cli::Run) -> flare_helios::runtime_core:
 }
 
 fn requested_tensor_parallel(args: &crate::cli::Run, deployment_id: Option<&str>) -> Option<u32> {
-    let multi_host_launch = args.rank.is_some()
-        || args.rendezvous.is_some()
-        || args.roce_ring
-        || args.roce_chain;
+    let multi_host_launch = args.rank.is_some() || has_multi_host_transport_flags(args);
     args.hub.tensor_parallel.first().copied().or_else(|| {
         if !args.hosts.is_empty() {
             Some((args.hosts.len() + 1) as u32)
