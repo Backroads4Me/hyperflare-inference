@@ -330,7 +330,6 @@ impl PreparedTables {
                 manifest.context,
                 manifest.device,
                 stats,
-                format!("resident={}/{},cache=0,scales=1", self.data.len(), self.data.len()),
                 None,
                 false,
             )?,

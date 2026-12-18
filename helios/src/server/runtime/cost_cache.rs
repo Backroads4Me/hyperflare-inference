@@ -42,6 +42,11 @@ struct Scope {
     graphs: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct Header {
+    schema: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Stored {
     schema: u32,
@@ -152,6 +157,10 @@ impl Cache {
         file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err("graph cost cache exceeds size limit".into());
+        }
+        let header: Header = serde_json::from_slice(&bytes)?;
+        if header.schema != SCHEMA {
+            return Ok(None);
         }
         let stored: Stored = serde_json::from_slice(&bytes)?;
         if stored.schema != SCHEMA || stored.scope != self.scope {
@@ -330,6 +339,10 @@ mod tests {
         cache.scope.graphs.push("Prefill:1".into());
         assert!(cache.read_records().unwrap().is_none());
         cache.scope.graphs.pop();
+        cache.scope.embedding_table_storage =
+            Some("resident=0/1,cache=67108864,scales=0,prefetch=0,workers=1".into());
+        assert!(cache.read_records().unwrap().is_none());
+        cache.scope.embedding_table_storage = None;
         assert_eq!(cache.read_records().unwrap(), Some(costs.clone()));
         let too_large = vec![cost(&"x".repeat(MAX_BYTES as usize), 1)];
         assert!(cache.write_records(&too_large).is_err());
@@ -341,25 +354,37 @@ mod tests {
     }
 
     #[test]
-    fn embedding_table_storage_scope_mismatch_rejects_cached_record() {
-        let make = |storage: Option<&str>| Scope {
-            core: [1; 32],
-            gpus: vec![[2; 16]],
-            executable: [3; 32],
-            cuda_driver: 12080,
-            kernel_driver: Some("570.124".into()),
-            abi: 6,
-            prepared_sequence_tokens: 262144,
-            max_sequence_tokens: 262144,
-            max_active: 8,
-            prefill_chunk_size: 4096,
-            embedding_table_storage: storage.map(str::to_owned),
-            graphs: vec!["Decode:1".into()],
-        };
-        assert_ne!(
-            make(Some("resident=0/1,cache=67108864,scales=0")),
-            make(Some("resident=1/1,cache=0,scales=0")),
-        );
-        assert_ne!(make(Some("resident=1/1,cache=0,scales=0")), make(None));
+    fn embedding_table_storage_round_trips_and_rejects_mismatched_or_schema_three_records() {
+        let (_directory, mut cache) = fixture();
+        let costs = vec![cost("Decode:1", 100)];
+        let disk = "resident=0/1,cache=67108864,scales=0,prefetch=0,workers=2".to_owned();
+        let ram = "resident=1/1,cache=0,scales=0,prefetch=0,workers=0".to_owned();
+
+        cache.scope.embedding_table_storage = Some(disk.clone());
+        assert_eq!(cache.write_records(&costs).unwrap(), 1);
+        assert_eq!(cache.read_records().unwrap(), Some(costs.clone()));
+
+        cache.scope.embedding_table_storage = Some(ram);
+        assert!(cache.read_records().unwrap().is_none());
+
+        cache.scope.embedding_table_storage = None;
+        assert!(cache.read_records().unwrap().is_none());
+
+        // Schema-3 payloads omit `embedding_table_storage` and must return Ok(None)
+        // rather than failing full deserialization.
+        let mut schema_three = serde_json::json!({
+            "schema": 3,
+            "scope": &cache.scope,
+            "costs": &costs,
+        });
+        schema_three["scope"]
+            .as_object_mut()
+            .unwrap()
+            .remove("embedding_table_storage");
+        fs::write(&cache.path, serde_json::to_vec(&schema_three).unwrap()).unwrap();
+        assert!(cache.read_records().unwrap().is_none());
+
+        cache.scope.embedding_table_storage = Some(disk);
+        assert!(cache.read_records().unwrap().is_none());
     }
 }
