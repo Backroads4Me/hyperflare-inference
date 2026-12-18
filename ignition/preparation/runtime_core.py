@@ -584,6 +584,11 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         events=prepared.export_events, numeric=numeric, inactive=inactive,
         parameter_layouts=parameter_layouts, zero_ranges=zero_ranges, transports=transports,
         device_address_floor=storage.EXTERNAL_FLOOR if storage.integrated else 0,
+        device_window=(
+            (storage.DEVICE_BASE, storage.RESERVATION_BYTES)
+            if hasattr(storage, "DEVICE_BASE") and hasattr(storage, "RESERVATION_BYTES")
+            else None
+        ),
         execution=execution_manifest, server=server,
         external_extents=[
             {

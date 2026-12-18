@@ -184,12 +184,25 @@ host-VMM interval.
   `cuMemAddressReserve` hangs indefinitely for `16 TiB` or `32 TiB` host
   addresses (even 2 MiB). Re-export Linux TP1 cores to a different filename so
   host storage lands at `12 TiB`.
-- **WDDM VA-width preflight.** Export and load query adapter GPU VA width via
-  `D3DKMTQueryAdapterInfo` (`KMTQAITYPE_QUERY_GPUMMU_CAPS`) before calling
-  `cuMemAddressReserve`, failing with an error naming the reservation and width
-  if out of range. This covers Heliopause device windows and Helios device/host
-  core reservations, excluding Linux reservations and Ignition's own export
-  host-region reservations.
+- **WDDM VA-width preflight and portable capture ceiling.** On Windows, export
+  and load query adapter GPU VA width via `D3DKMTQueryAdapterInfo`
+  (`KMTQAITYPE_QUERY_GPUMMU_CAPS`) before calling `cuMemAddressReserve`, failing
+  with an error naming the reservation and width if out of range. This covers
+  Heliopause device windows, retained fixed capture allocations, and Helios
+  device/host core reservations, excluding Ignition's own export host-region
+  reservations. During capture on Linux and Windows, Heliopause also enforces a
+  `44`-bit (`16 TiB`) virtual-address ceiling on retained fixed allocations
+  (`preserve_address: true`, including `1 GiB`-rounded device reservations and
+  discovered external device allocations) whenever the configured window layout
+  fits within `16 TiB` (default Linux `device`/`peer` for `world_size <= 8`,
+  default Linux `mapped_host` for `world_size <= 4`, and explicit
+  `CoreStorage(device_window=...)` ranges ending at or below `16 TiB`).
+  Relocatable (`preserve_address: false`) device allocations, Linux
+  `mapped_host` layouts for `world_size > 4`, Linux `device`/`peer`/external
+  layouts for `world_size > 8`, and explicit Linux `device_window` overrides
+  extending above `16 TiB` are exempt from the static `44`-bit ceiling; on
+  Windows, the queried WDDM adapter VA width still applies to every retained
+  fixed allocation.
 
 ## Native desktop client
 

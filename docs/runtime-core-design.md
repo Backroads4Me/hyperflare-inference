@@ -98,10 +98,13 @@ external device storage below that floor, where context mappings prevent replay.
 **Reachability and pruning.** Export retains allocations reachable from graph
 arguments, copy/memset/batch-mem-op endpoints, module globals, native execution
 buffers, and declared peer storage, following pointer-bearing contents while
-writing payloads. Checkpoint transfers record weak-owned numeric tensor spans; live
-floating-point views add numeric spans (excluding integer aliases crossing
-coverage boundaries and strided holes); native I/O buffers are numeric by
-contract. Numeric spans and verified compiler-declared scalar arguments are
+writing payloads. Checkpoint transfers record weak-owned numeric tensor spans;
+declared `WeightDeclaration` views (`prepared.rebuild_weights`) add numeric
+spans matched to their address space (`cpu` views clipped to `mapped_host`
+allocations and `cuda` views clipped to `device` and `mapped_host` allocations,
+excluding zero-initialized and disposable ranges); live floating-point views add
+numeric spans (excluding integer aliases crossing coverage boundaries and
+strided holes); native I/O buffers are numeric by contract. Numeric spans and verified compiler-declared scalar arguments are
 traversal leaves (retained when referenced, not scanned as addresses). Triton
 parameter sizes are checked against the driver; kernels with integer-to-pointer
 casts, inline assembly, or opaque calls, plus untyped structs, tensor maps,

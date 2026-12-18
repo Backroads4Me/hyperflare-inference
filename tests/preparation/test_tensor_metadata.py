@@ -90,18 +90,88 @@ def test_live_metadata_marks_declared_rebuild_weights_numeric_without_touching_r
 
 
 def test_live_metadata_clips_declared_rebuild_weights_against_zero_ranges(monkeypatch):
-    weight = torch.zeros((1024,), dtype=torch.uint8)
-    base = weight.data_ptr()
-    allocs = [Allocation("device-w", base, weight.nbytes, alignment=64, preserve_address=True)]
-    rebuild_weights = declare_weights({"w": weight}, components={"w": "weights"}, layers=())
+    device_weight = torch.zeros((1024,), dtype=torch.uint8)
+    host_weight = torch.zeros((1024,), dtype=torch.uint8)
+    device_base = device_weight.data_ptr()
+    host_base = host_weight.data_ptr()
+    allocs = [
+        Allocation("device-w", device_base, device_weight.nbytes, alignment=64, preserve_address=True),
+        Allocation("host-w", host_base, host_weight.nbytes, alignment=64, preserve_address=True, memory="mapped_host"),
+    ]
+    rebuild_weights = declare_weights(
+        {"device_w": device_weight, "host_w": host_weight},
+        components={"device_w": "weights", "host_w": "weights"},
+        layers=(),
+    )
 
+    original_device = torch.Tensor.device
     monkeypatch.setattr(tensor_metadata.gc, "get_objects", lambda: [])
+    monkeypatch.setattr(
+        torch.Tensor,
+        "device",
+        property(
+            lambda self: SimpleNamespace(type="cuda")
+            if id(self) == id(device_weight)
+            else original_device.__get__(self)
+        ),
+    )
     numeric_ranges, _ = live_metadata(
         allocs,
         NumericStorage(),
         {},
-        zero_ranges=[(base + 256, 256)],
+        zero_ranges=[(device_base + 256, 256), (host_base + 512, 256)],
         rebuild_weights=rebuild_weights,
     )
+    monkeypatch.undo()
 
-    assert numeric_ranges == [(base, base + 256), (base + 512, base + 1024)]
+    expected = sorted([
+        (device_base, device_base + 256),
+        (device_base + 512, device_base + 1024),
+        (host_base, host_base + 512),
+        (host_base + 768, host_base + 1024),
+    ])
+    assert numeric_ranges == expected
+
+
+def test_live_metadata_does_not_clip_cpu_rebuild_weights_against_device_allocations(monkeypatch):
+    cpu_weight = torch.zeros((512,), dtype=torch.uint8)
+    cuda_host_view = torch.zeros((512,), dtype=torch.uint8)
+    allocs = [
+        # Simulate a Windows WDDM address-space collision where an unmapped CPU tensor's
+        # raw pointer numerically matches a live device allocation.
+        Allocation("device-collision", cpu_weight.data_ptr(), cpu_weight.nbytes, alignment=64, preserve_address=True),
+        Allocation(
+            "mapped-host-device-view",
+            cuda_host_view.data_ptr(),
+            cuda_host_view.nbytes,
+            alignment=64,
+            preserve_address=True,
+            memory="mapped_host",
+        ),
+    ]
+    rebuild_weights = declare_weights(
+        {"cpu_w": cpu_weight, "cuda_host_w": cuda_host_view},
+        components={"cpu_w": "weights", "cuda_host_w": "weights"},
+        layers=(),
+    )
+
+    original_device = torch.Tensor.device
+    monkeypatch.setattr(tensor_metadata.gc, "get_objects", lambda: [])
+    monkeypatch.setattr(
+        torch.Tensor,
+        "device",
+        property(
+            lambda self: SimpleNamespace(type="cuda")
+            if id(self) == id(cuda_host_view)
+            else original_device.__get__(self)
+        ),
+    )
+    numeric_ranges, _ = live_metadata(
+        allocs,
+        NumericStorage(),
+        {},
+        rebuild_weights=rebuild_weights,
+    )
+    monkeypatch.undo()
+
+    assert numeric_ranges == [(cuda_host_view.data_ptr(), cuda_host_view.data_ptr() + cuda_host_view.nbytes)]

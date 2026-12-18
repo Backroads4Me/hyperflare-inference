@@ -294,6 +294,8 @@ pub(crate) struct CaptureRequest {
     #[serde(default)]
     pub device_address_floor: u64,
     #[serde(default)]
+    pub device_window: Option<(u64, u64)>,
+    #[serde(default)]
     pub device_identity: DeviceIdentity,
     pub execution: Option<serde_json::Value>,
     #[serde(default)]

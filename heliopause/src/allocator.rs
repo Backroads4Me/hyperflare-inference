@@ -32,11 +32,52 @@ const EXTENT: usize = 1 << 40;
 // Keep small Linux exports within the Windows WDDM address range as well.
 const HOST_BASE: u64 = 0xc0000000000;
 
+/// GPU virtual address width (16 TiB) targeted by Windows-portable fixed layouts.
+pub(crate) const WDDM_PORTABLE_ADDRESS_BITS: u32 = 44;
+
 fn host_base(device_base: u64, world: u32, extent: u64) -> u64 {
     if device_base + u64::from(world) * extent <= HOST_BASE {
         HOST_BASE
     } else {
         0x200000000000
+    }
+}
+
+/// Returns whether the configured fixed window layout for `world` ranks places
+/// `memory` (`"device"`, `"peer"`, or `"mapped_host"`) within
+/// [`WDDM_PORTABLE_ADDRESS_BITS`].
+pub(crate) fn window_fits_portable_va(
+    memory: &str,
+    world: usize,
+    device_window: Option<(u64, u64)>,
+) -> bool {
+    let Ok(world) = u32::try_from(world.max(1)) else {
+        return false;
+    };
+    let (base, extent) = device_window.unwrap_or((BASE, EXTENT as u64));
+    let limit = 1u64 << WDDM_PORTABLE_ADDRESS_BITS;
+    let Some(device_span) = u64::from(world).checked_mul(extent) else {
+        return false;
+    };
+    let Some(device_end) = base.checked_add(device_span) else {
+        return false;
+    };
+    match memory {
+        "mapped_host" => {
+            let host_start = if cfg!(target_os = "windows") {
+                HOST_BASE
+            } else {
+                host_base(base, world, extent)
+            };
+            let Some(host_span) = u64::from(world).checked_mul(EXTENT as u64) else {
+                return false;
+            };
+            host_start
+                .checked_add(host_span)
+                .is_some_and(|host_end| host_end <= limit)
+        }
+        "device" | "peer" => device_end <= limit,
+        _ => false,
     }
 }
 
@@ -1744,5 +1785,36 @@ mod tests {
                 "{bits:?}"
             );
         }
+    }
+
+    #[test]
+    fn portable_va_window_tracks_default_and_explicit_layouts() {
+        for world in [1, 4] {
+            assert!(window_fits_portable_va("device", world, None));
+            assert!(window_fits_portable_va("peer", world, None));
+            assert!(window_fits_portable_va("mapped_host", world, None));
+        }
+        assert!(window_fits_portable_va("device", 8, None));
+        assert!(window_fits_portable_va("peer", 8, None));
+        assert!(!window_fits_portable_va("mapped_host", 5, None));
+        assert!(!window_fits_portable_va("mapped_host", 8, None));
+
+        if cfg!(target_os = "linux") {
+            assert!(!window_fits_portable_va("device", 9, None));
+            assert!(!window_fits_portable_va("peer", 16, None));
+        }
+
+        // Explicit window above 16 TiB opts out of the portable 44-bit layout.
+        let high_window = Some((1u64 << 44, 1u64 << 40));
+        assert!(!window_fits_portable_va("device", 1, high_window));
+        assert!(!window_fits_portable_va("peer", 1, high_window));
+        if cfg!(target_os = "linux") {
+            assert!(!window_fits_portable_va("mapped_host", 1, high_window));
+        }
+
+        // Explicit low window remains within the portable 44-bit layout.
+        let low_window = Some((DEFAULT_EXTERNAL_FLOOR, 1u64 << 36));
+        assert!(window_fits_portable_va("device", 1, low_window));
+        assert!(window_fits_portable_va("mapped_host", 1, low_window));
     }
 }

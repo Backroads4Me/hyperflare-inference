@@ -7943,6 +7943,7 @@ mod lcm_pipeline_tests {
                 parameter_layouts: BTreeMap::new(),
                 zero_ranges,
                 device_address_floor: 0,
+                device_window: None,
                 device_identity: super::super::DeviceIdentity::None,
                 execution: None,
                 external_extents: external_extents.clone(),
