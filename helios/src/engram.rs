@@ -2562,6 +2562,7 @@ pub(crate) struct Shared {
     ranks: usize,
     max_tokens: usize,
     stats: Arc<Stats>,
+    storage_scope: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2576,6 +2577,7 @@ pub(crate) struct PreparedReaders {
     index: Arc<Index>,
     readers: Vec<reader::Reader>,
     stats: Arc<Stats>,
+    storage_scope: String,
     deferred_caches: Vec<Option<DeferredRowCache>>,
 }
 
@@ -2705,6 +2707,7 @@ impl Shared {
             ranks,
             max_tokens: 4096,
             stats: Arc::new(Stats::default()),
+            storage_scope: String::new(),
         })
     }
 
@@ -2767,6 +2770,13 @@ impl Shared {
         if table_storage.len() != index.tables.len() {
             return Err("embedding table plan count mismatch".into());
         }
+        let resident_tables = table_storage.iter().filter(|plan| plan.resident).count();
+        let total_cache_bytes: u64 = table_storage.iter().map(|plan| plan.cache_bytes as u64).sum();
+        let storage_scope = format!(
+            "resident={resident_tables}/{},cache={total_cache_bytes},scales={}",
+            table_storage.len(),
+            usize::from(resident_scales),
+        );
         let index = Arc::new(index);
         let stats = Arc::new(Stats::default());
         let table_readers = (load_readers / index.tables.len().max(1)).max(1);
@@ -2858,6 +2868,7 @@ impl Shared {
             index,
             readers,
             stats,
+            storage_scope,
             deferred_caches,
         })
     }
@@ -2881,6 +2892,7 @@ impl Shared {
             context,
             device,
             prepared.stats,
+            prepared.storage_scope,
             pin_cpu_base,
             prefetch,
         )
@@ -2932,6 +2944,7 @@ impl Shared {
         context: usize,
         device: i32,
         stats: Arc<Stats>,
+        storage_scope: String,
         pin_cpu_base: Option<usize>,
         prefetch: bool,
     ) -> Result<Arc<Self>> {
@@ -3076,6 +3089,7 @@ impl Shared {
             ranks,
             max_tokens,
             stats,
+            storage_scope,
         }))
     }
 
@@ -3197,6 +3211,11 @@ pub struct Binding {
     pub(crate) shared: Arc<Shared>,
     pub(crate) rank: usize,
     pub(crate) events: Vec<usize>,
+}
+impl Binding {
+    pub(crate) fn storage_scope(&self) -> &str {
+        &self.shared.storage_scope
+    }
 }
 impl std::fmt::Debug for Binding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

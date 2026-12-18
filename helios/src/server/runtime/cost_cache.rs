@@ -23,7 +23,7 @@ use std::{
 };
 
 type CacheResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const SCHEMA: u32 = 3;
+const SCHEMA: u32 = 4;
 const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +38,7 @@ struct Scope {
     max_sequence_tokens: usize,
     max_active: usize,
     prefill_chunk_size: usize,
+    embedding_table_storage: Option<String>,
     graphs: Vec<String>,
 }
 
@@ -129,6 +130,10 @@ impl Cache {
             max_sequence_tokens: model.limits.max_sequence_tokens,
             max_active: manifest.max_active,
             prefill_chunk_size: model.limits.prefill_chunk_size,
+            embedding_table_storage: manifest
+                .engram
+                .as_ref()
+                .map(|binding| binding.storage_scope().to_owned()),
             graphs,
         };
         // A runtime upgrade replaces the incompatible record instead of
@@ -247,6 +252,7 @@ mod tests {
                 max_sequence_tokens: 262144,
                 max_active: 8,
                 prefill_chunk_size: 4096,
+                embedding_table_storage: None,
                 graphs: vec!["Decode:1".into()],
             },
         };
@@ -332,5 +338,28 @@ mod tests {
         assert!(cache.read_records().is_err());
         fs::write(&cache.path, vec![0; MAX_BYTES as usize + 1]).unwrap();
         assert!(cache.read_records().is_err());
+    }
+
+    #[test]
+    fn embedding_table_storage_scope_mismatch_rejects_cached_record() {
+        let make = |storage: Option<&str>| Scope {
+            core: [1; 32],
+            gpus: vec![[2; 16]],
+            executable: [3; 32],
+            cuda_driver: 12080,
+            kernel_driver: Some("570.124".into()),
+            abi: 6,
+            prepared_sequence_tokens: 262144,
+            max_sequence_tokens: 262144,
+            max_active: 8,
+            prefill_chunk_size: 4096,
+            embedding_table_storage: storage.map(str::to_owned),
+            graphs: vec!["Decode:1".into()],
+        };
+        assert_ne!(
+            make(Some("resident=0/1,cache=67108864,scales=0")),
+            make(Some("resident=1/1,cache=0,scales=0")),
+        );
+        assert_ne!(make(Some("resident=1/1,cache=0,scales=0")), make(None));
     }
 }
