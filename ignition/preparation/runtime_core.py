@@ -531,7 +531,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     numeric_bounds = [*allocations, *(Allocation(f"recorded-{address}", address, size)
         for address, (size, kind) in images.allocations.items() if kind == "device")]
     numeric, parameter_layouts = live_metadata(
-        numeric_bounds, storage.numeric_storage, prepared.buffers, zero_ranges=zero_ranges)
+        numeric_bounds, storage.numeric_storage, prepared.buffers,
+        zero_ranges=zero_ranges, rebuild_weights=getattr(prepared, "rebuild_weights", None))
     # Warmup/binding has finalized expert storage by export time.
     from . import provenance
     provenance.flush_finalizers()

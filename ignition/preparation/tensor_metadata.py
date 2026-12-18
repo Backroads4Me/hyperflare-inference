@@ -149,14 +149,29 @@ def _triton_parameters(kernel):
                  for value in types)
 
 
-def live_metadata(allocations, declared, buffers, *, zero_ranges=()):
+def _clip_to_bounds(spans, bounds, starts):
+    from bisect import bisect_right
+
+    clipped = []
+    for left, right in spans:
+        index = max(0, bisect_right(starts, left) - 1)
+        while index < len(bounds) and bounds[index][0] < right:
+            start, stop = bounds[index]
+            if left < stop:
+                clipped.append((max(left, start), min(right, stop)))
+            index += 1
+    return clipped
+
+
+def live_metadata(allocations, declared, buffers, *, zero_ranges=(), rebuild_weights=None):
     """Collect exact tensor leaves and compiler-declared scalar arguments.
 
     Integer and byte tensors can contain pointers or tensor maps. They remain
-    opaque unless their checkpoint or native-I/O role establishes numeric data.
-    Integer aliases also prevent inferring numeric data from a floating view.
-    Overlapping driver mappings describe coverage, with zero-initialized and
-    declared disposable storage excluded. Views crossing coverage boundaries still classify their covered bytes.
+    opaque unless their checkpoint, declared-weight, or native-I/O role
+    establishes numeric data. Integer aliases also prevent inferring numeric
+    data from a floating view. Overlapping driver mappings describe coverage,
+    with zero-initialized and declared disposable storage excluded. Views
+    crossing coverage boundaries still classify their covered bytes.
     """
     from bisect import bisect_right
     import torch
@@ -190,13 +205,7 @@ def live_metadata(allocations, declared, buffers, *, zero_ranges=()):
             if not floating and not spans:
                 spans = [(address, end)]
             classified = numeric if floating else opaque
-            for left, right in spans:
-                index = max(0, bisect_right(starts, left) - 1)
-                while index < len(bounds) and bounds[index][0] < right:
-                    start, stop = bounds[index]
-                    if left < stop:
-                        classified.append((max(left, start), min(right, stop)))
-                    index += 1
+            classified.extend(_clip_to_bounds(spans, bounds, starts))
         elif type(value) is CompiledKernel:
             layout = _triton_parameters(value)
             if layout is not None:
@@ -204,4 +213,11 @@ def live_metadata(allocations, declared, buffers, *, zero_ranges=()):
     numeric = subtract_ranges(numeric, merge_ranges(opaque))
     numeric.extend(declared.ranges())
     numeric.extend((tensor.data_ptr(), tensor.data_ptr() + tensor.nbytes) for tensor in buffers.values())
+    if rebuild_weights is not None:
+        from .rebuild_manifest import WeightDeclaration, declared_views, usable_weight_tensor
+
+        if isinstance(rebuild_weights, WeightDeclaration):
+            for _, _, tensor, _, _ in declared_views(rebuild_weights):
+                if usable_weight_tensor(tensor):
+                    numeric.extend(_clip_to_bounds(tensor_ranges(tensor), bounds, starts))
     return merge_ranges(numeric), arguments

@@ -1909,6 +1909,73 @@ fn prepare_allocations(
     Ok((allocations, external))
 }
 
+const MAX_CAPTURE_ADDRESS_BITS: u32 = 44;
+
+fn check_retained_allocation_bounds(
+    allocation: &Allocation,
+    device_address_floor: u64,
+    world_size: usize,
+    reservation_granule: u64,
+    is_external: bool,
+) -> ExportResult<()> {
+    if allocation.memory == "device"
+        && allocation.preserve_address
+        && allocation.address < device_address_floor
+    {
+        return Err(invalid(format!(
+            "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x}",
+            allocation.name, allocation.address, device_address_floor
+        )));
+    }
+    if !allocation.preserve_address && allocation.memory != "device" {
+        return Ok(());
+    }
+    // Enforce the 44-bit (16 TiB) virtual address ceiling on every retained
+    // discovered external allocation and on fixed allocations whose rank group
+    // fits inside 44 bits (device/peer for world <= 8; mapped_host for
+    // world <= 4, since larger Linux rank groups place host windows at 32 TiB
+    // and device ranks 8..15 at 16..24 TiB).
+    let enforce_44bit = is_external
+        || match allocation.memory.as_str() {
+            "mapped_host" => world_size <= 4,
+            "device" | "peer" => world_size <= 8,
+            _ => true,
+        };
+    if !enforce_44bit {
+        return Ok(());
+    }
+    let limit = 1u64 << MAX_CAPTURE_ADDRESS_BITS;
+    let end = allocation
+        .address
+        .checked_add(allocation.nbytes)
+        .ok_or_else(|| invalid("retained allocation address overflow"))?;
+    if allocation.memory == "device" {
+        let granule = reservation_granule.max(1 << 30);
+        let res_start = allocation.address & !(granule - 1);
+        let res_end = end
+            .checked_add(granule - 1)
+            .map(|v| v & !(granule - 1))
+            .ok_or_else(|| invalid("retained device reservation overflow"))?;
+        if res_end > limit {
+            return Err(invalid(format!(
+                "retained device allocation {:?} at {:#x}+{:#x} (reservation {res_start:#x}+{:#x}) \
+                 exceeds the {MAX_CAPTURE_ADDRESS_BITS}-bit virtual address limit (ends at {limit:#x})",
+                allocation.name,
+                allocation.address,
+                allocation.nbytes,
+                res_end - res_start
+            )));
+        }
+    } else if end > limit {
+        return Err(invalid(format!(
+            "retained {} allocation {:?} at {:#x}+{:#x} exceeds the {MAX_CAPTURE_ADDRESS_BITS}-bit \
+             virtual address limit (ends at {limit:#x})",
+            allocation.memory, allocation.name, allocation.address, allocation.nbytes
+        )));
+    }
+    Ok(())
+}
+
 fn validate_allocations(allocations: &[Allocation]) -> ExportResult<()> {
     if allocations.is_empty() {
         return Err(invalid("runtime core requires allocations and kernels"));
@@ -4379,15 +4446,17 @@ pub(crate) fn capture_rank(
         store.as_ref(),
         |commits| {
             while let Some(allocation) = reach.take()? {
-                if allocation.memory == "device"
-                    && allocation.preserve_address
-                    && allocation.address < request.device_address_floor
-                {
-                    return Err(invalid(format!(
-                        "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x}",
-                        allocation.name, allocation.address, request.device_address_floor
-                    )));
-                }
+                let is_external = output.external.iter().any(|&(start, len)| {
+                    start < allocation.address.saturating_add(allocation.nbytes)
+                        && allocation.address < start.saturating_add(len)
+                });
+                check_retained_allocation_bounds(
+                    &allocation,
+                    request.device_address_floor,
+                    request.world_size,
+                    request.granularity,
+                    is_external,
+                )?;
                 let file = format!("storage-{}.bin", output.allocations.len());
                 let (source, spans) = write_allocation(
                     &mut downloader,
@@ -8085,5 +8154,118 @@ mod tests {
         cu!(&cuda, "cuCtxDestroy_v2", (Handle), context)?;
         cu!(&cuda, "cuCtxSetCurrent", (Handle), previous as Handle)?;
         result
+    }
+
+    #[test]
+    fn retained_allocation_bounds_enforce_44bit_ceiling_and_floor() {
+        let make = |name: &str, memory: &str, address: u64, nbytes: u64| Allocation {
+            name: name.into(),
+            address,
+            nbytes,
+            alignment: 2 << 20,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: memory.into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let limit = 1u64 << 44;
+        let granule = 2 << 20;
+
+        // Fits right up to the 44-bit boundary (including 1 GiB device reservation rounding).
+        assert!(check_retained_allocation_bounds(
+            &make("device-0", "device", 0x800_0000_0000, 1 << 30),
+            0,
+            1,
+            granule,
+            false,
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("device-top", "device", limit - (1 << 30), 1 << 30),
+            0,
+            8,
+            granule,
+            false,
+        )
+        .is_ok());
+        assert!(check_retained_allocation_bounds(
+            &make("host-top", "mapped_host", limit - (2 << 20), 2 << 20),
+            0,
+            4,
+            granule,
+            false,
+        )
+        .is_ok());
+
+        // Discovered external allocation above 44 bits (including Linux ARM64 0xf34e... range)
+        // is rejected at every world size.
+        for world in [1, 4, 8, 16] {
+            let err = check_retained_allocation_bounds(
+                &make("external-1", "device", 0xf34e_a9c0_0000, 104 << 20),
+                0,
+                world,
+                granule,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("44-bit virtual address limit"), "{err}");
+            assert!(err.contains("0xf34e80000000+0x40000000"), "{err}");
+        }
+
+        // Declared device allocation straddling the 44-bit boundary fails for world <= 8.
+        let err = check_retained_allocation_bounds(
+            &make("device-over", "device", limit - (2 << 20), 4 << 20),
+            0,
+            1,
+            granule,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("44-bit virtual address limit"), "{err}");
+
+        // Declared mapped_host above 44 bits fails for world <= 4, but allows Linux world > 4
+        // 32 TiB host windows.
+        assert!(check_retained_allocation_bounds(
+            &make("host-over", "mapped_host", 0x2000_0000_0000, 2 << 20),
+            0,
+            4,
+            granule,
+            false,
+        )
+        .is_err());
+        assert!(check_retained_allocation_bounds(
+            &make("host-tp8", "mapped_host", 0x2000_0000_0000, 2 << 20),
+            0,
+            8,
+            granule,
+            false,
+        )
+        .is_ok());
+
+        // Declared device ranks 8..15 at 16..24 TiB remain allowed for world > 8.
+        assert!(check_retained_allocation_bounds(
+            &make("device-tp16", "device", 0x1000_0000_0000, 1 << 30),
+            0,
+            16,
+            granule,
+            false,
+        )
+        .is_ok());
+
+        // Floor check remains enforced.
+        let err = check_retained_allocation_bounds(
+            &make("external-low", "device", 0x1_0000_0000, 2 << 20),
+            0x40_0000_0000,
+            1,
+            granule,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("restorable address floor"), "{err}");
     }
 }
