@@ -3871,6 +3871,16 @@ mod tests {
         let driver = Driver::load().unwrap();
         unsafe {
             driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device_count = 0i32;
+            driver
+                .check("cuDeviceGetCount", (driver.device_count)(&mut device_count))
+                .unwrap();
+            if (device_count as usize) < RANKS {
+                eprintln!(
+                    "skipping: only {device_count} CUDA device(s) visible, need {RANKS}"
+                );
+                return;
+            }
             let mut devices = [0i32; RANKS];
             for (rank, dev) in devices.iter_mut().enumerate() {
                 driver

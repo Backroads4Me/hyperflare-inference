@@ -109,7 +109,7 @@ single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and multi-process
 `RankPeers::Processes` (`TensorParallelExecutor`) all enforce the same split
 `(requires_empty_queue, blocks_following)` rules via `can_submit_pending_step` and
 `step_requires_empty_queue`. Multi-process ranks advertise these admission rules through
-rank-control protocol version 12, so mixed-build ranks fail `HELLO` before serving.
+rank-control protocol version 13, so mixed-build ranks fail `HELLO` before serving.
 
 ## 4. Execution modes and preparation diagnostics
 

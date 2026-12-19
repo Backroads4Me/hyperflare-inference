@@ -639,15 +639,20 @@ alongside serving graphs with cross-rank fencing and commit. Live qualification
 also covers Level-2 VMM sleep and wake, successful inference after wake, and
 clean peer drain and close.
 
-CPU fault-injection tests and bounded lifecycle models cover coordinator poison
-and frame drain after an undrained peer copy, and loopback-socket tests cover
-non-blocking multi-host migration overlap, recoverable/undrained peer errors,
-RoCE rollover deferral, and `device_pages` agreement. Live four-GPU SM120 CUDA
-qualification (`cuda_four_gpu_replicated_host_vmm_shared_mapping_and_peer_elision`)
+CPU fault-injection tests and bounded lifecycle models (`DispatchRing.tla` and
+`ParallelProtocol.tla`) cover coordinator poison, prepared-frame resolution,
+trailing-migration peer drain, and frame drain after an undrained peer copy, and
+loopback-socket tests cover non-blocking multi-host migration overlap,
+recoverable/undrained peer errors, RoCE rollover deferral, and `device_pages`
+agreement. Live four-GPU SM120 CUDA qualification
+(`cuda_four_gpu_replicated_host_vmm_shared_mapping_and_peer_elision` and
+`four_gpu_tcp_parallel_overlaps_replicated_kv_migration_with_graphs_and_drains_cleanly`)
 verifies shared physical host-VMM backing (`PROT_READWRITE` on rank zero,
 `PROT_READ` on peers), peer D2H write elision, cross-rank H2D promotion of
-replicated planes, and private per-rank plane isolation. Cross-host multi-node
-serving and eight-GPU shared host-VMM mappings are not yet live-qualified.
+replicated planes, private per-rank plane isolation, and `TensorParallelExecutor`
+plus `serve_rank` over TCP loopback overlapping pipelined CUDA graphs with live
+KV migrations and coordinated `close()` drain. Cross-host multi-node serving and
+eight-GPU shared host-VMM mappings are not yet live-qualified.
 
 **Driver handle compaction (`RS_UNIQUE_HANDLE_RANGE`).** Linux UVM duplicates
 external mappings into a shared NVIDIA RM client limited to 524,288 automatic

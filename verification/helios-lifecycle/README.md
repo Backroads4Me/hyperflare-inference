@@ -247,6 +247,33 @@ a peer serving after an undrained migration failure,
 closing a peer with a migration in flight, or dropping a drained migration error
 from `ThreadedCoordinator::close` is caught immediately.
 
+`ParallelProtocol.tla` checks `TensorParallelExecutor`'s socket-coordinated
+multi-host protocol (`ParallelCoordinator` and `serve_rank_loop` in
+`helios/src/execution/parallel.rs`) across three ranks (rank zero plus two
+peers), two epochs, and one overlapping asynchronous KV page migration. It
+models `PREPARE`/`READY` (including offload-lease deferral via `ready_pending`),
+`COMMIT`, `COMPLETE`, overlapping `MIGRATE_KV`/`MIGRATED_KV` (`Ok`,
+recoverable drained error, and fatal undrained error or timeout), coordinator
+migration timeout, and `DRAIN`/`DRAINED` teardown. Invariants verify
+every-peer readiness before commit (`CommitRequiresEveryPeer`), resolution of
+already-`READY` frames before exiting after an undrained peer migration error or
+timeout so collectives never strand (`NoStrandedCollective`), immediate
+coordinator poisoning before committing or submitting new steps upon observing
+`MIGRATED_KV(ERR_UNDRAINED)` (`UndrainedMigrationStopsServing`), draining
+submitted frames and in-flight migrations before peer exit
+(`NoAbandonedInFlightWork`), consuming trailing `MIGRATED_KV` packets during
+`drain_peers_on_close` before `DRAINED` (`DrainCompletesCleanly`), and bounded
+ordered execution windows (`WindowAndOrder`).
+`execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges`
+drives production `ParallelCoordinator` and `serve_rank_loop` instances over
+loopback `RankStream` channels across overlapping 2-frame pipelines, drained
+migration success and error, peer undrained failure after `READY` resolved by
+`COMMIT`, coordinator poisoning before committing an already-`READY` frame, and
+poisoned close draining surviving peers with trailing `MIGRATED_KV`, emitting a
+25-integer projection checked against `ParallelProtocol.AllowedEdge`. Model and
+Rust source mutations in `check.py --mutations` verify each guard fails when
+bypassed.
+
 The commitment transition represents the marker set after successful peer
 dispatch and local submission. CPU exploration checks its eligibility predicate;
 it does not execute the CUDA calls around that marker. Peer completion insertion

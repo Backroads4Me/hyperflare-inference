@@ -4620,9 +4620,9 @@ impl<'a> Worker<'a> {
                     AsyncKvMigrationStep::Proceed { moved } => {
                         moved_any |= moved;
                         if moved {
-                            // Synchronous migration (e.g. multi-host Parallel promotion) may have
-                            // replaced checkpoint page IDs and freed the prior host pages; force
-                            // `admit_with_host_store` to refresh any cached `incoming.pool_plan`.
+                            // An inline migration completion may have replaced checkpoint page IDs
+                            // and freed prior host pages; force `admit_with_host_store` to refresh
+                            // any cached `incoming.pool_plan`.
                             plan_refreshed = false;
                         }
                     }

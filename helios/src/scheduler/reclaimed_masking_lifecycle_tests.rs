@@ -512,9 +512,9 @@ impl Fixture {
                     panic!("expected demotion plan");
                 };
                 let (src, dst) = plan.pairs[0];
-                // Complete-page migration (`KvMigrationWorker` on local and threaded executors,
-                // `GraphExecutor::migrate_kv_pages` on multi-host parallel executors) overwrites
-                // all `plane.unit_bytes` on `dst` without pre-zeroing, clearing `dst`'s junk bit.
+                // Complete-page migration (`KvMigrationWorker` across local, threaded, and
+                // multi-host parallel executors) overwrites all `plane.unit_bytes` on `dst`
+                // without pre-zeroing, clearing `dst`'s junk bit.
                 self.v_planes[dst.0 as usize] = self.v_planes[src.0 as usize];
                 self.junk_mask &= !(1u64 << dst.0);
                 assert_eq!(self.scheduler.commit_device_demotion(plan).unwrap(), 1);
@@ -542,9 +542,9 @@ impl Fixture {
                     panic!("expected promotion plan");
                 };
                 let (src, dst) = plan.pairs[0];
-                // Complete-page migration (`KvMigrationWorker` on local and threaded executors,
-                // `GraphExecutor::migrate_kv_pages` on multi-host parallel executors) overwrites
-                // all `plane.unit_bytes` on `dst` without pre-zeroing, clearing `dst`'s junk bit.
+                // Complete-page migration (`KvMigrationWorker` across local, threaded, and
+                // multi-host parallel executors) overwrites all `plane.unit_bytes` on `dst`
+                // without pre-zeroing, clearing `dst`'s junk bit.
                 self.v_planes[dst.0 as usize] = self.v_planes[src.0 as usize];
                 self.junk_mask &= !(1u64 << dst.0);
                 // `cp` is quiescent and unpinned by readers, so lenient commit moves its page.

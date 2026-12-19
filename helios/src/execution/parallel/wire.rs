@@ -343,7 +343,7 @@ impl Channel {
         self.wait_until((!idle).then(|| Instant::now() + TIMEOUT))
     }
 
-    fn wait_until(&mut self, deadline: Option<Instant>) -> Result<(u8, Vec<u8>)> {
+    pub fn wait_until(&mut self, deadline: Option<Instant>) -> Result<(u8, Vec<u8>)> {
         if self.nonblocking || deadline.is_none() {
             return self.wait_for_packet(deadline);
         }

@@ -47,7 +47,10 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "DIFFUSION_LIFECYCLE_EDGE ", 37),
           ("GrammarDelivery",
            "grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model",
-           "GRAMMAR_DELIVERY_EDGE ", 20)]
+           "GRAMMAR_DELIVERY_EDGE ", 20),
+          ("ParallelProtocol",
+           "execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges",
+           "PARALLEL_PROTOCOL_EDGE ", 25)]
 SHARED_RESIDENT_CHECK = (
     "SharedResident",
     "engram::reader::tests::shared_process::independent_replicas_share_after_publisher_exit",
@@ -802,6 +805,16 @@ def main():
                  "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
                  "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
                  "MigrationHoldsPinAndTier"),
+                ("ParallelProtocol",
+                 "    /\\ LET hasReadyFrame == before.peerPhase[p] = \"Serving\"\n"
+                 "                            /\\ before.peerPrepared[p] # 0\n"
+                 "                            /\\ before.peerReadySent[p]",
+                 "    /\\ LET hasReadyFrame == FALSE",
+                 "NoStrandedCollective"),
+                ("ParallelProtocol",
+                 "    /\\ \\A p \\in Peers : before.peerMigReplyPending[p] # \"UndrainedErr\"",
+                 "    /\\ TRUE",
+                 "UndrainedMigrationStopsServing"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -1747,6 +1760,71 @@ def main():
                      "                continue;\n"
                      "            }",
                      "draining errored speculative lane must not pollute forecast population"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::peer_undrained_migration_failure_after_ready_resolves_commit_and_drains_without_stranding",
+                [
+                    ("peer exits on undrained migration without resolving READY frame",
+                     "            if let Some(error) = undrained {\n"
+                     "                if prepared.is_some() && !ready_pending {",
+                     "            if let Some(error) = undrained {\n"
+                     "                if false {",
+                     "peer must wait for COMMIT or DRAIN/EOF after sending READY before exiting"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::coordinator_undrained_migration_reply_poisons_before_committing_ready_frame",
+                [
+                    ("coordinator commits READY frame after undrained migration reply",
+                     "                        if let Err(error) = outcome.result {\n"
+                     "                            if !outcome.drained {\n"
+                     "                                // The peer's copy stream did not drain and the peer stops serving.\n"
+                     "                                // Fail immediately so `poll_ranks` poisons before committing any\n"
+                     "                                // READY frame and `poll_kv_migration` blocks further submissions.\n"
+                     "                                self.migration = None;\n"
+                     "                                return Err(error);\n"
+                     "                            }",
+                     "                        if let Err(error) = outcome.result {\n"
+                     "                            if false {\n"
+                     "                                self.migration = None;\n"
+                     "                                return Err(error);\n"
+                     "                            }",
+                     "coordinator must poison before committing READY frame after undrained migration reply"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::drain_peers_on_close_consumes_trailing_migrated_kv_before_drained",
+                [
+                    ("drain_peers_on_close aborts on trailing MIGRATED_KV before DRAINED",
+                     "                Ok((MIGRATED_KV, _)) if !saw_migrated_kv => {",
+                     "                Ok((MIGRATED_KV, _)) if false => {",
+                     "drain_peers_on_close must consume trailing MIGRATED_KV before DRAINED"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::submit_step_early_return_keeps_watchdog_busy_during_in_flight_migration",
+                [
+                    ("submit_step clears watchdog busy while migration is active",
+                     "        let mut wd_guard = WatchdogCallGuard::enter(\n"
+                     "            &self.watchdog_state,\n"
+                     "            !self.pending.is_empty() || self.migration.is_some(),\n"
+                     "        );\n"
+                     "        let Some(descriptor) = self.local.manifest().graphs.get(graph) else {",
+                     "        let mut wd_guard = WatchdogCallGuard::enter(\n"
+                     "            &self.watchdog_state,\n"
+                     "            !self.pending.is_empty(),\n"
+                     "        );\n"
+                     "        let Some(descriptor) = self.local.manifest().graphs.get(graph) else {",
+                     "submit_step early return must not clear watchdog busy while KV migration is active"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

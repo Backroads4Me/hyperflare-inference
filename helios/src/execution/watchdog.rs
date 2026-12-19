@@ -83,6 +83,11 @@ impl WatchdogState {
         self.busy.0.store(false, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(super) fn is_busy(&self) -> bool {
+        self.busy.0.load(Ordering::Acquire)
+    }
+
     pub(super) fn record_progress(&self) {
         self.activity.0.fetch_add(1, Ordering::Release);
     }
