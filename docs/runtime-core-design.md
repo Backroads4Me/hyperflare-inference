@@ -727,9 +727,12 @@ loads when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` (rather than waiting for
 deferred instantiation errors). `FIXED` preserves the captured grid (for
 example, a reduction with a compiled-in `RSPLIT`) and rejects insufficient
 capacity or `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`. `CLAMP_LARGEST_AXIS` and
-legacy `UNSPECIFIED` reduce only the largest axis, rounding down to a positive
-multiple of the effective preferred cluster dimension on that axis (or the
-regular / compile-time required cluster dimension without a preference) across
+legacy `UNSPECIFIED` reduce only the largest axis; when a regular (or
+compile-time required) cluster dimension applies, Helios validates recorded
+grid divisibility (and any effective preferred cluster contract) before
+clamping, then rounds the reduced extent down to a positive multiple of the
+effective preferred cluster dimension on that axis (or the regular /
+compile-time required cluster dimension without a preference) across
 count-based, structured-split, and unpartitioned loads. If no valid reduced grid
 fits—or if CUDA still returns `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` when the
 estimated capacity does not shrink the grid—loading fails closed with a

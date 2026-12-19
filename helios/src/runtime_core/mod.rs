@@ -1155,6 +1155,15 @@ fn plan_cooperative_grid_for_cluster(
     regular_dims: Option<[u32; 3]>,
     preferred_dims: Option<[u32; 3]>,
 ) -> Result<Option<[u32; 3]>> {
+    if let Some(reg_dims) = regular_dims {
+        validate_recorded_cluster_grid_divisibility(
+            graph_name,
+            grid,
+            reg_dims,
+            preferred_dims,
+            codec_hint,
+        )?;
+    }
     let capacity = active_cluster_cta_cap.map_or(sm_capacity, |cap| sm_capacity.min(cap));
     let total_ctas = u64::from(grid[0])
         .checked_mul(u64::from(grid[1]))
@@ -1183,12 +1192,10 @@ fn plan_cooperative_grid_for_cluster(
     }
     let clamped = clamp_cooperative_grid_for_cluster(grid, capacity, regular_dims, preferred_dims)?;
     if clamped == grid {
-        if launch_too_large {
-            return Err(invalid(format!(
-                "graph {graph_name} cooperative kernel {symbol} with grid {grid:?} ({total_ctas} CTAs) was rejected by CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE despite estimated resident capacity {capacity} ({cap_detail}){codec_hint}",
-            )));
-        }
-        return Ok(None);
+        debug_assert!(launch_too_large);
+        return Err(invalid(format!(
+            "graph {graph_name} cooperative kernel {symbol} with grid {grid:?} ({total_ctas} CTAs) was rejected by CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE despite estimated resident capacity {capacity} ({cap_detail}){codec_hint}",
+        )));
     }
     Ok(Some(clamped))
 }
@@ -6009,6 +6016,21 @@ fn validate_grid_cluster_divisibility(
     Ok(())
 }
 
+fn validate_recorded_cluster_grid_divisibility(
+    graph_name: &str,
+    grid: [u32; 3],
+    regular_dims: [u32; 3],
+    preferred_dims: impl IntoIterator<Item = [u32; 3]>,
+    codec_hint: &str,
+) -> Result<()> {
+    validate_grid_cluster_divisibility(graph_name, grid, regular_dims, codec_hint)?;
+    for pref_dims in preferred_dims {
+        validate_preferred_cluster_multiple(Some(graph_name), regular_dims, pref_dims, codec_hint)?;
+        validate_grid_cluster_divisibility(graph_name, grid, pref_dims, codec_hint)?;
+    }
+    Ok(())
+}
+
 fn validate_graph_confirmed_cluster_size(
     graph_name: &str,
     declared_max_cluster: u32,
@@ -6054,25 +6076,41 @@ fn apply_ordered_kernel_node_attributes<'a>(
 ) -> Result<()> {
     let mut prepared = Vec::new();
     let mut regular_cluster_dims: Option<[u32; 3]> = None;
-    let mut preferred_cluster_dims: Option<[u32; 3]> = None;
+    let mut preferred_cluster_dims_all = Vec::new();
     for attribute in replay_attributes {
         let bytes = bind(&attribute.value)?;
         let value = kernel_attribute_words_from_bytes(&bytes)?;
         let cluster_size = if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
-            if let Some((dims, _)) = cluster_dims_from_bytes(&bytes)? {
-                regular_cluster_dims = Some(dims);
+            match cluster_dims_from_bytes(&bytes)? {
+                Some((dims, size)) => {
+                    regular_cluster_dims = Some(dims);
+                    Some(size)
+                }
+                None => None,
             }
-            Some(kernel_cluster_size_from_bytes(&bytes)?)
         } else {
             if attribute.id == CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION
                 && let Some((dims, _)) = preferred_cluster_dims_from_bytes(&bytes)?
             {
-                preferred_cluster_dims = Some(dims);
+                preferred_cluster_dims_all.push(dims);
             }
             None
         };
         prepared.push((attribute, value, cluster_size));
     }
+    // Validate recorded grid divisibility for explicit regular and effective preferred cluster
+    // dimensions BEFORE cooperative clamping so clamping can never turn a malformed recorded grid
+    // (for example [42, 1, 1] with cluster [4, 1, 1] clamped at capacity 40) into an accepted grid.
+    if let Some(reg_dims) = regular_cluster_dims {
+        validate_recorded_cluster_grid_divisibility(
+            ctx.graph_name,
+            params.grid,
+            reg_dims,
+            preferred_cluster_dims_all.iter().copied(),
+            ctx.effective_hint,
+        )?;
+    }
+    let preferred_cluster_dims = preferred_cluster_dims_all.last().copied();
     for (attribute, value, cluster_size) in prepared {
         if let Some(cluster_size) = cluster_size {
             if let Some(partition) = ctx.partition_cluster {
@@ -6153,31 +6191,17 @@ fn apply_count_split_kernel_node_attributes(
     // dimension is present, and must satisfy CUDA's `preferredClusterDim` contract (X/Y positive
     // integer multiples of regular X/Y, Z equal to regular Z, and divides the grid).
     let effective_preferred_dims = if let Some(reg_dims) = regular_cluster_dims {
-        validate_grid_cluster_divisibility(
+        validate_recorded_cluster_grid_divisibility(
             ctx.graph_name,
             params.grid,
             reg_dims,
+            attributes.iter().filter_map(|a| {
+                (a.id == CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION)
+                    .then(|| a.cluster.map(|(dims, _)| dims))
+                    .flatten()
+            }),
             ctx.partition.codec_hint,
         )?;
-        for attr in attributes
-            .iter()
-            .filter(|a| a.id == CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION)
-        {
-            if let Some((pref_dims, _)) = attr.cluster {
-                validate_preferred_cluster_multiple(
-                    Some(ctx.graph_name),
-                    reg_dims,
-                    pref_dims,
-                    ctx.partition.codec_hint,
-                )?;
-                validate_grid_cluster_divisibility(
-                    ctx.graph_name,
-                    params.grid,
-                    pref_dims,
-                    ctx.partition.codec_hint,
-                )?;
-            }
-        }
         attributes.iter().rev().find_map(|attr| {
             (attr.id == CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION)
                 .then(|| attr.cluster.map(|(dims, _)| dims))
@@ -10228,6 +10252,173 @@ mod peer_usage_tests {
             .unwrap();
             assert_eq!(params.grid, [40, 1, 1]);
         }
+
+        // 3. Recorded grid [42, 1, 1] with regular cluster [4, 1, 1] and capacity 40 must fail
+        //    recorded-grid divisibility BEFORE cooperative clamping could shrink it to [40, 1, 1].
+        let mut bad_reg_params = KernelParams {
+            function: null_mut(),
+            grid: [42, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let bad_reg_err = apply_ordered_kernel_node_attributes(
+            ctx_40,
+            [&coop_attr, &cluster_attr],
+            &mut bad_reg_params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("invalid recorded grid must fail before setting attributes"),
+            |_p, _too_large, _reg, _pref| {
+                unreachable!("invalid recorded grid must fail before cooperative clamping")
+            },
+            |_p| unreachable!("invalid recorded grid must not apply clamped params"),
+            |_attr, _status| unreachable!("invalid recorded grid must fail before status check"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_reg_err.contains("not divisible by cluster dimensions"),
+            "{bad_reg_err}"
+        );
+
+        // 4. Recorded grid [12, 1, 1] with regular [4, 1, 1] and preferred [8, 1, 1] must fail
+        //    recorded-grid preferred divisibility BEFORE cooperative clamping at capacity 8 could
+        //    shrink it to [8, 1, 1].
+        let mut pref8_bytes = vec![0u8; 64];
+        pref8_bytes[0..4].copy_from_slice(&8u32.to_le_bytes());
+        pref8_bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        pref8_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let pref8_attr = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+            value: Blob {
+                data: pref8_bytes,
+                relocations: vec![],
+            },
+        };
+        let mut bad_pref_params = KernelParams {
+            function: null_mut(),
+            grid: [12, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let bad_pref_err = apply_ordered_kernel_node_attributes(
+            ctx_40,
+            [&coop_attr, &cluster_attr, &pref8_attr],
+            &mut bad_pref_params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("invalid preferred grid must fail before setting attributes"),
+            |_p, _too_large, _reg, _pref| {
+                unreachable!("invalid preferred grid must fail before cooperative clamping")
+            },
+            |_p| unreachable!("invalid preferred grid must not apply clamped params"),
+            |_attr, _status| unreachable!("invalid preferred grid must fail before status check"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_pref_err.contains("not divisible by cluster dimensions"),
+            "{bad_pref_err}"
+        );
+
+        // 5. Preferred attribute [6, 1, 1] not a multiple of regular [4, 1, 1] fails closed
+        //    before clamping even when grid [24, 1, 1] is divisible by both.
+        let mut pref6_bytes = vec![0u8; 64];
+        pref6_bytes[0..4].copy_from_slice(&6u32.to_le_bytes());
+        pref6_bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        pref6_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let pref6_attr = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+            value: Blob {
+                data: pref6_bytes,
+                relocations: vec![],
+            },
+        };
+        let mut bad_mult_params = KernelParams {
+            function: null_mut(),
+            grid: [24, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let bad_mult_err = apply_ordered_kernel_node_attributes(
+            ctx_40,
+            [&coop_attr, &cluster_attr, &pref6_attr],
+            &mut bad_mult_params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| unreachable!("invalid preferred multiple must fail before setting attrs"),
+            |_p, _too_large, _reg, _pref| {
+                unreachable!("invalid preferred multiple must fail before cooperative clamping")
+            },
+            |_p| unreachable!("invalid preferred multiple must not apply clamped params"),
+            |_attr, _status| unreachable!("invalid preferred multiple must fail before status"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_mult_err.contains("positive integer multiples of regular cluster dimensions"),
+            "{bad_mult_err}"
+        );
+
+        // 6. Preferred attribute 11 without any regular cluster dimension is ineffective in CUDA
+        //    and must not reject [42, 1, 1].
+        let mut pref_only_params = KernelParams {
+            function: null_mut(),
+            grid: [42, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        apply_ordered_kernel_node_attributes(
+            ctx_40,
+            std::iter::once(&pref8_attr),
+            &mut pref_only_params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _val| 0,
+            |_p, _too_large, _reg, _pref| unreachable!("non-cooperative node must not clamp"),
+            |_p| unreachable!("non-cooperative node must not update params"),
+            |_attr, status| {
+                assert_eq!(status, 0);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(pref_only_params.grid, [42, 1, 1]);
+
+        // 7. Compile-time required cluster dimensions validated directly through
+        //    plan_cooperative_grid_for_cluster also reject non-divisible grids before clamping.
+        let compile_time_err = plan_cooperative_grid_for_cluster(
+            [42, 1, 1],
+            40,
+            None,
+            CooperativeGridPolicy::ClampLargestAxis,
+            false,
+            "decode",
+            "compile_time_cluster_coop",
+            1,
+            40,
+            "",
+            Some([4, 1, 1]),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            compile_time_err.contains("not divisible by cluster dimensions"),
+            "{compile_time_err}"
+        );
     }
 
     #[test]

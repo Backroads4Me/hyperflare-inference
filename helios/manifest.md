@@ -98,10 +98,18 @@ reports the graph and partition geometry.
 
 Cooperative capacity is `blocks_per_sm * available_sms`, limited further to
 `active_clusters * regular_cluster_size` for clustered cooperative nodes on a
-count-based compute partition. `FIXED` rejects oversized grids rather than
-changing them. `CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the
-largest axis; on the count-based clustered path its reduced extent must fit a
-positive multiple of the preferred (if effective) or regular cluster dimension.
+count-based compute partition. Helios resolves cooperative residency proactively
+when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` on both partitioned and
+unpartitioned loads. `FIXED` rejects oversized grids or
+`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` rather than changing them.
+`CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the largest axis; when a
+regular (or compile-time required) cluster dimension applies, Helios validates
+recorded grid divisibility before clamping and rounds the reduced extent down to
+a positive multiple of the effective preferred or regular cluster dimension
+across count-based, structured-split, and unpartitioned loads. If no valid
+reduced grid fits—or if CUDA still returns
+`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` when estimated capacity does not
+shrink the grid—loading fails closed with a diagnostic.
 These checks finish before any persistent worker starts. Serving and copy
 streams open on the compute green context via
 `cuCtxFromGreenCtx`, GPU KV-codec streams open on the codec green context, and

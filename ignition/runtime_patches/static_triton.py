@@ -57,8 +57,24 @@ _CAPTURE_COOPERATIVE_POLICIES_LOCAL = threading.local()
 def _validate_cooperative_policy_args(policy: str, min_compute_sms: int | None) -> None:
     if policy not in COOPERATIVE_GRID_POLICIES:
         raise ValueError(f"unsupported cooperative_grid_policy {policy!r}")
-    if min_compute_sms is not None and (type(min_compute_sms) is not int or min_compute_sms < 0):
-        raise ValueError(f"cooperative min_compute_sms must be a nonnegative integer, got {min_compute_sms!r}")
+    if min_compute_sms is not None:
+        if type(min_compute_sms) is not int or min_compute_sms < 0:
+            raise ValueError(
+                f"cooperative min_compute_sms must be a nonnegative integer, got {min_compute_sms!r}"
+            )
+        if policy == "fixed" and min_compute_sms == 0:
+            raise ValueError(
+                "fixed cooperative_grid_policy requires a positive min_compute_sms or None"
+            )
+
+
+def _check_cooperative_policy_conflict(entry: dict[int, str], function: int, policy: str) -> None:
+    previous = entry.get(function)
+    if previous is not None and previous != policy:
+        raise ValueError(
+            f"conflicting cooperative_grid_policy for function {function:#x}: "
+            f"{previous!r} vs {policy!r}"
+        )
 
 
 def declare_cooperative_grid_policy(policy: str, *, min_compute_sms: int | None = None):
@@ -97,12 +113,13 @@ def _declared_cooperative_grid_policy(kernel) -> tuple[str, int | None]:
         if obj is None:
             continue
         policy = getattr(obj, "_flare_cooperative_grid_policy", None)
-        if policy is None:
-            policy = getattr(obj, "cooperative_grid_policy", None)
         if policy is not None:
             min_sms = getattr(obj, "_flare_cooperative_min_compute_sms", None)
-            if min_sms is None:
-                min_sms = getattr(obj, "cooperative_min_compute_sms", None)
+            _validate_cooperative_policy_args(policy, min_sms)
+            return policy, min_sms
+        policy = getattr(obj, "cooperative_grid_policy", None)
+        if policy is not None:
+            min_sms = getattr(obj, "cooperative_min_compute_sms", None)
             _validate_cooperative_policy_args(policy, min_sms)
             return policy, min_sms
     return "fixed", None
@@ -126,12 +143,7 @@ def track_capture_cooperative_policies():
     if succeeded and stack:
         parent = stack[-1]
         for function, policy in entry.items():
-            previous = parent.get(function)
-            if previous is not None and previous != policy:
-                raise ValueError(
-                    f"conflicting cooperative_grid_policy for function {function:#x}: "
-                    f"{previous!r} vs {policy!r}"
-                )
+            _check_cooperative_policy_conflict(parent, function, policy)
         parent.update(entry)
 
 
@@ -145,12 +157,7 @@ def record_cooperative_grid_policy(function: int, policy: str) -> None:
     if not stack:
         return
     entry = stack[-1]
-    previous = entry.get(function)
-    if previous is not None and previous != policy:
-        raise ValueError(
-            f"conflicting cooperative_grid_policy for function {function:#x}: "
-            f"{previous!r} vs {policy!r}"
-        )
+    _check_cooperative_policy_conflict(entry, function, policy)
     entry[function] = policy
 
 
@@ -186,7 +193,7 @@ def _query_cooperative_blocks_per_sm(function: int, block_threads: int, shared_b
 def record_cooperative_kernel_capture(
     function: int,
     *,
-    policy: str = "clamp_largest_axis",
+    policy: str,
     min_compute_sms: int | None = None,
     total_ctas: int | None = None,
     block_threads: int | None = None,
@@ -195,52 +202,57 @@ def record_cooperative_kernel_capture(
 ) -> None:
     """Record cooperative grid policy and minimum SM floor on active capture trackers.
 
-    When ``policy == "clamp_largest_axis"``, ``min_compute_sms`` records only
-    the kernel's explicit minimum SM floor (when positive) and never pins the
-    graph to the export GPU's full SM count. When ``policy == "fixed"``,
-    ``min_compute_sms`` defaults to ``ceil(total_ctas / blocks_per_sm)``.
+    Callers must declare ``policy`` explicitly (``"clamp_largest_axis"`` or
+    ``"fixed"``). When ``policy == "clamp_largest_axis"``, ``min_compute_sms``
+    records only the kernel's explicit minimum SM floor (when positive) and
+    never pins the graph to the export GPU's full SM count. When
+    ``policy == "fixed"``, ``min_compute_sms`` must be a positive integer or
+    ``None`` (in which case the floor defaults to
+    ``ceil(total_ctas / blocks_per_sm)``).
     """
     _validate_cooperative_policy_args(policy, min_compute_sms)
+    if type(function) is not int or function <= 0:
+        raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
+    if total_ctas is not None and (type(total_ctas) is not int or total_ctas <= 0):
+        raise ValueError(f"cooperative total_ctas must be a positive integer, got {total_ctas!r}")
     policy_active = _has_active_cooperative_policy_tracker()
     min_sms_active = _has_active_min_compute_sms_tracker()
     if not policy_active and not min_sms_active:
         return
-    if type(function) is not int or function <= 0:
-        raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
     if policy_active:
-        entry = _CAPTURE_COOPERATIVE_POLICIES_LOCAL.stack[-1]
-        previous = entry.get(function)
-        if previous is not None and previous != policy:
-            raise ValueError(
-                f"conflicting cooperative_grid_policy for function {function:#x}: "
-                f"{previous!r} vs {policy!r}"
-            )
+        _check_cooperative_policy_conflict(
+            _CAPTURE_COOPERATIVE_POLICIES_LOCAL.stack[-1], function, policy
+        )
     required_sms: int | None = None
     if min_sms_active:
         if min_compute_sms is not None:
             if min_compute_sms > 0:
                 required_sms = min_compute_sms
         elif policy == "fixed":
-            if total_ctas is None or int(total_ctas) <= 0:
+            if total_ctas is None:
                 raise ValueError(
-                    f"fixed cooperative capture requires positive total_ctas or explicit min_compute_sms, got {total_ctas!r}"
+                    "fixed cooperative capture requires positive total_ctas or explicit min_compute_sms"
                 )
             resolved_bps = blocks_per_sm
             if resolved_bps is None:
-                if block_threads is None or shared_bytes is None:
+                if block_threads is None or type(block_threads) is not int or block_threads <= 0:
                     raise ValueError(
-                        "fixed cooperative capture occupancy query requires block_threads and shared_bytes"
+                        f"fixed cooperative capture occupancy query requires positive integer block_threads, got {block_threads!r}"
+                    )
+                if shared_bytes is None or type(shared_bytes) is not int or shared_bytes < 0:
+                    raise ValueError(
+                        f"fixed cooperative capture occupancy query requires nonnegative integer shared_bytes, got {shared_bytes!r}"
                     )
                 resolved_bps = _query_cooperative_blocks_per_sm(
                     function,
-                    int(block_threads),
-                    int(shared_bytes),
+                    block_threads,
+                    shared_bytes,
                 )
             elif type(resolved_bps) is not int or resolved_bps <= 0:
                 raise RuntimeError(
                     f"cooperative kernel has invalid occupancy blocks_per_sm={resolved_bps!r}"
                 )
-            required_sms = (int(total_ctas) + int(resolved_bps) - 1) // int(resolved_bps)
+            required_sms = (total_ctas + resolved_bps - 1) // resolved_bps
     if policy_active:
         record_cooperative_grid_policy(function, policy)
     if required_sms is not None:

@@ -226,19 +226,21 @@ dependency before waiting for the auxiliary stream. `ScratchArena.register_paral
 sizes simultaneous preparation workspaces and enforces cooperative SM floors
 (`reserve_sms`) against plans registered with `register_cooperative_plan`.
 
-Cooperative kernels must remain portable across smaller-SM SKUs and CUDA Green
-Context partitions: derive persistent worker or producer-consumer partitions
-from runtime `gridDim` / `tl.num_programs` rather than compile-time CTA counts,
-and declare `COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS` with only the kernel's
-true minimum SM floor in `min_compute_sms`. In
+Cooperative kernels must remain portable across smaller-SM devices and CUDA
+Green Context partitions: derive persistent worker or producer-consumer
+partitions from runtime `gridDim` / `tl.num_programs` rather than compile-time
+CTA counts, and declare `COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS` with only
+the kernel's true minimum SM floor in `min_compute_sms`. In
 [`ignition/runtime_patches/static_triton.py`](../ignition/runtime_patches/static_triton.py),
 use `@declare_cooperative_grid_policy("clamp_largest_axis", min_compute_sms=...)`
-on Triton kernels launched through Inductor's static launcher, or call
-`record_cooperative_kernel_capture(...)` from custom-op launchers instead of
-reading private tracker thread-locals. Undeclared cooperative Triton kernels
-(such as Inductor reductions with compiled-in `RSPLIT`) default to `"fixed"`
-and occupancy-derived full-grid `min_compute_sms` so non-clampable kernels fail
-closed.
+(or set plain `cooperative_grid_policy` / `cooperative_min_compute_sms`
+attributes on kernel objects or metadata) for Triton kernels launched through
+Inductor's static launcher, or call
+`record_cooperative_kernel_capture(function, policy=..., ...)` from custom-op
+launchers instead of reading private tracker thread-locals. Undeclared
+cooperative Triton kernels (such as Inductor reductions with compiled-in
+`RSPLIT`) default to `"fixed"` and occupancy-derived full-grid
+`min_compute_sms` so non-clampable kernels fail closed.
 
 Capture serialized variants (prefill, decode, speculative, maintenance, vision)
 in one shared CUDA graph pool via `capture_forwards`, warming and capturing
