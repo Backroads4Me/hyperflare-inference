@@ -22,12 +22,19 @@ class ExportOptions:
     remote_cache: bool = False
     lcm_atom_dir: Path | None = None
     lcm_shards: int | None = None
+    reserve_kv_codec_sms: bool = False
 
 
 def current_lcm_shards() -> int | None:
     """Return the active unified multi-TP LCM shard count, or None outside unified export."""
     opts = _OPTIONS.get()
     return None if opts is None else opts.lcm_shards
+
+
+def should_reserve_kv_codec_sms() -> bool:
+    """Return True when the active export reserves SMs for the GPU KV codec partition."""
+    opts = _OPTIONS.get()
+    return bool(opts is not None and opts.reserve_kv_codec_sms)
 
 
 @contextmanager
@@ -45,7 +52,7 @@ def bind_export_options(options: ExportOptions | None):
 
 @contextmanager
 def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=None, remote_cache=False,
-                   lcm_atom_dir=None, lcm_shards=None):
+                   lcm_atom_dir=None, lcm_shards=None, reserve_kv_codec_sms=False):
     token = _OPTIONS.set(
         ExportOptions(
             None if cache is None else Path(cache),
@@ -55,6 +62,7 @@ def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=
             remote_cache,
             None if lcm_atom_dir is None else Path(lcm_atom_dir),
             lcm_shards,
+            bool(reserve_kv_codec_sms),
         )
     )
     try:

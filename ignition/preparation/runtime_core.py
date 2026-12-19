@@ -558,7 +558,12 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         and bool(model_contract["cache"].get("codec_layout"))
     )
     if has_codec_layout:
-        from .kv_codec import GPU_CODEC_MODULE_NAME, compile_gpu_codec_cubin
+        from .kv_codec import (
+            GPU_CODEC_MODULE_NAME,
+            codec_sm_headroom_warning,
+            compile_gpu_codec_cubin,
+            query_codec_sm_partition_budget,
+        )
 
         cubin_path = compile_gpu_codec_cubin(
             device=storage.device,
@@ -573,6 +578,27 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             cache_copy["codec_layout"] = layout_copy
             contract_copy["cache"] = cache_copy
             server = {**server, "model_contract": contract_copy}
+        workers = getattr(prepared, "persistent_workers", ())
+        worker_sm_count = max((worker.worker_sm_count for worker in workers), default=0)
+        worker_names = frozenset(worker.name for worker in workers)
+        codec_budget = query_codec_sm_partition_budget(
+            storage.device,
+            worker_sm_count=worker_sm_count,
+        )
+        headroom_warning = codec_sm_headroom_warning(
+            prepared.graphs,
+            codec_budget,
+            worker_graphs=worker_names,
+        )
+        if headroom_warning is not None:
+            import warnings
+
+            warnings.warn(headroom_warning, RuntimeWarning, stacklevel=2)
+            console = getattr(progress, "console", None)
+            if console is not None:
+                console.print(f"Warning: {headroom_warning}", style="yellow", highlight=False)
+            elif progress is not None:
+                progress(f"warning: {headroom_warning}")
     execution_manifest = prepared.export_manifest()
     server = _populate_default_text_outputs(server, execution_manifest)
     request = dict(path=str(path), context=context, rank=storage.rank, granularity=storage.granularity,

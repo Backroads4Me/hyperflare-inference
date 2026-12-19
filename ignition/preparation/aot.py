@@ -1609,9 +1609,23 @@ class ForwardCache:
         self.lock_gpu_clocks = lock_gpu_clocks
         self.options = MappingProxyType(_compile_options(options))
         properties = torch.cuda.get_device_properties(device)
+        effective_sm_count = int(properties.multi_processor_count)
+        from .kv_codec import active_codec_sm_budget
+
+        codec_budget = active_codec_sm_budget(self.device)
+        if codec_budget is not None and codec_budget.feasible:
+            effective_sm_count = min(effective_sm_count, codec_budget.target_compute_sms)
+        try:
+            from b12x._lib.utils.device import active_sm_count_limit
+        except ImportError:
+            active_sm_count_limit = None
+        if active_sm_count_limit is not None:
+            sm_limit = active_sm_count_limit(self.device)
+            if sm_limit is not None:
+                effective_sm_count = min(effective_sm_count, int(sm_limit))
         options = {name: value for name, value in self.options.items() if name != 'compile_threads'}
         key_tail = (options, _b12x_forward_env(), torch_key(), runtime_patches.identity(),
-                    properties.name, properties.major, properties.minor, properties.multi_processor_count)
+                    properties.name, properties.major, properties.minor, effective_sm_count)
         key = hashlib.sha256(pickle.dumps((namespace, *key_tail)))
         from .source_identity import current_source_roots, forward_source_identity
 

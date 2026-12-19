@@ -745,6 +745,15 @@ class CoreStorage:
             self._device_constant_scope = scope
         return persistent_constant_allocator(None, scope=scope)
 
+    def _codec_sm_budget_cm(self):
+        from .core_snapshot import should_reserve_kv_codec_sms
+
+        if not should_reserve_kv_codec_sms():
+            return None
+        from .kv_codec import reserve_codec_sm_budget
+
+        return reserve_codec_sm_budget(self.device)
+
     def close(self):
         """Release persistent mappings after every referencing graph and tensor has drained."""
         if not self._persistent_closed:
@@ -838,6 +847,9 @@ class CoreStorage:
             constant_cm = self._device_constant_allocator_cm()
             if constant_cm is not None:
                 stack.enter_context(constant_cm)
+            codec_sm_cm = self._codec_sm_budget_cm()
+            if codec_sm_cm is not None:
+                stack.enter_context(codec_sm_cm)
         except BaseException:
             stack.close()
             raise
