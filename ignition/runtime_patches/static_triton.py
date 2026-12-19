@@ -54,6 +54,60 @@ COOPERATIVE_GRID_POLICIES = ("clamp_largest_axis", "fixed")
 _CAPTURE_COOPERATIVE_POLICIES_LOCAL = threading.local()
 
 
+def _validate_cooperative_policy_args(policy: str, min_compute_sms: int | None) -> None:
+    if policy not in COOPERATIVE_GRID_POLICIES:
+        raise ValueError(f"unsupported cooperative_grid_policy {policy!r}")
+    if min_compute_sms is not None and (type(min_compute_sms) is not int or min_compute_sms < 0):
+        raise ValueError(f"cooperative min_compute_sms must be a nonnegative integer, got {min_compute_sms!r}")
+
+
+def declare_cooperative_grid_policy(policy: str, *, min_compute_sms: int | None = None):
+    """Declare cooperative grid-scaling metadata on a Triton kernel or autotuner.
+
+    Clamp-safe cooperative Triton kernels that size their work distribution from
+    ``tl.num_programs(0)`` should declare ``policy="clamp_largest_axis"`` and,
+    when applicable, their true minimum SM floor in ``min_compute_sms`` rather
+    than inheriting the fail-closed ``"fixed"`` full-grid default.
+    """
+    _validate_cooperative_policy_args(policy, min_compute_sms)
+
+    def _apply(target):
+        seen: set[int] = set()
+        current = target
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            setattr(current, "_flare_cooperative_grid_policy", policy)
+            setattr(current, "_flare_cooperative_min_compute_sms", min_compute_sms)
+            current = getattr(current, "fn", None)
+        return target
+
+    return _apply
+
+
+def _declared_cooperative_grid_policy(kernel) -> tuple[str, int | None]:
+    candidates = [getattr(kernel, "metadata", None)]
+    src = getattr(kernel, "src", None)
+    fn = getattr(src, "fn", None) if src is not None else None
+    seen: set[int] = set()
+    while fn is not None and id(fn) not in seen:
+        seen.add(id(fn))
+        candidates.append(fn)
+        fn = getattr(fn, "fn", None)
+    for obj in candidates:
+        if obj is None:
+            continue
+        policy = getattr(obj, "_flare_cooperative_grid_policy", None)
+        if policy is None:
+            policy = getattr(obj, "cooperative_grid_policy", None)
+        if policy is not None:
+            min_sms = getattr(obj, "_flare_cooperative_min_compute_sms", None)
+            if min_sms is None:
+                min_sms = getattr(obj, "cooperative_min_compute_sms", None)
+            _validate_cooperative_policy_args(policy, min_sms)
+            return policy, min_sms
+    return "fixed", None
+
+
 @contextmanager
 def track_capture_cooperative_policies():
     """Track per-function cooperative grid policies launched during graph capture."""
@@ -129,39 +183,86 @@ def _query_cooperative_blocks_per_sm(function: int, block_threads: int, shared_b
     return int(blocks_per_sm)
 
 
-def _record_cooperative_capture(self, function, grid_x, grid_y, grid_z) -> None:
+def record_cooperative_kernel_capture(
+    function: int,
+    *,
+    policy: str = "clamp_largest_axis",
+    min_compute_sms: int | None = None,
+    total_ctas: int | None = None,
+    block_threads: int | None = None,
+    shared_bytes: int | None = None,
+    blocks_per_sm: int | None = None,
+) -> None:
+    """Record cooperative grid policy and minimum SM floor on active capture trackers.
+
+    When ``policy == "clamp_largest_axis"``, ``min_compute_sms`` records only
+    the kernel's explicit minimum SM floor (when positive) and never pins the
+    graph to the export GPU's full SM count. When ``policy == "fixed"``,
+    ``min_compute_sms`` defaults to ``ceil(total_ctas / blocks_per_sm)``.
+    """
+    _validate_cooperative_policy_args(policy, min_compute_sms)
     policy_active = _has_active_cooperative_policy_tracker()
     min_sms_active = _has_active_min_compute_sms_tracker()
     if not policy_active and not min_sms_active:
         return
-    total_ctas = int(grid_x) * int(grid_y) * int(grid_z)
-    if total_ctas <= 0:
-        return
-    function_handle = int(function)
-    if function_handle <= 0:
+    if type(function) is not int or function <= 0:
         raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
     if policy_active:
         entry = _CAPTURE_COOPERATIVE_POLICIES_LOCAL.stack[-1]
-        previous = entry.get(function_handle)
-        if previous is not None and previous != "fixed":
+        previous = entry.get(function)
+        if previous is not None and previous != policy:
             raise ValueError(
-                f"conflicting cooperative_grid_policy for function {function_handle:#x}: "
-                f"{previous!r} vs 'fixed'"
+                f"conflicting cooperative_grid_policy for function {function:#x}: "
+                f"{previous!r} vs {policy!r}"
             )
-    required_sms = None
+    required_sms: int | None = None
     if min_sms_active:
-        blocks_per_sm = _query_cooperative_blocks_per_sm(
-            function_handle,
-            int(self.num_warps) * 32,
-            int(self.shared),
-        )
-        required_sms = (total_ctas + blocks_per_sm - 1) // blocks_per_sm
+        if min_compute_sms is not None:
+            if min_compute_sms > 0:
+                required_sms = min_compute_sms
+        elif policy == "fixed":
+            if total_ctas is None or int(total_ctas) <= 0:
+                raise ValueError(
+                    f"fixed cooperative capture requires positive total_ctas or explicit min_compute_sms, got {total_ctas!r}"
+                )
+            resolved_bps = blocks_per_sm
+            if resolved_bps is None:
+                if block_threads is None or shared_bytes is None:
+                    raise ValueError(
+                        "fixed cooperative capture occupancy query requires block_threads and shared_bytes"
+                    )
+                resolved_bps = _query_cooperative_blocks_per_sm(
+                    function,
+                    int(block_threads),
+                    int(shared_bytes),
+                )
+            elif type(resolved_bps) is not int or resolved_bps <= 0:
+                raise RuntimeError(
+                    f"cooperative kernel has invalid occupancy blocks_per_sm={resolved_bps!r}"
+                )
+            required_sms = (int(total_ctas) + int(resolved_bps) - 1) // int(resolved_bps)
     if policy_active:
-        record_cooperative_grid_policy(function_handle, "fixed")
+        record_cooperative_grid_policy(function, policy)
     if required_sms is not None:
         from b12x._lib.utils.device import record_min_compute_sms
 
         record_min_compute_sms(required_sms)
+
+
+def _record_cooperative_capture(self, function, grid_x, grid_y, grid_z) -> None:
+    total_ctas = int(grid_x) * int(grid_y) * int(grid_z)
+    if total_ctas <= 0:
+        return
+    policy = getattr(self, "cooperative_grid_policy", "fixed")
+    min_sms = getattr(self, "cooperative_min_compute_sms", None)
+    record_cooperative_kernel_capture(
+        int(function),
+        policy=policy,
+        min_compute_sms=min_sms,
+        total_ctas=total_ctas,
+        block_threads=int(self.num_warps) * 32,
+        shared_bytes=int(self.shared),
+    )
 
 
 def _attributes_launcher(self):
@@ -224,6 +325,8 @@ def replacements():
             '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
             '    self.launch_cooperative_grid = getattr(kernel.metadata, "launch_cooperative_grid", False)\n'
             '    self.launch_pdl = getattr(kernel.metadata, "launch_pdl", False)\n'
+            '    from ignition.runtime_patches.static_triton import _declared_cooperative_grid_policy\n'
+            '    self.cooperative_grid_policy, self.cooperative_min_compute_sms = _declared_cooperative_grid_policy(kernel)\n'
             '    self._has_tensordesc = False\n',
         ),
     ), allow_applied=True)

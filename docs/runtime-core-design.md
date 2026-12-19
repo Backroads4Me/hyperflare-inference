@@ -721,13 +721,19 @@ partition geometry. This status does not trigger an occupancy retry.
 
 Cooperative grid capacity in CTAs is `blocks_per_sm * available_sms`. For a
 clustered cooperative node on a count-based compute partition, capacity is the
-lesser of that bound and `active_clusters * regular_cluster_size`. `FIXED`
-preserves the captured grid (for example, a reduction with a compiled-in
-`RSPLIT`) and rejects insufficient capacity or `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`.
-`CLAMP_LARGEST_AXIS` and legacy `UNSPECIFIED` reduce only the largest axis. On
-the count-based clustered path, the reduced extent rounds down to a positive
-multiple of the effective preferred cluster dimension on that axis, or the
-regular dimension without a preference. If no such grid fits, loading fails.
+lesser of that bound and `active_clusters * regular_cluster_size`. Helios
+resolves cooperative residency proactively on both partitioned and unpartitioned
+loads when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` (rather than waiting for
+deferred instantiation errors). `FIXED` preserves the captured grid (for
+example, a reduction with a compiled-in `RSPLIT`) and rejects insufficient
+capacity or `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`. `CLAMP_LARGEST_AXIS` and
+legacy `UNSPECIFIED` reduce only the largest axis, rounding down to a positive
+multiple of the effective preferred cluster dimension on that axis (or the
+regular / compile-time required cluster dimension without a preference) across
+count-based, structured-split, and unpartitioned loads. If no valid reduced grid
+fits—or if CUDA still returns `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` when the
+estimated capacity does not shrink the grid—loading fails closed with a
+diagnostic.
 
 Clean core file pages are released before CUDA context creation and after
 payload load (preventing file cache from shrinking reported free DRAM on
