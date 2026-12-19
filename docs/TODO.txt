@@ -319,14 +319,14 @@
     under level-2 sleep (including an `Execution.async_transfers` core). Close
     when verified on physical GB10 or Jetson hardware.
 
-[ ] Support GPU sleep and wake for `Execution.async_transfers` cores on
-    multi-host distributed clusters (`RankExecutor::Parallel`) by splitting
-    multi-host wake into a cross-host VMM remap/channel-start barrier followed
-    by concurrent per-graph `TUNE`/`TUNED` replay with collective health
-    polling, then removing the multi-host `async_transfers` sleep admission
-    rejection in `helios/src/runtime_core/sleep.rs` and
-    `helios/src/server/runtime.rs`. Close when verified end-to-end on a
-    multi-host RoCE cluster.
+[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`, `flare orbit sleep`,
+    `flare orbit wake`) for `Execution.async_transfers` cores on a multi-host
+    RoCE cluster. Cross-host VMM remap/channel-start barrier, concurrent
+    per-graph `TUNE`/`TUNED` replay with collective and async-transfer health
+    polling, and runtime/controller admission support are in place across
+    `helios/src/runtime_core/sleep.rs`, `helios/src/execution/{transport,parallel,ranks}.rs`,
+    and `helios/src/server/{runtime,diffusion_runtime}.rs`. Close when verified
+    end-to-end on physical multi-host RoCE hardware.
 
 [ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
     standalone `AUDIO_PCM_F32` (without a co-emitted `VIDEO_NV12_U8` track).

@@ -24,11 +24,15 @@ its completion records and, for a graph that declares an `OutputReadback` with
 per binding, preceded by an 8-byte count word) so rank zero can verify cross-rank output
 agreement without shipping raw payloads over the control socket; the records and digest
 trailer of one frame must fit the 64 MiB packet. Ranks must match the rank-control protocol
-version (`12`); packet-framing changes do not require core re-export. When idle (no
+version (`13`); packet-framing changes do not require core re-export. When idle (no
 outstanding frames on any rank), rank zero coordinates GPU VMM sleep and wake over
 `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing local and
-peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings and
-peer permissions across all ranks before resuming graph execution. When idle, rank zero also
+peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings,
+peer permissions, and `Execution.async_transfers` channels across all ranks before resuming
+graph execution; for cores declaring `Execution.async_transfers`, rank zero follows the
+cross-host `WAKE`/`WOKEN` remap and channel-start barrier with concurrent per-graph
+`TUNE` (`11`) / `TUNED` (`12`) replay polling collective and async-transfer health before
+marking the runtime awake. When idle, rank zero also
 coordinates online two-tier KV page migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV`
 (`19`), and between-frame RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10,
 11, and 14) over `PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and

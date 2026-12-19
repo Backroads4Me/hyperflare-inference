@@ -1433,6 +1433,9 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         Ok(None)
     }
+    fn replay_wake_tuning(&mut self, _timeout: std::time::Duration) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
 }
 
@@ -1519,6 +1522,9 @@ impl RuntimeExecutor for RankExecutor {
         timeout: std::time::Duration,
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         RankExecutor::wake_peers(self, current_level, timeout)
+    }
+    fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        RankExecutor::replay_wake_tuning(self, timeout)
     }
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
@@ -3398,12 +3404,6 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep is not configured for this runtime",
                 )
             })?;
-        if executor.is_multi_host() && executor.manifest().async_transfers.is_some() {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
-            ));
-        }
         if let Some(current) = self.sleeping_level() {
             if current == level {
                 let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3601,18 +3601,29 @@ impl<'a> Worker<'a> {
             Ok(local) => local,
             Err(err) => {
                 // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
-                // wake peers back up so the cluster returns cleanly to awake.
-                if peer.is_some()
-                    && matches!(err, Error::Admission(_))
-                    && let Err(wake_err) =
+                // wake peers back up so the cluster returns cleanly to awake. On multi-host
+                // `Execution.async_transfers` cores, peers already unmapped their reloadable
+                // `DEVICE_POOL` slabs while rank 0 stayed awake, so fail closed rather than waking
+                // peers without a full-cluster tuning replay.
+                if peer.is_some() && matches!(err, Error::Admission(_)) {
+                    if executor.manifest().async_transfers.is_some() {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep failed on rank 0 after peers slept on an Execution.async_transfers core: {err}"
+                            ),
+                        ));
+                    }
+                    if let Err(wake_err) =
                         executor.wake_peers(level, std::time::Duration::from_secs(600))
-                {
-                    return Err(Error::execution(
-                        ExecutionError::Worker,
-                        format!(
-                            "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
-                        ),
-                    ));
+                    {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
+                            ),
+                        ));
+                    }
                 }
                 return Err(err);
             }
@@ -3681,6 +3692,10 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        // Every rank's VMM backing, restored weights, zeroed DEVICE_POOL/device_completions, and
+        // restarted async-transfer channels are live. Coordinate concurrent per-graph `TUNE`/`TUNED`
+        // replay across multi-host `Execution.async_transfers` ranks before marking the server awake.
+        executor.replay_wake_tuning(wake_timeout)?;
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
