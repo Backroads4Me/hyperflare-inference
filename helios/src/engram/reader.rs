@@ -28,6 +28,13 @@ mod windows;
 const BLOCK: usize = 4096;
 const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
+#[cfg(not(test))]
+const DEFAULT_DISK_DEPTH: usize = DEPTH;
+// Unit tests execute concurrently in one process under a 64 MiB RLIMIT_MEMLOCK ceiling in CI;
+// bound each test DiskReader's io_uring registered staging to 512 KiB without changing
+// production queue depth.
+#[cfg(test)]
+const DEFAULT_DISK_DEPTH: usize = 8;
 const LOAD_CHUNK: usize = 8 << 20;
 pub(crate) const MAX_LOAD_READERS: usize = 16;
 /// Upper bound on preallocated uncached coalesced disk gather scratch bytes per table.
@@ -3024,7 +3031,7 @@ impl Reader {
             stats,
             workers,
             resident_scales,
-            DEPTH,
+            DEFAULT_DISK_DEPTH,
             ThpAdvice::Default,
             MAX_LOAD_READERS,
             None,
@@ -3092,7 +3099,7 @@ impl Reader {
             stats,
             workers,
             resident_scales,
-            DEPTH,
+            DEFAULT_DISK_DEPTH,
             thp,
             load_readers,
             budget,

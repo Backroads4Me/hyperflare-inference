@@ -1593,10 +1593,9 @@ impl Root {
                 continue;
             }
             let staged_inode = inode(&staged_path);
-            let Ok(container) = Container::open(&staged_path) else {
-                continue;
-            };
-            let Ok((slice, length)) = canonical_companion_slice(&container) else {
+            let Ok((slice, length)) = Container::open(&staged_path)
+                .and_then(|container| canonical_companion_slice(&container))
+            else {
                 continue;
             };
 
@@ -9283,6 +9282,15 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn seed_payload_blob(root: &Root, core_dir: &Path, relative: &str, id: PayloadId) {
+        let container = Container::open(&core_dir.join(relative)).unwrap();
+        let (slice, length) = canonical_companion_slice(&container).unwrap();
+        let mut bytes = vec![0u8; length as usize];
+        slice.read_at(0, &mut bytes).unwrap();
+        root.insert_payload(id, length, bytes.as_slice()).unwrap();
+    }
+
     #[test]
     fn prestage_cached_companions_reuses_blobs_survives_corruption_and_handles_concurrent_collect() {
         #[cfg(unix)]
@@ -9323,6 +9331,8 @@ mod tests {
         assert_eq!(weight_id, weight_id_b);
 
         // Seed blobs/ by publishing core A.
+        #[cfg(not(target_os = "linux"))]
+        seed_payload_blob(&root, &core_a, "weights/tp1/rank-0.safetensors", weight_id);
         let seed_staging = root
             .stage_named("owner_2Fprestage-test", "seed-a")
             .unwrap();
@@ -9512,6 +9522,8 @@ mod tests {
         // Restore valid blob and publish a live entry referencing its inode so Root::collect()
         // considers the blob reachable, then verify lock-error propagation.
         remove_file(&blob_path).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        seed_payload_blob(&root, &core_a, "weights/tp1/rank-0.safetensors", weight_id);
         let live_seed = root
             .stage_named("owner_2Fprestage-test", "live-seed")
             .unwrap();
@@ -9754,6 +9766,8 @@ mod tests {
         };
 
         // Seed blobs/ by publishing core A.
+        #[cfg(not(target_os = "linux"))]
+        seed_payload_blob(&root, &core_a, "weights/tp1/rank-0.safetensors", weight_id);
         let seed_staging = root
             .stage_named("owner_2Fsingle-pass-test", "seed")
             .unwrap();
@@ -9882,6 +9896,12 @@ mod tests {
                 "chmod ctime bump must invalidate stale immutable evidence"
             );
         }
+        // Release open handles inside staging_b before committing (required on Windows to
+        // rename the staging directory cleanly).
+        drop(slice);
+        drop(container);
+        drop(file);
+        drop(verified);
         assert!(
             root.deduplicate_staged_payloads_verified(&staging_b, &with_pre)
                 .unwrap()

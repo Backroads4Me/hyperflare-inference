@@ -258,12 +258,6 @@
     Repeat with reordered CUDA_VISIBLE_DEVICES and different GPU architectures
     to check device numbering, download selection, and compatibility filtering.
 
-[ ] Update the hardcoded 31-element dense_gemm parameter-size list in
-    helios/tests/runtime_core_fixture.py so it matches the parameter sizes
-    emitted by b12x kernels, and re-enable
-    tests/preparation/test_core_snapshot.py and
-    tests/preparation/test_runtime_core.py in .github/workflows/gpu-tests.yml.
-
 [ ] Review THIRD_PARTY_NOTICES.md's statement of the terms under which the
     Windows desktop archive redistributes the Windows App SDK and Visual C++
     runtime files. Close when the project owner has approved the wording.

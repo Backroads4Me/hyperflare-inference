@@ -1910,8 +1910,11 @@ mod tests {
                 "timed out polling store: stats={:?}",
                 store.stats()
             );
+            let before = store.stats().progress;
             store.poll(events).unwrap();
-            std::thread::sleep(Duration::from_millis(1));
+            if store.stats().progress == before {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -2657,8 +2660,8 @@ mod tests {
                 )
                 .unwrap();
         }
-        let gate_hold_ms = if cfg!(windows) { 1500 } else { 400 };
-        let prefill_saved_s = if cfg!(windows) { 1.200 } else { 0.350 };
+        let gate_hold_ms = if cfg!(windows) { 2500 } else { 400 };
+        let prefill_saved_s = if cfg!(windows) { 2.400 } else { 0.350 };
         let gate_waiter = Arc::clone(&gate);
         let releaser = std::thread::spawn(move || {
             gate_waiter.wait_offload_waiting(2, Duration::from_secs(10));

@@ -205,7 +205,18 @@ def test_frontend_contract_delimited_args_validation_matches_helios():
     assert minimal["tools"]["args_marker"] == "[ARGS]"
     assert "call_id_marker" not in minimal["tools"]
 
+    # Valid frontend without a tool parser (omits tools submessage on wire).
+    no_tools = contract.frontend(tools=None, **base)
+    assert no_tools["tools"] is None
+    no_tools_pb = json_format.ParseDict(no_tools, p.FrontendContract())
+    assert not no_tools_pb.HasField("tools")
+
     invalid_cases = [
+        # Missing/unknown tool parser kinds and custom markers without a tool parser.
+        dict(tools=0),
+        dict(tools="UNKNOWN_PARSER"),
+        dict(tools=None, tool_open="<t>", tool_close="</t>"),
+        dict(tools=None, tag_separator="\n"),
         # DELIMITED_ARGS_JSON missing required markers or supplying tool_close.
         dict(tools=p.DELIMITED_ARGS_JSON, tool_open="[TOOL_CALLS]"),
         dict(tools=p.DELIMITED_ARGS_JSON, args_marker="[ARGS]"),

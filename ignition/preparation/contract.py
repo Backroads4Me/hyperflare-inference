@@ -337,6 +337,8 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
 
 
 def _tool_parser_kind(tools):
+    if tools is None:
+        return None
     if isinstance(tools, str):
         try:
             value = p.ToolParserKind.Value(tools)
@@ -375,15 +377,20 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
     else:
         if tool_open or tool_close or args_marker or call_id_marker:
             raise ValueError("custom tool delimiters require TAGGED_JSON or DELIMITED_ARGS_JSON")
-    tool_spec = dict(kind=tools_kind, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
-    if tool_open:
-        tool_spec["open"] = tool_open
-    if tool_close:
-        tool_spec["close"] = tool_close
-    if args_marker:
-        tool_spec["args_marker"] = args_marker
-    if call_id_marker:
-        tool_spec["call_id_marker"] = call_id_marker
+    if tools_kind is None:
+        if tag_separator:
+            raise ValueError("tag_separator requires a tool parser")
+        tool_spec = None
+    else:
+        tool_spec = dict(kind=tools_kind, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
+        if tool_open:
+            tool_spec["open"] = tool_open
+        if tool_close:
+            tool_spec["close"] = tool_close
+        if args_marker:
+            tool_spec["args_marker"] = args_marker
+        if call_id_marker:
+            tool_spec["call_id_marker"] = call_id_marker
     return dict(tools=tool_spec,
         reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),

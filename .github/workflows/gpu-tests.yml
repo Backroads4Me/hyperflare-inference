@@ -153,16 +153,8 @@ jobs:
             tests/test_compilation.py \
             tests/test_kv_codec.py \
             -q
-          # `test_core_snapshot.py` and `test_runtime_core.py` depend on
-          # `helios/tests/runtime_core_fixture.py` (pre-existing b12x dense_gemm
-          # parameter-size assertion drift); tracked in docs/TODO.txt.
           failed=0
           while IFS= read -r test_file; do
-            case "$test_file" in
-              tests/preparation/test_core_snapshot.py|tests/preparation/test_runtime_core.py)
-                continue
-                ;;
-            esac
             echo "=== $test_file ==="
             if ! .venv/bin/python -m pytest "$test_file" -q; then
               failed=1
