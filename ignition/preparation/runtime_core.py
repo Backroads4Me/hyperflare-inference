@@ -585,11 +585,17 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             storage.device,
             worker_sm_count=worker_sm_count,
         )
-        headroom_warning = codec_sm_headroom_warning(
-            prepared.graphs,
-            codec_budget,
-            worker_graphs=worker_names,
-        )
+        if codec_budget is None:
+            headroom_warning = (
+                f"could not query CUDA SM resource partition geometry for device {storage.device!r}; "
+                "bundled GPU KV codec min_compute_sms headroom was not verified"
+            )
+        else:
+            headroom_warning = codec_sm_headroom_warning(
+                prepared.graphs,
+                codec_budget,
+                worker_graphs=worker_names,
+            )
         if headroom_warning is not None:
             import warnings
 

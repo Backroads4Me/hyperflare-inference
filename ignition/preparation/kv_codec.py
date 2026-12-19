@@ -37,12 +37,14 @@ def _validate_int(value: object, *, name: str, minimum: int) -> int:
 
 @dataclass(frozen=True)
 class CodecSmPartitionBudget:
-    """SM partition geometry for serve-time GPU KV-codec Green Context isolation.
+    """Baseline SM partition geometry for serve-time GPU KV-codec Green Context isolation.
 
-    Mirrors `helios/src/runtime_core/persistent_worker.rs:plan_sm_split()`:
-    reserves one minimal co-scheduled partition for the GPU KV codec (plus any
-    declared persistent-worker partition) and reports the remaining compute SMs
-    for both CUDA 13.1+ structured backfill splits and CUDA 13.0 count splits.
+    Mirrors the worker/codec reservation and baseline compute-partition sizing of
+    `helios/src/runtime_core/persistent_worker.rs:plan_sm_split()` and
+    `plan_split_by_count()` for CUDA 13.1+ structured backfill splits and CUDA 13.0
+    count splits. Cluster-width validation (`max_cluster_size`), preferred 16-SM
+    compute co-scheduling (`PREFERRED_COMPUTE_COSCHEDULED_SMS`), and CUDA 13.0
+    split-by-count flag step-down remain authoritative in Helios and Heliopause.
     """
 
     total_sms: int
@@ -164,12 +166,12 @@ def query_codec_sm_partition_budget(
             return None
         min_part = int(dev_res.sm.minSmPartitionSize)
         align = int(dev_res.sm.smCoscheduledAlignment)
-        structured_split = hasattr(cuda, "cuDevSmResourceSplit")
-        if structured_split and hasattr(cuda, "cuDriverGetVersion"):
+        structured_split = False
+        if hasattr(cuda, "cuDevSmResourceSplit") and hasattr(cuda, "cuDriverGetVersion"):
             ver_err, driver_version = cuda.cuDriverGetVersion()
             if ver_err == cuda.CUresult.CUDA_SUCCESS:
                 structured_split = int(driver_version) >= _STRUCTURED_SM_SPLIT_MIN_DRIVER_VERSION
-    except Exception:
+    except (RuntimeError, OSError):
         return None
     return compute_codec_sm_partition_budget(
         total_sms,
@@ -178,6 +180,22 @@ def query_codec_sm_partition_budget(
         worker_sm_count=worker_sm_count,
         structured_split=structured_split,
     )
+
+
+def _b12x_limit_active_sm_count():
+    try:
+        from b12x._lib.utils.device import limit_active_sm_count
+    except ImportError:
+        return None
+    return limit_active_sm_count
+
+
+def _b12x_active_sm_count_limit():
+    try:
+        from b12x._lib.utils.device import active_sm_count_limit
+    except ImportError:
+        return None
+    return active_sm_count_limit
 
 
 def active_codec_sm_budget(device: object = None) -> CodecSmPartitionBudget | None:
@@ -192,6 +210,103 @@ def active_codec_sm_budget(device: object = None) -> CodecSmPartitionBudget | No
         return min(stack, key=lambda entry: entry.target_compute_sms)
 
 
+def active_sm_cap(device: object = None) -> int | None:
+    """Return the tightest active SM cap for ``device``, or ``None`` for uncapped/non-CUDA."""
+    ordinal = _resolve_cuda_ordinal(device)
+    if ordinal is None:
+        return None
+    caps: list[int] = []
+    budget = active_codec_sm_budget(ordinal)
+    if budget is not None and budget.feasible:
+        caps.append(budget.target_compute_sms)
+    active_sm_count_limit = _b12x_active_sm_count_limit()
+    if active_sm_count_limit is not None:
+        sm_limit = active_sm_count_limit(ordinal)
+        if sm_limit is not None:
+            caps.append(int(sm_limit))
+    return min(caps) if caps else None
+
+
+def effective_device_sm_count(device: object, physical_sms: int) -> int:
+    """Clamp ``physical_sms`` by any active export SM budget or b12x SM cap on ``device``."""
+    total = _validate_int(physical_sms, name="physical_sms", minimum=1)
+    cap = active_sm_cap(device)
+    return min(total, cap) if cap is not None else total
+
+
+@contextmanager
+def _enter_sm_budget_scope(
+    ordinal: int,
+    *,
+    budget: CodecSmPartitionBudget | None,
+    sm_limit: int | None,
+):
+    limit_active_sm_count = _b12x_limit_active_sm_count()
+    if limit_active_sm_count is None:
+        yield None
+        return
+    with ExitStack() as stack:
+        if sm_limit is not None:
+            stack.enter_context(limit_active_sm_count(sm_limit, device=ordinal))
+        if budget is not None and budget.feasible:
+            with _ACTIVE_CODEC_SM_BUDGET_LOCK:
+                _ACTIVE_CODEC_SM_BUDGETS.setdefault(ordinal, []).append(budget)
+
+            def _pop_budget() -> None:
+                with _ACTIVE_CODEC_SM_BUDGET_LOCK:
+                    entries = _ACTIVE_CODEC_SM_BUDGETS.get(ordinal)
+                    if entries:
+                        for idx in range(len(entries) - 1, -1, -1):
+                            if entries[idx] == budget:
+                                entries.pop(idx)
+                                break
+                        if not entries:
+                            _ACTIVE_CODEC_SM_BUDGETS.pop(ordinal, None)
+
+            stack.callback(_pop_budget)
+        yield budget
+
+
+def snapshot_active_sm_budget(
+    device: object = None,
+) -> tuple[CodecSmPartitionBudget | None, int | None]:
+    """Capture a picklable ``(codec_budget, sm_cap)`` snapshot for spawned compiler workers."""
+    ordinal = _resolve_cuda_ordinal(device)
+    if ordinal is None:
+        return None, None
+    budget = active_codec_sm_budget(ordinal)
+    if budget is not None and not budget.feasible:
+        budget = None
+    return budget, active_sm_cap(ordinal)
+
+
+@contextmanager
+def bind_active_sm_budget(
+    device: object,
+    snapshot: tuple[CodecSmPartitionBudget | None, int | None] = (None, None),
+):
+    """Rebind a parent process's ``snapshot_active_sm_budget`` inside a compiler worker."""
+    budget, sm_cap = snapshot
+    if budget is None and sm_cap is None:
+        yield None
+        return
+    ordinal = _resolve_cuda_ordinal(device)
+    if ordinal is None:
+        yield None
+        return
+    effective_limit = (
+        sm_cap
+        if sm_cap is not None
+        else (budget.target_compute_sms if budget is not None else None)
+    )
+    with _enter_sm_budget_scope(
+        ordinal,
+        budget=budget,
+        sm_limit=effective_limit,
+    ) as active_budget:
+        yield active_budget
+
+
 @contextmanager
 def reserve_codec_sm_budget(device: object = None, *, worker_sm_count: int = 0):
     """Cap b12x active SM counts to the serve-time compute partition for ``device``.
@@ -199,36 +314,21 @@ def reserve_codec_sm_budget(device: object = None, *, worker_sm_count: int = 0):
     Reserves the aligned GPU KV-codec SM partition during preparation, tuning,
     compilation, and CUDA graph capture so spin-barrier and cooperative kernels
     fit inside Helios's serve-time Green Context compute partition without
-    switching the primary CUDA context.
+    switching the primary CUDA context. Yields ``None`` without recording an
+    active budget when ``b12x._lib.utils.device.limit_active_sm_count`` is
+    unavailable.
     """
     ordinal = _resolve_cuda_ordinal(device)
     budget = query_codec_sm_partition_budget(ordinal, worker_sm_count=worker_sm_count)
     if ordinal is None or budget is None or not budget.feasible:
         yield budget
         return
-    with ExitStack() as stack:
-        with _ACTIVE_CODEC_SM_BUDGET_LOCK:
-            _ACTIVE_CODEC_SM_BUDGETS.setdefault(ordinal, []).append(budget)
-
-        def _pop_budget() -> None:
-            with _ACTIVE_CODEC_SM_BUDGET_LOCK:
-                entries = _ACTIVE_CODEC_SM_BUDGETS.get(ordinal)
-                if entries:
-                    for idx in range(len(entries) - 1, -1, -1):
-                        if entries[idx] == budget:
-                            entries.pop(idx)
-                            break
-                    if not entries:
-                        _ACTIVE_CODEC_SM_BUDGETS.pop(ordinal, None)
-
-        stack.callback(_pop_budget)
-        try:
-            from b12x._lib.utils.device import limit_active_sm_count
-        except ImportError:
-            limit_active_sm_count = None
-        if limit_active_sm_count is not None:
-            stack.enter_context(limit_active_sm_count(budget.target_compute_sms, device=ordinal))
-        yield budget
+    with _enter_sm_budget_scope(
+        ordinal,
+        budget=budget,
+        sm_limit=budget.target_compute_sms,
+    ) as active_budget:
+        yield active_budget
 
 
 def codec_sm_headroom_warning(

@@ -479,6 +479,106 @@ def test_compile_pool_propagates_bound_source_roots_to_workers(monkeypatch, tmp_
     assert current_source_roots() == ()
 
 
+def test_compile_pool_propagates_active_sm_budget_to_workers(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+    from contextlib import contextmanager
+    import b12x._lib.utils.device as b12x_dev
+    from torch._inductor.compile_worker import subproc_pool
+    from ignition.preparation import aot, compile_pool, forward_metadata, host_memory, kv_codec
+
+    gb10 = kv_codec.compute_codec_sm_partition_budget(
+        48, min_sm_partition_size=2, sm_coscheduled_alignment=2
+    )
+    monkeypatch.setattr(kv_codec, "query_codec_sm_partition_budget", lambda *_a, **_kw: gb10)
+
+    active_limits: dict[int, list[int]] = {}
+
+    @contextmanager
+    def _fake_limit_active_sm_count(max_sms, *, device=None):
+        assert isinstance(device, int) and not isinstance(device, bool)
+        active_limits.setdefault(device, []).append(int(max_sms))
+        try:
+            yield min(active_limits[device])
+        finally:
+            active_limits[device].pop()
+
+    def _fake_active_sm_count_limit(device=None):
+        assert isinstance(device, int) and not isinstance(device, bool)
+        stack = active_limits.get(device)
+        return min(stack) if stack else None
+
+    monkeypatch.setattr(
+        b12x_dev, "limit_active_sm_count", _fake_limit_active_sm_count, raising=False
+    )
+    monkeypatch.setattr(
+        b12x_dev, "active_sm_count_limit", _fake_active_sm_count_limit, raising=False
+    )
+
+    captured = []
+
+    class Executor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def submit(self, function, *arguments):
+            captured.append((function, arguments))
+            future = Future()
+            future.set_result(None)
+            return future
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (48 << 30, 96 << 30))
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False)
+    )
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 64 << 30)
+    monkeypatch.setattr(subproc_pool, "SubprocPool", Executor)
+    monkeypatch.setattr(compile_pool, "ProcessPoolExecutor", Executor)
+
+    with kv_codec.reserve_codec_sm_budget(0):
+        with compile_pool.CompilePool("cuda:0", workers=1) as pool:
+            pool.submit(SimpleNamespace(), tmp_path / "out.bin")
+
+    assert len(captured) == 1
+    fn, args = captured[0]
+    assert fn is compile_pool._compile_forward
+    assert args[7] == (gb10, 46)
+    assert kv_codec.active_codec_sm_budget(0) is None
+    assert kv_codec.active_sm_cap(0) is None
+
+    observed_worker_state = []
+    monkeypatch.setattr(compile_pool.runtime_patches, "apply", lambda: None)
+    monkeypatch.setattr(torch, "set_num_threads", lambda n: None)
+    monkeypatch.setattr(torch, "set_grad_enabled", lambda flag: None)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda dev: None)
+
+    def fake_loads(_payload):
+        observed_worker_state.append(
+            ("loads", kv_codec.active_codec_sm_budget(0), kv_codec.active_sm_cap(0))
+        )
+        return "forward"
+
+    def fake_aot_forward(forward, *, options=None):
+        observed_worker_state.append(
+            ("aot_forward", kv_codec.active_codec_sm_budget(0), kv_codec.active_sm_cap(0))
+        )
+        return "artifact"
+
+    monkeypatch.setattr(forward_metadata, "loads", fake_loads)
+    monkeypatch.setattr(aot, "aot_forward", fake_aot_forward)
+    monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: None)
+    compile_pool._compile_forward(*args)
+
+    assert observed_worker_state == [
+        ("loads", gb10, 46),
+        ("aot_forward", gb10, 46),
+    ]
+    assert kv_codec.active_codec_sm_budget(0) is None
+    assert kv_codec.active_sm_cap(0) is None
+
+
 @pytest.mark.parametrize("integrated,workers", [(False, 2), (True, 1)])
 def test_compilation_preserves_configured_headroom(monkeypatch, integrated, workers):
     from ignition.preparation import compile_pool, host_memory

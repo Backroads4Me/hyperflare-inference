@@ -15,8 +15,10 @@ from ignition.preparation.cubin import _target_arch
 from ignition.preparation.kv_codec import (
     GPU_CODEC_MODULE_NAME,
     active_codec_sm_budget,
+    active_sm_cap,
     codec_sm_headroom_warning,
     compute_codec_sm_partition_budget,
+    effective_device_sm_count,
     reserve_codec_sm_budget,
 )
 
@@ -171,6 +173,55 @@ def test_codec_sm_headroom_warning_reports_overflow_and_ignores_workers():
     assert "cannot form a compute partition" in infeasible_msg
 
 
+def test_query_codec_sm_partition_budget_structured_split_falls_back_conservatively(monkeypatch):
+    import sys
+    import torch
+    from ignition.preparation import kv_codec
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "init", lambda: None)
+
+    state = {"ver_err": 0, "ver": 13010}
+    fake_res = SimpleNamespace(
+        sm=SimpleNamespace(smCount=188, minSmPartitionSize=8, smCoscheduledAlignment=8)
+    )
+    fake_driver = SimpleNamespace(
+        CUresult=SimpleNamespace(CUDA_SUCCESS=0),
+        CUdevResourceType=SimpleNamespace(CU_DEV_RESOURCE_TYPE_SM=0),
+        cuDeviceGet=lambda ordinal: (0, ordinal),
+        cuDeviceGetDevResource=lambda _dev, _kind: (0, fake_res),
+        cuDevSmResourceSplit=object(),
+        cuDriverGetVersion=lambda: (state["ver_err"], state["ver"]),
+    )
+    fake_cuda_pkg = SimpleNamespace(bindings=SimpleNamespace(driver=fake_driver))
+    monkeypatch.setitem(sys.modules, "cuda", fake_cuda_pkg)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", fake_cuda_pkg.bindings)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", fake_driver)
+
+    b_131 = kv_codec.query_codec_sm_partition_budget(0)
+    assert b_131 is not None and b_131.structured_split is True
+    assert b_131.target_compute_sms == 180
+
+    # Non-CUDA_SUCCESS from cuDriverGetVersion falls back conservatively to count split (176).
+    state["ver_err"] = 1
+    b_err = kv_codec.query_codec_sm_partition_budget(0)
+    assert b_err is not None and b_err.structured_split is False
+    assert b_err.target_compute_sms == 176
+
+    # CUDA 13.0 driver (< 13010) also uses count split.
+    state["ver_err"] = 0
+    state["ver"] = 13000
+    b_130 = kv_codec.query_codec_sm_partition_budget(0)
+    assert b_130 is not None and b_130.structured_split is False
+    assert b_130.target_compute_sms == 176
+
+    # Driver symbol RuntimeError returns None gracefully.
+    fake_driver.cuDeviceGetDevResource = lambda *_a: (_ for _ in ()).throw(
+        RuntimeError("symbol not found")
+    )
+    assert kv_codec.query_codec_sm_partition_budget(0) is None
+
+
 def test_reserve_codec_sm_budget_tracks_active_budget_and_limits_b12x(monkeypatch):
     from ignition.preparation import kv_codec
 
@@ -200,6 +251,12 @@ def test_reserve_codec_sm_budget_tracks_active_budget_and_limits_b12x(monkeypatc
         assert recorded_limits == [("enter", 46, 0)]
     assert active_codec_sm_budget(0) is None
     assert recorded_limits == [("enter", 46, 0), ("exit", 46, 0)]
+
+    # When b12x lacks limit_active_sm_count, do not record an unenforced budget.
+    monkeypatch.setattr(kv_codec, "_b12x_limit_active_sm_count", lambda: None)
+    with reserve_codec_sm_budget(0) as unenforced:
+        assert unenforced is None
+        assert active_codec_sm_budget(0) is None
 
 
 def test_core_storage_codec_sm_budget_cm_follows_export_options(monkeypatch, tmp_path):
@@ -232,6 +289,7 @@ def test_core_storage_codec_sm_budget_cm_follows_export_options(monkeypatch, tmp
 
 def test_forward_cache_key_distinguishes_codec_sm_budget(monkeypatch, tmp_path):
     import torch
+    import b12x._lib.utils.device as b12x_dev
     from ignition.preparation import aot, kv_codec
 
     props = SimpleNamespace(name="NVIDIA GB10", major=12, minor=1, multi_processor_count=48)
@@ -243,13 +301,53 @@ def test_forward_cache_key_distinguishes_codec_sm_budget(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(kv_codec, "query_codec_sm_partition_budget", lambda *_a, **_kw: gb10)
 
+    active_limits: dict[int, list[int]] = {}
+    queried_ordinals: list[object] = []
+
+    @contextmanager
+    def _fake_limit_active_sm_count(max_sms, *, device=None):
+        assert isinstance(device, int) and not isinstance(device, bool)
+        active_limits.setdefault(device, []).append(int(max_sms))
+        try:
+            yield min(active_limits[device])
+        finally:
+            active_limits[device].pop()
+
+    def _fake_active_sm_count_limit(device=None):
+        queried_ordinals.append(device)
+        assert isinstance(device, int) and not isinstance(device, bool)
+        stack = active_limits.get(device)
+        return min(stack) if stack else None
+
+    monkeypatch.setattr(
+        b12x_dev, "limit_active_sm_count", _fake_limit_active_sm_count, raising=False
+    )
+    monkeypatch.setattr(
+        b12x_dev, "active_sm_count_limit", _fake_active_sm_count_limit, raising=False
+    )
+
+    # Non-CUDA devices (e.g. device="cpu") bypass b12x SM-limit queries completely.
+    cpu_cache = aot.ForwardCache(namespace={"k": "v"}, device="cpu", root=tmp_path)
+    assert cpu_cache._key_tail[-1] == 48
+    assert queried_ordinals == []
+    assert active_sm_cap("cpu") is None
+    assert effective_device_sm_count("cpu", 48) == 48
+
     uncapped = aot.ForwardCache(namespace={"k": "v"}, device=torch.device("cuda", 0), root=tmp_path)
+    assert queried_ordinals == [0]
     with reserve_codec_sm_budget(0):
         capped = aot.ForwardCache(namespace={"k": "v"}, device=torch.device("cuda", 0), root=tmp_path)
+        with _fake_limit_active_sm_count(44, device=0):
+            tighter = aot.ForwardCache(
+                namespace={"k": "v"}, device=torch.device("cuda", 0), root=tmp_path
+            )
 
     assert uncapped.root != capped.root
+    assert capped.root != tighter.root
     assert uncapped._key_tail[-1] == 48
     assert capped._key_tail[-1] == 46
+    assert tighter._key_tail[-1] == 44
+    assert all(isinstance(item, int) and item == 0 for item in queried_ordinals)
 
 
 def test_export_model_warns_on_codec_sm_headroom_overflow(monkeypatch, tmp_path):
@@ -326,6 +424,12 @@ def test_export_model_warns_on_codec_sm_headroom_overflow(monkeypatch, tmp_path)
 
     assert _run_export(46, has_codec=True) == []
     assert _run_export(48, has_codec=False) == []
+
+    # Failed SM partition geometry query surfaces an explicit unverified-headroom warning.
+    monkeypatch.setattr(kv_codec, "query_codec_sm_partition_budget", lambda *_a, **_kw: None)
+    unverified = _run_export(46, has_codec=True)
+    assert len(unverified) == 1
+    assert "could not query CUDA SM resource partition geometry" in unverified[0]
 
 
 def test_cli_export_reserves_kv_codec_sms_only_for_paged_kv_recipes(monkeypatch, tmp_path):
@@ -412,9 +516,5 @@ def test_query_and_reserve_codec_sm_budget_live_gpu():
     with reserve_codec_sm_budget(0) as active:
         assert active == budget
         assert active_codec_sm_budget(0) == budget
-        # When b12x supports limit_active_sm_count, active SMs are capped to target_compute_sms.
-        import b12x._lib.utils.device as b12x_dev
-
-        if hasattr(b12x_dev, "limit_active_sm_count"):
-            assert get_active_sm_count(0) == min(baseline, budget.target_compute_sms)
+        assert get_active_sm_count(0) == min(baseline, budget.target_compute_sms)
     assert get_active_sm_count(0) == baseline

@@ -156,19 +156,29 @@ def allocate_workers(resources, counts, hosts):
 
 
 @_defer_full_collection()
-def _compile_forward(payload, device, options, path, num_threads, grad_enabled, extra_roots=()):
+def _compile_forward(
+    payload,
+    device,
+    options,
+    path,
+    num_threads,
+    grad_enabled,
+    extra_roots=(),
+    sm_budget=(None, None),
+):
     runtime_patches.apply()
     from .aot import _StageCompilePayload, _save_compiled_function, aot_forward
     from .device_binding import bind_device
     from .forward_metadata import loads
+    from .kv_codec import bind_active_sm_budget
     from .source_identity import source_roots as bind_source_roots
 
     torch.set_num_threads(num_threads)
     torch.set_grad_enabled(grad_enabled)
     torch.cuda.set_device(device)
-    # Propagate bound source roots into spawned workers so guard pickling strips
-    # unguarded attributes on external recipe objects identically to the parent.
-    with bind_source_roots(extra_roots):
+    # Propagate bound source roots and active SM budgets into spawned workers so
+    # guard pickling and active-SM queries match the parent rank.
+    with bind_source_roots(extra_roots), bind_active_sm_budget(device, sm_budget):
         # A lent forward's metadata names its owner's GPU; it loads bound to this worker's.
         with bind_device(device):
             loaded = loads(payload)
@@ -223,6 +233,7 @@ class CompilePool:
     def submit_payload(self, payload, path):
         """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`."""
         from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
+        from .kv_codec import snapshot_active_sm_budget
         from .source_identity import current_source_roots
 
         if self.pool is None:
@@ -232,8 +243,10 @@ class CompilePool:
             else:
                 self.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
         extra_roots = tuple((label, str(root)) for label, root in current_source_roots())
+        sm_budget = snapshot_active_sm_budget(self.device)
         return self.pool.submit(_compile_forward, payload, self.device, self.options, str(path),
-                                torch.get_num_threads(), torch.is_grad_enabled(), extra_roots)
+                                torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
+                                sm_budget)
 
     def __enter__(self):
         return self
