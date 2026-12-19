@@ -620,16 +620,16 @@ system-prompt roots demote last), and decode-bound prefix hits
 (`!prompt_logprobs && max_new_tokens >= 8`) promote host pages back into device
 VRAM and refresh the admission plan in place while reserving device pages for
 new prompt tail and Selene inbound pages; a background demotion also restores
-free device pages when fewer than 10 percent remain. Local and threaded ranks
-copy pages on a per-rank lowest-priority copy stream that overlaps graph
-execution, gated by the shared `CopyEngineGate`
+free device pages when fewer than 10 percent remain. Local, threaded, and
+socket-coordinated multi-host ranks copy pages on a per-rank lowest-priority
+copy stream (`KvMigrationWorker`) that overlaps graph execution, gated by the
+shared `CopyEngineGate`
 ([scheduling runtime](scheduling-runtime-design.md#online-kv-tiering-at-admission)).
-Rank zero of a threaded group commits a migration only after the local copy and
-all peer copies succeed. A peer that cannot confirm copy-stream drain reports
-the failure, stops accepting work, drains submitted frames and exits. Peer loss,
-an undrained copy or a missed reply deadline poisons the coordinator and
-requires peer drain. Socket-coordinated multi-host ranks migrate synchronously
-and only with no frame outstanding.
+Rank zero of a threaded or multi-host group commits a migration only after the
+local copy and all peer copies succeed. A peer that cannot confirm copy-stream
+drain reports the failure, stops accepting work, drains submitted frames and
+exits. Peer loss, an undrained copy or a missed reply deadline poisons the
+coordinator and requires peer drain.
 
 Two-tier VMM mapping is live-qualified on single-GPU SM103/SM120 and single-host
 TP=2 SM120. On one SM120 GPU, `flare run` with 32 device and 224 host KV pages
@@ -640,11 +640,14 @@ also covers Level-2 VMM sleep and wake, successful inference after wake, and
 clean peer drain and close.
 
 CPU fault-injection tests and bounded lifecycle models cover coordinator poison
-and frame drain after an undrained peer copy. CPU tests cover shared replicated
-host backing with read-only peer mappings (`PROT_READ`), cross-host migration
-and `device_pages` agreement (loopback sockets for multi-host tests). None of
-these cases is live-qualified across GPUs. A single-GPU CUDA test exercises
-peer write elision without a second rank mapping the shared handle.
+and frame drain after an undrained peer copy, and loopback-socket tests cover
+non-blocking multi-host migration overlap, recoverable/undrained peer errors,
+RoCE rollover deferral, and `device_pages` agreement. Live four-GPU SM120 CUDA
+qualification (`cuda_four_gpu_replicated_host_vmm_shared_mapping_and_peer_elision`)
+verifies shared physical host-VMM backing (`PROT_READWRITE` on rank zero,
+`PROT_READ` on peers), peer D2H write elision, cross-rank H2D promotion of
+replicated planes, and private per-rank plane isolation. Cross-host multi-node
+serving and eight-GPU shared host-VMM mappings are not yet live-qualified.
 
 **Driver handle compaction (`RS_UNIQUE_HANDLE_RANGE`).** Linux UVM duplicates
 external mappings into a shared NVIDIA RM client limited to 524,288 automatic

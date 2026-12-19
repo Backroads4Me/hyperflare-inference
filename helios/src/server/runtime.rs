@@ -4239,7 +4239,6 @@ impl<'a> Worker<'a> {
             || self.proactive_demotion_exhausted
             || self.draining_for_sleep
             || !executor.supports_kv_page_migration()
-            || (executor.is_multi_host() && executor.outstanding() > 0)
         {
             return Ok(false);
         }
@@ -4610,10 +4609,7 @@ impl<'a> Worker<'a> {
             let mut moved_any = false;
             if let Some(exec) = executor
                 .as_deref_mut()
-                .filter(|e| {
-                    e.supports_kv_page_migration()
-                        && (!e.is_multi_host() || e.outstanding() == 0)
-                })
+                .filter(|e| e.supports_kv_page_migration())
                 && self.scheduler.has_host_kv_tier()
             {
                 match self.prepare_async_kv_migration_for_admission(

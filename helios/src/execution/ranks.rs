@@ -385,8 +385,7 @@ impl RankExecutor {
                 executor.start_kv_migration(pairs, priority, required_fence)
             }
             RankExecutorInner::Parallel(executor) => {
-                executor.migrate_kv_pages(pairs)?;
-                Ok(super::kv_migration::KvMigrationStart::Completed)
+                executor.start_kv_migration(pairs, priority, required_fence)
             }
         }
     }
@@ -412,7 +411,7 @@ impl RankExecutor {
                 Ok(outcome)
             }
             RankExecutorInner::Threaded(executor) => executor.poll_kv_migration(),
-            RankExecutorInner::Parallel(_) => Ok(None),
+            RankExecutorInner::Parallel(executor) => executor.poll_kv_migration(),
         }
     }
 

@@ -23,12 +23,13 @@ use std::{
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, RankStream, SleepController,
     SleepLevel, SleepOutcome, Upload, WakeOutcome,
+    kv_migration::{KvMigrationOutcome, KvMigrationStart},
     threaded::protocol,
     watchdog::{
         RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard, WatchdogState,
     },
 };
-use crate::{AdmissionError, Error, Result, Shutdown, cache::Fence};
+use crate::{AdmissionError, Error, Result, Shutdown, cache::Fence, offload::OffloadPriority};
 use wire::*;
 
 fn encode_recoverable_error(err: &Error) -> Vec<u8> {
@@ -194,11 +195,33 @@ trait ParallelRankEngine {
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
     }
+    #[cfg(test)]
     fn migrate_kv_pages(
         &mut self,
         _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         Ok(())
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        _priority: OffloadPriority,
+        _required_fence: Fence,
+    ) -> Result<KvMigrationStart> {
+        #[cfg(test)]
+        self.migrate_kv_pages(pairs)?;
+        #[cfg(not(test))]
+        let _ = pairs;
+        Ok(KvMigrationStart::Completed)
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        Ok(None)
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn migration_in_flight(&self) -> bool {
+        false
     }
     fn needs_collective_rollover(&self) -> bool {
         false
@@ -282,11 +305,26 @@ impl ParallelRankEngine for GraphExecutor {
     fn synchronize_idle(&self) -> Result<()> {
         GraphExecutor::synchronize_idle(self)
     }
+    #[cfg(test)]
     fn migrate_kv_pages(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         GraphExecutor::migrate_kv_pages(self, pairs)
+    }
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        priority: OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<KvMigrationStart> {
+        GraphExecutor::start_kv_migration(self, pairs, priority, required_fence)
+    }
+    fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        GraphExecutor::poll_kv_migration(self)
+    }
+    fn migration_in_flight(&self) -> bool {
+        GraphExecutor::migration_in_flight(self)
     }
     fn needs_collective_rollover(&self) -> bool {
         GraphExecutor::needs_collective_rollover(self)
@@ -305,10 +343,21 @@ impl ParallelRankEngine for GraphExecutor {
     }
 }
 
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+struct InFlightParallelMigration {
+    local_done: bool,
+    peer_done: Vec<bool>,
+    peers_remaining: usize,
+    first_error: Option<Error>,
+    all_drained: bool,
+    started: Instant,
+}
+
 struct ParallelCoordinator<E: ParallelRankEngine> {
     local: E,
     peers: Vec<Peer>,
     pending: VecDeque<Pending>,
+    migration: Option<InFlightParallelMigration>,
     prepare_buf: Vec<u8>,
     #[cfg(unix)]
     last_activity: Instant,
@@ -464,6 +513,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             local,
             peers,
             pending: VecDeque::with_capacity(2),
+            migration: None,
             prepare_buf: Vec::new(),
             #[cfg(unix)]
             last_activity: Instant::now(),
@@ -568,11 +618,18 @@ impl TensorParallelExecutor {
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    pub(crate) fn migrate_kv_pages(
+    pub(crate) fn start_kv_migration(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
-        self.0.migrate_kv_pages(pairs)
+        priority: OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<KvMigrationStart> {
+        self.0.start_kv_migration(pairs, priority, required_fence)
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        self.0.poll_kv_migration()
     }
 
     pub fn close(&mut self) -> Shutdown {
@@ -632,7 +689,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     }
 
     fn park(&self) -> bool {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.migration.is_none() {
             return false;
         }
         if self
@@ -643,12 +700,22 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return true;
         }
         // A local fence wake on an active frame cannot signal peer READY for a
-        // second, uncommitted frame; service the peer sockets instead of local.park().
+        // second, uncommitted frame or an in-flight KV migration; service peer
+        // sockets instead of local.park().
         let awaiting_peer_handoff = self.local.outstanding() == 0
             || self.pending.iter().any(|frame| !frame.committed);
         #[cfg(unix)]
         {
-            let slice = if awaiting_peer_handoff {
+            let slice = if self.pending.is_empty() {
+                // Only KV migration is in flight: use a short poll slice when local rank 0 is
+                // also copying so local completion is not delayed behind peer socket polls.
+                let local_busy = self.migration.as_ref().is_some_and(|m| !m.local_done);
+                Some(if local_busy {
+                    Duration::from_micros(50)
+                } else {
+                    COORDINATOR_HANDOFF_POLL_SLICE
+                })
+            } else if awaiting_peer_handoff {
                 Some(COORDINATOR_HANDOFF_POLL_SLICE)
             } else {
                 self.local.park_sleep_hint()
@@ -660,11 +727,15 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 let mut fds = [0 as std::os::fd::RawFd; 16];
                 let mut fd_count = 0usize;
                 for (index, peer) in self.peers.iter().enumerate() {
-                    let waited = self.pending.iter().any(|frame| {
+                    let waited_frame = self.pending.iter().any(|frame| {
                         (!frame.committed && !frame.ready[index])
                             || (frame.committed && frame.completions[index + 1].is_none())
                     });
-                    if waited && fd_count < fds.len() {
+                    let waited_migration = self
+                        .migration
+                        .as_ref()
+                        .is_some_and(|m| !m.peer_done[index]);
+                    if (waited_frame || waited_migration) && fd_count < fds.len() {
                         fds[fd_count] = peer.channel.stream.raw_fd();
                         fd_count += 1;
                     }
@@ -674,7 +745,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 }
             }
         }
-        if awaiting_peer_handoff {
+        if self.pending.is_empty() || awaiting_peer_handoff {
             return false;
         }
         self.local.park()
@@ -687,7 +758,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
-            && !(self.reset_pending && !self.pending.is_empty())
+            && !(self.reset_pending && (!self.pending.is_empty() || self.migration.is_some()))
             && window_available(&self.pending, grammar, self.local.manifest())
             && self.local.can_submit(grammar)
     }
@@ -700,7 +771,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     ) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
-            && !(self.reset_pending && !self.pending.is_empty())
+            && !(self.reset_pending && (!self.pending.is_empty() || self.migration.is_some()))
             && protocol::can_submit_pending_step(
                 &self.pending,
                 graph,
@@ -766,6 +837,10 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         if self.pending.is_empty()
             && (self.reset_pending || self.local.needs_collective_rollover())
         {
+            if self.migration.is_some() {
+                self.reset_pending = true;
+                return Ok(None);
+            }
             self.rollover_collectives()?;
         }
         let Some(fence) = self.local.validate_submission_step(
@@ -827,64 +902,151 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    fn migrate_kv_pages(
+    fn start_kv_migration(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
+        priority: OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<KvMigrationStart> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
         if self.shutdown.is_some() {
             return Err(invalid("tensor-parallel executor is closed"));
         }
-        if !self.pending.is_empty() || self.local.outstanding() != 0 {
-            return Err(invalid("cannot migrate KV pages while frames are outstanding"));
+        if self.migration.is_some() {
+            return Err(invalid("KV page migration is already in flight"));
         }
         if pairs.is_empty() {
-            return Ok(());
+            return Ok(KvMigrationStart::Completed);
         }
-        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
-        let payload = encode_page_pairs(pairs);
-        let mut first_error: Option<Error> = None;
-        let mut sent = vec![false; self.peers.len()];
-        for (peer, did_send) in self.peers.iter_mut().zip(&mut sent) {
-            match peer.channel.send(MIGRATE_KV, &payload) {
-                Ok(()) => *did_send = true,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
+        let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        if self.pending.is_empty() && self.reset_pending {
+            self.rollover_collectives()?;
+        }
+        // Dispatch to peers before starting local rank 0 so peer ranks overlap immediately.
+        let payload = encode_kv_migration_request(pairs, priority, required_fence);
+        for peer in &mut self.peers {
+            if let Err(error) = peer.channel.send(MIGRATE_KV, &payload) {
+                self.poison = Some(error.clone());
+                return Err(error);
             }
         }
-        let local_result = if first_error.is_none() {
-            self.local.migrate_kv_pages(pairs)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = local_result {
-            first_error.get_or_insert(error);
-        }
-        for (peer, did_send) in self.peers.iter_mut().zip(sent) {
-            if !did_send {
-                continue;
-            }
-            match peer.channel.receive(MIGRATED_KV) {
-                Ok(reply) if reply.is_empty() => {}
-                Ok(_) => {
-                    first_error.get_or_insert_with(|| {
-                        invalid("unexpected rank KV migration reply payload")
-                    });
-                }
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
+        let (local_done, first_error, all_drained) =
+            match self.local.start_kv_migration(pairs, priority, required_fence) {
+                Ok(KvMigrationStart::Completed) => (true, None, true),
+                Ok(KvMigrationStart::Pending) => (false, None, true),
+                Err(error) => (true, Some(error), true),
+            };
+        #[cfg(unix)]
+        {
+            self.last_activity = Instant::now();
         }
         self.watchdog_state.record_progress();
-        if let Some(error) = first_error {
+        if local_done && self.peers.is_empty() {
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+            return Ok(KvMigrationStart::Completed);
+        }
+        self.migration = Some(InFlightParallelMigration {
+            local_done,
+            peer_done: vec![false; self.peers.len()],
+            peers_remaining: self.peers.len(),
+            first_error,
+            all_drained,
+            started: Instant::now(),
+        });
+        wd_guard.keep_busy = true;
+        Ok(KvMigrationStart::Pending)
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        if self.migration.is_none() {
+            return Ok(None);
+        }
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("tensor-parallel executor is closed"));
+        }
+        let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, true);
+        if let Err(error) = self.poll_peer_channels() {
             self.poison = Some(error.clone());
+            self.migration = None;
             return Err(error);
         }
-        Ok(())
+        if let Some(state) = self.migration.as_mut()
+            && !state.local_done
+        {
+            match self.local.poll_kv_migration() {
+                Ok(Some(outcome)) => {
+                    state.local_done = true;
+                    state.all_drained &= outcome.drained;
+                    if let Err(error) = outcome.result {
+                        state.first_error.get_or_insert(error);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    state.local_done = true;
+                    state.all_drained = false;
+                    state.first_error.get_or_insert(error);
+                }
+            }
+        }
+        let finished = self
+            .migration
+            .as_ref()
+            .is_some_and(|s| s.local_done && s.peers_remaining == 0);
+        if finished {
+            let state = self.migration.take().unwrap();
+            self.watchdog_state.record_progress();
+            wd_guard.keep_busy = !self.pending.is_empty();
+            if let Some(error) = state.first_error {
+                if !state.all_drained {
+                    self.poison = Some(error.clone());
+                }
+                return Ok(Some(KvMigrationOutcome::err(error, state.all_drained)));
+            }
+            return Ok(Some(KvMigrationOutcome::ok()));
+        }
+        if let Some(state) = self.migration.as_ref()
+            && state.started.elapsed() > self.timeout
+        {
+            let error = invalid("rank KV migration response deadline expired");
+            self.poison = Some(error.clone());
+            self.migration = None;
+            return Err(error);
+        }
+        wd_guard.keep_busy = true;
+        Ok(None)
+    }
+
+    /// Starts a migration and polls it to completion.
+    #[cfg(test)]
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        match self.start_kv_migration(pairs, OffloadPriority::Urgent, Fence(0))? {
+            KvMigrationStart::Completed => Ok(()),
+            KvMigrationStart::Pending => loop {
+                if let Some(outcome) = self.poll_kv_migration()? {
+                    if let Err(error) = outcome.result {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                    return Ok(());
+                }
+                if !self.park() {
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            },
+        }
     }
 
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -898,8 +1060,10 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         if self.shutdown.is_some() {
             return Err(invalid("tensor-parallel executor is closed"));
         }
-        let mut wd_guard =
-            WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        let mut wd_guard = WatchdogCallGuard::enter(
+            &self.watchdog_state,
+            !self.pending.is_empty() || self.migration.is_some(),
+        );
         let outcome = match self.poll_ranks(allow_rollover) {
             Ok(None) => Ok(None),
             Ok(Some(completion)) => {
@@ -911,12 +1075,123 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 Err(error)
             }
         };
-        wd_guard.keep_busy = !self.pending.is_empty();
+        wd_guard.keep_busy = !self.pending.is_empty() || self.migration.is_some();
         outcome
     }
 
+    fn poll_peer_channels(&mut self) -> Result<()> {
+        for (index, peer) in self.peers.iter_mut().enumerate() {
+            peer.channel.nonblocking(true)?;
+            let result = (|| -> Result<()> {
+                while let Some((tag, bytes)) = peer.channel.poll()? {
+                    if tag == READY {
+                        let (fence, graph) = read_identity(&bytes)?;
+                        ready_frame(&mut self.pending, index, fence, graph)?;
+                        #[cfg(unix)]
+                        {
+                            self.last_activity = Instant::now();
+                        }
+                        self.watchdog_state.record_progress();
+                    } else if tag == COMPLETE {
+                        let mut reader = Reader(&bytes);
+                        let fence = Fence(reader.number()? as u64);
+                        let graph = reader.number()?;
+                        let timing = wire::timing(&mut reader)?;
+                        let proposal_confidence = wire::proposal_confidence(
+                            &mut reader,
+                            self.local.manifest().request_capacity(),
+                            self.local.manifest().completion_token_capacity,
+                        )?;
+                        let speculative_survival = wire::speculative_survival(
+                            &mut reader,
+                            self.local.manifest().request_capacity(),
+                            self.local.manifest().completion_token_capacity,
+                        )?;
+                        let completion_bytes = self.local.manifest().completion_bytes();
+                        if reader.0.len() < completion_bytes {
+                            return Err(invalid("rank completion size differs from its ABI"));
+                        }
+                        let allow_audio_output_samples = self
+                            .local
+                            .manifest()
+                            .allows_audio_output_samples(graph);
+                        let records = super::transport::decode_records_with_options(
+                            reader.bytes(completion_bytes)?,
+                            fence,
+                            self.local.manifest().request_capacity(),
+                            self.local.manifest().completion_fields(),
+                            allow_audio_output_samples,
+                        )?;
+                        let output_digests =
+                            wire::output_digests(&mut reader, self.local.manifest(), graph)?;
+                        reader.end()?;
+                        let completion = FrameCompletion {
+                            logprobs: None,
+                            prompt_logprobs: None,
+                            proposal_confidence,
+                            speculative_survival,
+                            outputs: Vec::new(),
+                            video_outputs: Vec::new(),
+                            fence,
+                            graph_index: graph,
+                            timing,
+                            records,
+                        };
+                        protocol::record_peer_completion(&mut self.pending, index, completion)?;
+                        if let Some(frame) =
+                            self.pending.iter_mut().find(|frame| frame.fence == fence)
+                        {
+                            frame.peer_output_digests[index] = output_digests;
+                        }
+                        #[cfg(unix)]
+                        {
+                            self.last_activity = Instant::now();
+                        }
+                        self.watchdog_state.record_progress();
+                    } else if tag == MIGRATED_KV {
+                        let outcome = decode_kv_migration_outcome(index + 1, &bytes)?;
+                        let Some(state) = self.migration.as_mut() else {
+                            return Err(invalid(format!(
+                                "rank {} sent unexpected KV migration reply with no migration in flight",
+                                index + 1
+                            )));
+                        };
+                        if state.peer_done[index] || state.peers_remaining == 0 {
+                            return Err(invalid(format!(
+                                "rank {} sent duplicate KV migration reply",
+                                index + 1
+                            )));
+                        }
+                        state.peer_done[index] = true;
+                        state.peers_remaining -= 1;
+                        state.all_drained &= outcome.drained;
+                        if let Err(error) = outcome.result {
+                            state.first_error.get_or_insert(error);
+                        }
+                        #[cfg(unix)]
+                        {
+                            self.last_activity = Instant::now();
+                        }
+                        self.watchdog_state.record_progress();
+                    } else {
+                        return Err(invalid("unexpected rank message"));
+                    }
+                }
+                Ok(())
+            })();
+            #[cfg(not(unix))]
+            peer.channel.nonblocking(false)?;
+            result?;
+        }
+        Ok(())
+    }
+
     fn poll_ranks(&mut self, allow_rollover: bool) -> Result<Option<FrameCompletion>> {
-        if allow_rollover && self.reset_pending && self.pending.is_empty() {
+        if allow_rollover
+            && self.reset_pending
+            && self.pending.is_empty()
+            && self.migration.is_none()
+        {
             self.rollover_collectives()?;
         }
         if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
@@ -938,66 +1213,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             self.watchdog_state.record_progress();
         }
-        for (index, peer) in self.peers.iter_mut().enumerate() {
-            peer.channel.nonblocking(true)?;
-            let result = (|| -> Result<()> {
-                while let Some((tag, bytes)) = peer.channel.poll()? {
-                    if tag == READY {
-                        let (fence, graph) = read_identity(&bytes)?;
-                        ready_frame(&mut self.pending, index, fence, graph)?;
-                        #[cfg(unix)]
-                        {
-                            self.last_activity = Instant::now();
-                        }
-                        self.watchdog_state.record_progress();
-                    } else if tag == COMPLETE {
-                        let mut reader = Reader(&bytes);
-                        let fence = Fence(reader.number()? as u64);
-                        let graph = reader.number()?;
-                        let timing = wire::timing(&mut reader)?;
-                        let proposal_confidence = wire::proposal_confidence(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
-                        let speculative_survival = wire::speculative_survival(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
-                        let completion_bytes = self.local.manifest().completion_bytes();
-                        if reader.0.len() < completion_bytes {
-                            return Err(invalid("rank completion size differs from its ABI"));
-                        }
-                        let allow_audio_output_samples = self
-                            .local
-                            .manifest()
-                            .allows_audio_output_samples(graph);
-                        let records = super::transport::decode_records_with_options(
-                            reader.bytes(completion_bytes)?,
-                            fence,
-                            self.local.manifest().request_capacity(),
-                            self.local.manifest().completion_fields(),
-                            allow_audio_output_samples,
-                        )?;
-                        let output_digests = wire::output_digests(&mut reader, self.local.manifest(), graph)?;
-                        reader.end()?;
-                        let completion = FrameCompletion {
-                            logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
-                            outputs: Vec::new(),
-                            video_outputs: Vec::new(),
-                            fence, graph_index: graph, timing,
-                            records,
-                        };
-                        protocol::record_peer_completion(&mut self.pending, index, completion)?;
-                        if let Some(frame) = self.pending.iter_mut().find(|frame| frame.fence == fence) {
-                            frame.peer_output_digests[index] = output_digests;
-                        }
-                        #[cfg(unix)]
-                        {
-                            self.last_activity = Instant::now();
-                        }
-                        self.watchdog_state.record_progress();
-                    } else { return Err(invalid("unexpected rank message")); }
-                }
-                Ok(())
-            })();
-            #[cfg(not(unix))]
-            peer.channel.nonblocking(false)?;
-            result?;
-        }
+        self.poll_peer_channels()?;
         for frame in &mut self.pending {
             if frame.committed { continue; }
             if !protocol::ready_to_commit(frame) { break; }
@@ -1069,8 +1285,8 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
-        if !self.pending.is_empty() || self.local.outstanding() != 0 {
-            let error = invalid("cannot roll over collectives while frames are outstanding");
+        if !self.pending.is_empty() || self.local.outstanding() != 0 || self.migration.is_some() {
+            let error = invalid("cannot roll over collectives while frames or KV migrations are outstanding");
             self.poison = Some(error.clone());
             return Err(error);
         }
@@ -1126,9 +1342,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     }
 
     fn synchronize_idle(&self) -> Result<()> {
-        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+        if !self.pending.is_empty() || self.local.outstanding() != 0 || self.migration.is_some() {
             return Err(invalid(
-                "cannot synchronize parallel executor while frames are outstanding",
+                "cannot synchronize parallel executor while frames or KV migrations are outstanding",
             ));
         }
         self.local.synchronize_idle()
@@ -1149,9 +1365,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
-        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+        if !self.pending.is_empty() || self.local.outstanding() != 0 || self.migration.is_some() {
             return Err(invalid(
-                "cannot run idle rank control while frames are outstanding",
+                "cannot run idle rank control while frames or KV migrations are outstanding",
             ));
         }
         if sync_local {
@@ -1381,20 +1597,33 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             return shutdown.clone();
         }
         self.watchdog_state.begin_close();
+        // A drained migration failure leaves the executor serviceable, so close still drains
+        // every rank cleanly but reports the copy error in `Shutdown::error`.
+        let mut migration_error = None;
         let pending_result = (|| -> Result<()> {
-            while !self.pending.is_empty() {
-                self.poll_inner(false)?;
-                if !self.pending.is_empty() && !self.park() {
-                    std::thread::yield_now();
+            while !self.pending.is_empty() || self.migration.is_some() {
+                if !self.pending.is_empty() {
+                    self.poll_inner(false)?;
+                }
+                if self.migration.is_some()
+                    && let Some(KvMigrationOutcome {
+                        result: Err(error), ..
+                    }) = self.poll_kv_migration()?
+                {
+                    migration_error.get_or_insert(error);
+                }
+                if (!self.pending.is_empty() || self.migration.is_some()) && !self.park() {
+                    std::thread::sleep(Duration::from_micros(50));
                 }
             }
             Ok(())
         })();
         self.watchdog_state.record_progress();
         let poison = self.poison.clone();
-        // When no frame remains pending, send DRAIN to idle peers even on poisoned close so
-        // healthy peers synchronize their local streams instead of hitting raw socket EOF,
-        // while keeping local abandoned and withholding RELEASE to preserve FailureRetainsOwnership.
+        // When no frame or migration remains pending, send DRAIN to idle peers even on poisoned
+        // close so healthy peers synchronize their local streams instead of hitting raw socket
+        // EOF, while keeping local abandoned and withholding RELEASE to preserve
+        // FailureRetainsOwnership.
         let drain_result = match pending_result {
             Ok(()) => drain_peers_on_close(&mut self.peers, Some(&self.watchdog_state)),
             Err(error) => Err(error),
@@ -1406,7 +1635,13 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         self.watchdog_state.record_progress();
         let shutdown = match result {
             Err(error) => self.local.abandon(error),
-            Ok(()) => self.local.close(),
+            Ok(()) => {
+                let mut shutdown = self.local.close();
+                if shutdown.error.is_none() {
+                    shutdown.error = migration_error;
+                }
+                shutdown
+            }
         };
         if shutdown.drained {
             // All GPU streams have drained. A lost release can retain a peer's
@@ -1530,6 +1765,53 @@ fn startup_message<E: ParallelRankEngine>(channel: &mut Channel, executor: &mut 
     Ok(Some(bytes))
 }
 
+/// Poll this peer's migration. A poll error (such as a disconnected worker) leaves the copy
+/// stream state unknown and is reported as an undrained failure so submitted frames still drain.
+fn poll_rank_migration<E: ParallelRankEngine>(executor: &mut E) -> Option<KvMigrationOutcome> {
+    executor
+        .poll_kv_migration()
+        .unwrap_or_else(|error| Some(KvMigrationOutcome::err(error, false)))
+}
+
+/// Error of a migration whose copy stream could not be drained; this peer must stop serving.
+fn undrained_migration_error(outcome: &KvMigrationOutcome) -> Option<Error> {
+    match &outcome.result {
+        Err(error) if !outcome.drained => Some(error.clone()),
+        _ => None,
+    }
+}
+
+/// Drain graph frames already submitted on a peer before abandoning after an undrained migration.
+fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
+    executor: &mut E,
+    channel: &mut Channel,
+    leases: &mut crate::offload::PeerGraphLeases,
+    started: &mut VecDeque<Instant>,
+    completion_buf: &mut Vec<u8>,
+    watchdog_state: &Arc<WatchdogState>,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while executor.outstanding() != 0 {
+        if let Some(completed) = executor.poll()? {
+            leases.release_through(completed.fence);
+            started.pop_front();
+            wire::completion_into(&completed, completion_buf);
+            wire::append_output_digests(completion_buf, &completed.outputs);
+            let _ = channel.send(COMPLETE, completion_buf);
+            watchdog_state.record_progress();
+            continue;
+        }
+        if Instant::now() >= deadline {
+            return Err(invalid("rank graph completion deadline expired during drain"));
+        }
+        if !executor.park() {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+    Ok(())
+}
+
 fn serve_rank_loop<E: ParallelRankEngine>(
     executor: &mut E,
     channel: &mut Channel,
@@ -1543,12 +1825,14 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     let mut prepared: Option<(Fence, usize, bool, bool, Vec<OwnedUpload>)> = None;
     let mut ready_pending = false;
     let mut prepared_at: Option<Instant> = None;
+    let mut migration_started: Option<Instant> = None;
     let mut started = VecDeque::new();
     let mut completion_buf = Vec::new();
     let mut idle_since: Option<Instant> = None;
     let mut roce_paused = false;
     loop {
-        let active = executor.outstanding() != 0 || prepared.is_some();
+        let migrating = migration_started.is_some() || executor.migration_in_flight();
+        let active = executor.outstanding() != 0 || prepared.is_some() || migrating;
         if active {
             watchdog_state.mark_busy();
         } else {
@@ -1581,7 +1865,26 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             }
             match tag {
                 DRAIN if bytes.is_empty() => {
-                    if active { return Err(invalid("rank drain arrived with outstanding frames")); }
+                    if executor.outstanding() != 0 || prepared.is_some() {
+                        return Err(invalid("rank drain arrived with outstanding frames"));
+                    }
+                    let mig_start = Instant::now();
+                    while migration_started.is_some() || executor.migration_in_flight() {
+                        if let Some(outcome) = poll_rank_migration(executor) {
+                            let undrained = undrained_migration_error(&outcome);
+                            let reply = encode_kv_migration_outcome(&outcome);
+                            let _ = channel.send(MIGRATED_KV, &reply);
+                            watchdog_state.record_progress();
+                            if let Some(error) = undrained {
+                                return Err(error);
+                            }
+                            break;
+                        }
+                        if mig_start.elapsed() > timeout {
+                            return Err(invalid("rank KV migration drain deadline expired"));
+                        }
+                        std::thread::sleep(Duration::from_micros(50));
+                    }
                     let shutdown = executor.close();
                     if !shutdown.drained {
                         return Err(shutdown.error.unwrap_or_else(|| invalid("rank did not drain")));
@@ -1753,12 +2056,25 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     if roce_paused {
                         return Err(invalid("rank KV migration arrived while RoCE collectives are paused"));
                     }
-                    if active {
-                        return Err(invalid("rank KV migration arrived with outstanding frames"));
+                    if migration_started.is_some() || executor.migration_in_flight() {
+                        return Err(invalid("rank KV migration arrived while another migration is in flight"));
                     }
-                    let pairs = decode_page_pairs(&bytes)?;
-                    executor.migrate_kv_pages(&pairs)?;
-                    channel.send(MIGRATED_KV, &[])?;
+                    let (priority, required_fence, pairs) = decode_kv_migration_request(&bytes)?;
+                    match executor.start_kv_migration(&pairs, priority, required_fence) {
+                        Ok(KvMigrationStart::Completed) => {
+                            let reply = encode_kv_migration_outcome(&KvMigrationOutcome::ok());
+                            channel.send(MIGRATED_KV, &reply)?;
+                        }
+                        Ok(KvMigrationStart::Pending) => {
+                            migration_started = Some(Instant::now());
+                        }
+                        Err(error) => {
+                            let reply = encode_kv_migration_outcome(
+                                &KvMigrationOutcome::err(error, true),
+                            );
+                            channel.send(MIGRATED_KV, &reply)?;
+                        }
+                    }
                     watchdog_state.record_progress();
                 }
                 PAUSE_ROCE if bytes.is_empty() => {
@@ -1797,6 +2113,31 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             channel.send(COMPLETE, &completion_buf)?;
             watchdog_state.record_progress();
         }
+        if (migration_started.is_some() || executor.migration_in_flight())
+            && let Some(outcome) = poll_rank_migration(executor)
+        {
+            progress = true;
+            migration_started = None;
+            let undrained = undrained_migration_error(&outcome);
+            let reply = encode_kv_migration_outcome(&outcome);
+            let send_result = channel.send(MIGRATED_KV, &reply);
+            watchdog_state.record_progress();
+            if let Some(error) = undrained {
+                // The copy stream may still be writing pages, so this rank stops serving: it
+                // drains frames already submitted and exits without accepting further steps.
+                let _ = drain_peer_outstanding_frames(
+                    executor,
+                    channel,
+                    leases,
+                    &mut started,
+                    &mut completion_buf,
+                    watchdog_state,
+                    timeout,
+                );
+                return Err(error);
+            }
+            send_result?;
+        }
         if ready_pending && !leases.should_drain_for_offload() {
             progress = true;
             if let Some((fence, graph, _, _, _)) = prepared.as_ref() {
@@ -1813,7 +2154,11 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         if started.front().is_some_and(|time| time.elapsed() > timeout) {
             return Err(invalid("rank graph completion deadline expired"));
         }
-        let still_active = executor.outstanding() != 0 || prepared.is_some();
+        if migration_started.is_some_and(|time| time.elapsed() > timeout) {
+            return Err(invalid("rank KV migration completion deadline expired"));
+        }
+        let still_migrating = migration_started.is_some() || executor.migration_in_flight();
+        let still_active = executor.outstanding() != 0 || prepared.is_some() || still_migrating;
         if !still_active {
             idle_since = None;
             continue;
@@ -1825,7 +2170,8 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         }
         let waited = idle_since.get_or_insert_with(Instant::now).elapsed();
         if prepared.is_some() && !ready_pending && executor.outstanding() == 0 {
-            // Pure handoff wait: no GPU work in flight, waiting strictly for COMMIT.
+            // Pure handoff wait: no GPU work in flight, waiting strictly for COMMIT (and
+            // polling an overlapping KV migration at 50 us intervals if active).
             if waited < HANDOFF_SPIN_BUDGET {
                 std::hint::spin_loop();
             } else {
@@ -1838,13 +2184,21 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                                 "rank commit deadline expired after preparation",
                             ));
                         }
-                        let _ = channel
-                            .poll_readable_once(remaining.min(PEER_COMMIT_POLL_SLICE))?;
+                        let cap = if still_migrating {
+                            Duration::from_micros(50)
+                        } else {
+                            PEER_COMMIT_POLL_SLICE
+                        };
+                        let _ = channel.poll_readable_once(remaining.min(cap))?;
                     }
                 }
                 #[cfg(not(unix))]
                 {
-                    std::thread::yield_now();
+                    if still_migrating {
+                        std::thread::sleep(Duration::from_micros(50));
+                    } else {
+                        std::thread::yield_now();
+                    }
                 }
             }
         } else if ready_pending {
@@ -1852,6 +2206,17 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             if !executor.park() {
                 std::hint::spin_loop();
                 std::thread::yield_now();
+            }
+        } else if executor.outstanding() == 0 && still_migrating {
+            // Only KV migration is in flight: wake immediately on incoming PREPARE/DRAIN,
+            // otherwise poll migration completion every 50 us.
+            #[cfg(unix)]
+            {
+                let _ = channel.poll_readable_once(Duration::from_micros(50))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::thread::sleep(Duration::from_micros(50));
             }
         } else {
             // Active GPU frame in flight and socket may deliver pipelined PREPARE or COMMIT.

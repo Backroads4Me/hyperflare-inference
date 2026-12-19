@@ -628,15 +628,14 @@ Admission then rejects a request whose own page reservation exceeds
 `device_pages` with `AdmissionError::Context`, and a request plus inbound-restore
 demand above it with `AdmissionError::Capacity`, before evicting any checkpoint.
 
-Inter-tier migration copies run while graph frames execute. On local and
-threaded executors, each rank copies on a dedicated lowest-priority CUDA stream
-(`KvMigrationWorker`) in quanta of at most 8 MiB, each entered through the
-shared `CopyEngineGate`, and the runtime polls the batch without blocking graph
-submission. One batch is in flight at a time. A batch starts only after the
-last GPU fence that wrote or read each source checkpoint has completed; its
-source checkpoints stay pinned and its destination pages stay outside
-`free_pages` until the copy finishes. Socket-coordinated multi-host (`Parallel`)
-executors migrate synchronously and only when `executor.outstanding() == 0`.
+Inter-tier migration copies run while graph frames execute across local,
+threaded, and socket-coordinated multi-host (`Parallel`) executors. Each rank
+copies on a dedicated lowest-priority CUDA stream (`KvMigrationWorker`) in
+quanta of at most 8 MiB, each entered through the shared `CopyEngineGate`, and
+the runtime polls the batch without blocking graph submission. One batch is in
+flight at a time. A batch starts only after the last GPU fence that wrote or
+read each source checkpoint has completed; its source checkpoints stay pinned
+and its destination pages stay outside `free_pages` until the copy finishes.
 Migration starts only for admission candidates that `can_admit_planned`
 accepts, so rejected requests never mutate VRAM:
 
@@ -693,9 +692,8 @@ the page directly to `free_pages` without zeroing. Reclaimed pages therefore
 re-enter allocation carrying whatever prior row bytes (such as `0x7F`/`0xFF`
 FP8 E4M3FN NaN) occupy that backing storage, and are reused without pre-zeroing
 across GPU request allocations, `HostStore::fetch` prefix restores, and
-two-tier device↔host migrations (`KvMigrationWorker` on local and threaded
-executors, `GraphExecutor::migrate_kv_pages` on multi-host `Parallel`
-executors).
+two-tier device↔host migrations (`KvMigrationWorker` across local, threaded,
+and multi-host `Parallel` executors).
 Complete-page transfers (published checkpoint migrations and full-page writes)
 overwrite all destination `plane.unit_bytes`, whereas partial GPU request
 allocations and any stored page carrying unwritten tail bytes retain prior

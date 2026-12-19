@@ -3852,6 +3852,337 @@ mod tests {
                 .all(|p| p.chunks.iter().all(|c| c.shared_host_group.is_none() && !c.read_only))
         );
     }
+
+    #[test]
+    #[ignore = "requires four assigned CUDA_VISIBLE_DEVICES GPUs"]
+    fn cuda_four_gpu_replicated_host_vmm_shared_mapping_and_peer_elision() {
+        use super::super::{
+            driver::Driver,
+            format::{Allocation, Context},
+        };
+        use crate::cache::PageId;
+        use crate::execution::kv_migration::{
+            KV_MIGRATION_QUANTUM_BYTES, KvMigrationStart, KvMigrationWorker,
+            expand_kv_migration_quanta,
+        };
+        use crate::offload::{CopyEngineGate, OffloadPriority};
+
+        const RANKS: usize = 4;
+        let driver = Driver::load().unwrap();
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut devices = [0i32; RANKS];
+            for (rank, dev) in devices.iter_mut().enumerate() {
+                driver
+                    .check("cuDeviceGet", (driver.device)(dev, rank as i32))
+                    .unwrap();
+            }
+            let Some((_host_props, host_granularity)) =
+                super::super::host::host_vmm_properties(&driver, devices[0]).unwrap()
+            else {
+                eprintln!("skipping: device 0 does not report host VMM support");
+                return;
+            };
+            let mut architecture = [0; 2];
+            for (value, attribute) in architecture.iter_mut().zip([75, 76]) {
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(value, attribute, devices[0]),
+                    )
+                    .unwrap();
+            }
+            let properties = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location {
+                    kind: 1,
+                    device: devices[0],
+                },
+                windows: std::ptr::null_mut(),
+                flags: [0; 8],
+            };
+            let mut device_granularity = 0usize;
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut device_granularity, &properties, 0),
+                )
+                .unwrap();
+            let host_granularity = host_granularity as u64;
+            let mut alignment = device_granularity as u64;
+            if !alignment.is_multiple_of(host_granularity) {
+                let (mut a, mut b) = (alignment, host_granularity);
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                alignment = (alignment / a) * host_granularity;
+            }
+
+            // Plane 0 (`plane0`): replicated MLA latent plane; Plane 1 (`plane1`): per-rank private plane.
+            let units = [alignment / 8, alignment / 16];
+            let rows = 4u64;
+            let total_pages = 96u64;
+            let device_pages = 32u64;
+
+            let mut cores = Vec::with_capacity(RANKS);
+            let mut owners = Vec::with_capacity(RANKS);
+            let mut geometries = Vec::with_capacity(RANKS);
+            let mut layouts = Vec::with_capacity(RANKS);
+
+            for rank in 0..RANKS {
+                let mut core = Core {
+                    resources: Default::default(),
+                    events: vec![],
+                    architecture,
+                    modules: vec![],
+                    functions: vec![],
+                    graphs: vec![],
+                    reservations: vec![],
+                    execution: None,
+                    context: Context::default(),
+                    allocations: vec![],
+                    strided_initializers: vec![],
+                    external_extents: vec![],
+                };
+                let mut owner = NativeResources::initialize(&core, rank as i32).unwrap();
+                let mut g = geometry(alignment, &units, total_pages, rows);
+                for plane in std::iter::once(&mut g.row).chain(&mut g.planes) {
+                    let count = if plane.name == "rows" {
+                        rows
+                    } else {
+                        total_pages
+                    };
+                    let bytes = (count * plane.unit_bytes).div_ceil(alignment) * alignment;
+                    driver
+                        .check(
+                            "cuMemAddressReserve",
+                            (driver.reserve)(&mut plane.address, bytes as usize, 0, 0, 0),
+                        )
+                        .unwrap();
+                    owner.reservations.push((plane.address, bytes as usize));
+                    core.allocations.push(Allocation {
+                        name: plane.name.clone(),
+                        nbytes: bytes as usize,
+                        alignment: alignment as usize,
+                        file: None,
+                        data_spans: vec![],
+                        sources: vec![],
+                        relocations: vec![],
+                        address: Some(plane.address),
+                        memory: Memory::Device,
+                        sizing: None,
+                    });
+                }
+                let alignments = vec![alignment; g.planes.len()];
+                let mut layout = Layout::new(&g, 2, &alignments, alignment).unwrap();
+                layout.split_host_tier(&g, device_pages).unwrap();
+                cores.push(core);
+                owners.push(owner);
+                geometries.push(g);
+                layouts.push(layout);
+            }
+
+            let replicated: std::collections::HashSet<String> =
+                ["plane-0".to_owned()].into_iter().collect();
+            let progress = crate::startup::StartupProgress::silent();
+            let phase = progress.phase("shared host KV", None);
+            NativeResources::allocate_shared_caches_across_ranks(
+                &mut owners,
+                &cores,
+                &geometries,
+                &layouts,
+                &replicated,
+                &phase,
+            )
+            .unwrap();
+
+            // Verify rank 0 owns writable shared backing and ranks 1..3 map shared chunks PROT_READ.
+            for rank in 0..RANKS {
+                let plan = owners[rank].shared_cache_plan.as_ref().unwrap();
+                let backing = plan.shared_host_kv.as_ref().unwrap();
+                assert_eq!(backing.is_writer_rank, rank == 0);
+                assert!(!backing.shared_byte_ranges[0].is_empty());
+                assert!(backing.shared_byte_ranges[1].is_empty());
+                assert!(
+                    plan.chunks
+                        .iter()
+                        .any(|c| c.shared_host_group.is_some() && c.read_only == (rank > 0))
+                );
+            }
+
+            let cold: Vec<u64> = (device_pages..total_pages)
+                .filter(|&p| !layouts[0].aliases.iter().any(|r| r.contains(&(p as u32))))
+                .collect();
+            assert!(cold.len() >= 16, "need unaliased host pages, got {}", cold.len());
+            let src_page = 4u64;
+            let host_page = cold[0];
+            let promoted_page = 12u64;
+
+            let pattern = |rank_salt: u8, plane: usize, page: u64, len: usize| -> Vec<u8> {
+                (0..len)
+                    .map(|i| {
+                        ((i ^ (i >> 7)) as u8)
+                            .wrapping_add(rank_salt.wrapping_mul(37))
+                            .wrapping_add((plane as u8).wrapping_mul(73))
+                            .wrapping_add((page as u8).wrapping_mul(19))
+                    })
+                    .collect()
+            };
+
+            let shared_expected = pattern(0xA5, 0, src_page, units[0] as usize);
+            let mut private_expected = Vec::with_capacity(RANKS);
+
+            // Seed device pages on every rank. Plane 0 on peers gets a distinct sentinel (0xEE)
+            // so if a peer wrote its own bytes or failed to read rank 0's shared host page, the
+            // promotion check below catches it immediately.
+            for rank in 0..RANKS {
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(owners[rank].context))
+                    .unwrap();
+                let p0_bytes = if rank == 0 {
+                    shared_expected.clone()
+                } else {
+                    vec![0xEE; units[0] as usize]
+                };
+                let p1_bytes = pattern((rank + 1) as u8, 1, src_page, units[1] as usize);
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2(plane0)",
+                        (driver.upload)(
+                            geometries[rank].planes[0].address + src_page * units[0],
+                            p0_bytes.as_ptr().cast(),
+                            p0_bytes.len(),
+                        ),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2(plane1)",
+                        (driver.upload)(
+                            geometries[rank].planes[1].address + src_page * units[1],
+                            p1_bytes.as_ptr().cast(),
+                            p1_bytes.len(),
+                        ),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuCtxSynchronize", (driver.context_sync)())
+                    .unwrap();
+                private_expected.push(p1_bytes);
+            }
+
+            // Demote src_page -> host_page on all 4 ranks using KvMigrationWorker + CopyEngineGate.
+            let gate = std::sync::Arc::new(CopyEngineGate::new());
+            let mut workers: Vec<_> = (0..RANKS)
+                .map(|rank| {
+                    KvMigrationWorker::spawn(
+                        owners[rank].context as usize,
+                        devices[rank],
+                        Some(gate.clone()),
+                    )
+                    .unwrap()
+                })
+                .collect();
+
+            let demote_pairs = [(PageId(src_page as u32), PageId(host_page as u32))];
+            for rank in 0..RANKS {
+                let shared_backing = owners[rank]
+                    .shared_cache_plan
+                    .as_ref()
+                    .and_then(|p| p.shared_host_kv.as_ref());
+                let quanta = expand_kv_migration_quanta(
+                    &geometries[rank],
+                    shared_backing,
+                    &demote_pairs,
+                    KV_MIGRATION_QUANTUM_BYTES,
+                )
+                .unwrap();
+                let expected_bytes = if rank == 0 {
+                    (units[0] + units[1]) as usize
+                } else {
+                    // Peers elide plane0 writes targeting PROT_READ shared host VMM.
+                    units[1] as usize
+                };
+                let total_bytes: usize = quanta.iter().map(|q| q.bytes).sum();
+                assert_eq!(total_bytes, expected_bytes, "rank {rank} demote byte count");
+                assert_eq!(
+                    workers[rank].start(quanta, OffloadPriority::Background).unwrap(),
+                    KvMigrationStart::Pending
+                );
+            }
+            for (rank, worker) in workers.iter_mut().enumerate() {
+                let outcome = worker.wait().unwrap();
+                assert!(outcome.result.is_ok(), "rank {rank} demote failed: {:?}", outcome.result);
+                assert!(outcome.drained);
+            }
+
+            // Promote host_page -> promoted_page on all 4 ranks (all 4 read plane0 from shared host VMM).
+            let promote_pairs = [(PageId(host_page as u32), PageId(promoted_page as u32))];
+            for rank in 0..RANKS {
+                let shared_backing = owners[rank]
+                    .shared_cache_plan
+                    .as_ref()
+                    .and_then(|p| p.shared_host_kv.as_ref());
+                let quanta = expand_kv_migration_quanta(
+                    &geometries[rank],
+                    shared_backing,
+                    &promote_pairs,
+                    KV_MIGRATION_QUANTUM_BYTES,
+                )
+                .unwrap();
+                let total_bytes: usize = quanta.iter().map(|q| q.bytes).sum();
+                assert_eq!(total_bytes, (units[0] + units[1]) as usize);
+                assert_eq!(
+                    workers[rank].start(quanta, OffloadPriority::Urgent).unwrap(),
+                    KvMigrationStart::Pending
+                );
+            }
+            for (rank, worker) in workers.iter_mut().enumerate() {
+                let outcome = worker.wait().unwrap();
+                assert!(outcome.result.is_ok(), "rank {rank} promote failed: {:?}", outcome.result);
+                assert!(outcome.drained);
+                worker.close().unwrap();
+            }
+
+            // Read back promoted_page from every GPU and verify exact byte-for-byte contents.
+            for rank in 0..RANKS {
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(owners[rank].context))
+                    .unwrap();
+                let mut got_p0 = vec![0u8; units[0] as usize];
+                let mut got_p1 = vec![0u8; units[1] as usize];
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(plane0)",
+                        (driver.download)(
+                            got_p0.as_mut_ptr().cast(),
+                            geometries[rank].planes[0].address + promoted_page * units[0],
+                            got_p0.len(),
+                        ),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(plane1)",
+                        (driver.download)(
+                            got_p1.as_mut_ptr().cast(),
+                            geometries[rank].planes[1].address + promoted_page * units[1],
+                            got_p1.len(),
+                        ),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    got_p0, shared_expected,
+                    "rank {rank} replicated plane0 promoted bytes did not match rank 0's shared host page"
+                );
+                assert_eq!(
+                    got_p1, private_expected[rank],
+                    "rank {rank} private plane1 promoted bytes were corrupted"
+                );
+            }
+        }
+    }
 }
 
 /// One physical VMM allocation and every virtual address alias that maps it.

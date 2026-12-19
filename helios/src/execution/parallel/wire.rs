@@ -44,6 +44,13 @@ pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
 pub(super) const REPLY_OK: u8 = 0;
 pub(super) const REPLY_RECOVERABLE_INVALID: u8 = 1;
 pub(super) const REPLY_RECOVERABLE_CAPACITY: u8 = 2;
+/// Priority byte carried in `MIGRATE_KV` requests.
+const MIGRATION_PRIORITY_BACKGROUND: u8 = 0;
+const MIGRATION_PRIORITY_URGENT: u8 = 1;
+/// Status byte carried in `MIGRATED_KV` replies.
+const MIGRATION_REPLY_OK: u8 = 0;
+const MIGRATION_REPLY_ERR_DRAINED: u8 = 1;
+const MIGRATION_REPLY_ERR_UNDRAINED: u8 = 2;
 const MAX_PACKET: usize = 64 * 1024 * 1024;
 const INITIAL_RX_CAPACITY: usize = 64 * 1024;
 const MAX_RETAINED_RX_CAPACITY: usize = 256 * 1024;
@@ -393,10 +400,17 @@ pub(super) fn number(bytes: &mut Vec<u8>, value: usize) {
     bytes.extend_from_slice(&(value as u64).to_le_bytes());
 }
 
-pub(super) fn encode_page_pairs(
+pub(super) fn encode_kv_migration_request(
     pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    priority: crate::offload::OffloadPriority,
+    required_fence: Fence,
 ) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(8 + pairs.len() * 8);
+    let mut bytes = Vec::with_capacity(1 + 8 + 8 + pairs.len() * 8);
+    bytes.push(match priority {
+        crate::offload::OffloadPriority::Background => MIGRATION_PRIORITY_BACKGROUND,
+        crate::offload::OffloadPriority::Urgent => MIGRATION_PRIORITY_URGENT,
+    });
+    bytes.extend_from_slice(&required_fence.0.to_le_bytes());
     number(&mut bytes, pairs.len());
     for &(src, dst) in pairs {
         bytes.extend_from_slice(&src.0.to_le_bytes());
@@ -405,10 +419,24 @@ pub(super) fn encode_page_pairs(
     bytes
 }
 
-pub(super) fn decode_page_pairs(
+pub(super) fn decode_kv_migration_request(
     bytes: &[u8],
-) -> Result<Vec<(crate::cache::PageId, crate::cache::PageId)>> {
+) -> Result<(
+    crate::offload::OffloadPriority,
+    Fence,
+    Vec<(crate::cache::PageId, crate::cache::PageId)>,
+)> {
     let mut reader = Reader(bytes);
+    let priority = match reader.bytes(1)?[0] {
+        MIGRATION_PRIORITY_BACKGROUND => crate::offload::OffloadPriority::Background,
+        MIGRATION_PRIORITY_URGENT => crate::offload::OffloadPriority::Urgent,
+        other => {
+            return Err(invalid(format!(
+                "invalid KV page migration priority {other}"
+            )));
+        }
+    };
+    let required_fence = Fence(u64::from_le_bytes(reader.bytes(8)?.try_into().unwrap()));
     let count = reader.number()?;
     let payload_len = count
         .checked_mul(8)
@@ -421,7 +449,56 @@ pub(super) fn decode_page_pairs(
         let dst = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
         pairs.push((crate::cache::PageId(src), crate::cache::PageId(dst)));
     }
-    Ok(pairs)
+    Ok((priority, required_fence, pairs))
+}
+
+pub(super) fn encode_kv_migration_outcome(
+    outcome: &crate::execution::kv_migration::KvMigrationOutcome,
+) -> Vec<u8> {
+    match &outcome.result {
+        Ok(()) => vec![MIGRATION_REPLY_OK],
+        Err(error) => {
+            let msg = error.to_string();
+            let mut out = Vec::with_capacity(1 + msg.len());
+            out.push(if outcome.drained {
+                MIGRATION_REPLY_ERR_DRAINED
+            } else {
+                MIGRATION_REPLY_ERR_UNDRAINED
+            });
+            out.extend_from_slice(msg.as_bytes());
+            out
+        }
+    }
+}
+
+pub(super) fn decode_kv_migration_outcome(
+    rank: usize,
+    bytes: &[u8],
+) -> Result<crate::execution::kv_migration::KvMigrationOutcome> {
+    let (&status, rest) = bytes.split_first().ok_or_else(|| {
+        invalid(format!("rank {rank} returned empty KV migration reply"))
+    })?;
+    match status {
+        MIGRATION_REPLY_OK => {
+            Reader(rest).end()?;
+            Ok(crate::execution::kv_migration::KvMigrationOutcome::ok())
+        }
+        MIGRATION_REPLY_ERR_DRAINED => Ok(
+            crate::execution::kv_migration::KvMigrationOutcome::err(
+                invalid(format!("rank {rank}: {}", String::from_utf8_lossy(rest))),
+                true,
+            ),
+        ),
+        MIGRATION_REPLY_ERR_UNDRAINED => Ok(
+            crate::execution::kv_migration::KvMigrationOutcome::err(
+                invalid(format!("rank {rank}: {}", String::from_utf8_lossy(rest))),
+                false,
+            ),
+        ),
+        other => Err(invalid(format!(
+            "rank {rank} returned unknown KV migration status {other}"
+        ))),
+    }
 }
 
 fn string(bytes: &mut Vec<u8>, value: &str) {
@@ -485,7 +562,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        12,
+        13,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,

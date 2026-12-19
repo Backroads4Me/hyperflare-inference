@@ -351,7 +351,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 12);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 13);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -1133,6 +1133,43 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
 }
 
 #[test]
+fn kv_migration_wire_encoding_roundtrips_and_rejects_malformed_payloads() {
+    use crate::cache::PageId;
+
+    let pairs = vec![(PageId(3), PageId(99)), (PageId(12), PageId(105))];
+    for priority in [OffloadPriority::Background, OffloadPriority::Urgent] {
+        let encoded = encode_kv_migration_request(&pairs, priority, Fence(42));
+        let (dec_prio, dec_fence, dec_pairs) = decode_kv_migration_request(&encoded).unwrap();
+        assert_eq!(dec_prio, priority);
+        assert_eq!(dec_fence, Fence(42));
+        assert_eq!(dec_pairs, pairs);
+    }
+    assert!(
+        decode_kv_migration_request(&[9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err()
+    );
+
+    let ok_bytes = encode_kv_migration_outcome(&KvMigrationOutcome::ok());
+    let ok_dec = decode_kv_migration_outcome(1, &ok_bytes).unwrap();
+    assert!(ok_dec.result.is_ok() && ok_dec.drained);
+
+    let drained_bytes =
+        encode_kv_migration_outcome(&KvMigrationOutcome::err(invalid("soft"), true));
+    let drained_dec = decode_kv_migration_outcome(2, &drained_bytes).unwrap();
+    assert!(drained_dec.drained);
+    assert!(drained_dec.result.unwrap_err().to_string().contains("soft"));
+
+    let undrained_bytes =
+        encode_kv_migration_outcome(&KvMigrationOutcome::err(invalid("hard"), false));
+    let undrained_dec = decode_kv_migration_outcome(3, &undrained_bytes).unwrap();
+    assert!(!undrained_dec.drained);
+    assert!(undrained_dec.result.unwrap_err().to_string().contains("hard"));
+
+    assert!(decode_kv_migration_outcome(1, &[]).is_err());
+    assert!(decode_kv_migration_outcome(1, &[0, 1]).is_err());
+    assert!(decode_kv_migration_outcome(1, &[7]).is_err());
+}
+
+#[test]
 fn speculative_agreement_applies_to_speculative_and_speculative_mixed_graphs() {
     let mut manifest = crate::execution::tests::manifest();
     manifest.graphs[0].kind = crate::execution::GraphKind::Decode;
@@ -1172,6 +1209,7 @@ mod coordinator_tests {
                 .map(|stream| Peer { channel: Channel::new(stream).unwrap() })
                 .collect(),
             pending: VecDeque::with_capacity(2),
+            migration: None,
             prepare_buf: Vec::new(),
             #[cfg(unix)]
             last_activity: Instant::now(),
@@ -1188,6 +1226,8 @@ mod coordinator_tests {
     struct FakeTrace {
         submitted: Mutex<Vec<Fence>>,
         migrated: Mutex<Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
+        migration_priorities: Mutex<Vec<OffloadPriority>>,
+        migration_fences: Mutex<Vec<Fence>>,
         closed: AtomicBool,
         abandoned: Mutex<Option<String>>,
     }
@@ -1198,6 +1238,7 @@ mod coordinator_tests {
     type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
     type MigrateHook =
         Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
+    type AsyncMigrationOutcomeHook = Box<dyn FnMut() -> Result<KvMigrationOutcome> + Send>;
     type RolloverHook = Box<dyn FnMut() -> Result<()> + Send>;
 
     struct FakeParallelEngine {
@@ -1210,6 +1251,9 @@ mod coordinator_tests {
         on_complete: Option<CompleteHook>,
         on_close: Option<CloseHook>,
         on_migrate: Option<MigrateHook>,
+        async_migration_release: Option<Arc<AtomicBool>>,
+        on_migration_complete: Option<AsyncMigrationOutcomeHook>,
+        migration_in_flight: bool,
         needs_rollover: Arc<AtomicBool>,
         on_pause: Option<RolloverHook>,
         on_reset: Option<RolloverHook>,
@@ -1230,6 +1274,9 @@ mod coordinator_tests {
                     on_complete: None,
                     on_close: None,
                     on_migrate: None,
+                    async_migration_release: None,
+                    on_migration_complete: None,
+                    migration_in_flight: false,
                     needs_rollover: Arc::new(AtomicBool::new(false)),
                     on_pause: None,
                     on_reset: None,
@@ -1420,6 +1467,44 @@ mod coordinator_tests {
             }
             self.trace.migrated.lock().unwrap().push(pairs.to_vec());
             Ok(())
+        }
+        fn start_kv_migration(
+            &mut self,
+            pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+            priority: OffloadPriority,
+            required_fence: Fence,
+        ) -> Result<KvMigrationStart> {
+            self.trace.migration_priorities.lock().unwrap().push(priority);
+            self.trace.migration_fences.lock().unwrap().push(required_fence);
+            if let Some(hook) = &mut self.on_migrate {
+                hook(pairs)?;
+            }
+            self.trace.migrated.lock().unwrap().push(pairs.to_vec());
+            if self.async_migration_release.is_some() {
+                self.migration_in_flight = true;
+                return Ok(KvMigrationStart::Pending);
+            }
+            Ok(KvMigrationStart::Completed)
+        }
+        fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+            if !self.migration_in_flight {
+                return Ok(None);
+            }
+            let Some(release) = self.async_migration_release.as_ref() else {
+                self.migration_in_flight = false;
+                return Ok(Some(KvMigrationOutcome::ok()));
+            };
+            if !release.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            self.migration_in_flight = false;
+            if let Some(hook) = &mut self.on_migration_complete {
+                return hook().map(Some);
+            }
+            Ok(Some(KvMigrationOutcome::ok()))
+        }
+        fn migration_in_flight(&self) -> bool {
+            self.migration_in_flight
         }
         fn needs_collective_rollover(&self) -> bool {
             self.needs_rollover.load(Ordering::Acquire)
@@ -1957,16 +2042,15 @@ mod coordinator_tests {
         assert_eq!(*local_trace.migrated.lock().unwrap(), vec![batch.clone()]);
         assert_eq!(*peer1_trace.migrated.lock().unwrap(), vec![batch.clone()]);
 
-        // Rejects migration while a frame is in flight without poisoning.
+        // Overlapping migration while a frame is in flight succeeds without blocking the frame.
         assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
-        let err = coord.migrate_kv_pages(&batch).unwrap_err();
-        assert!(err.to_string().contains("frames are outstanding"), "{err}");
+        coord.migrate_kv_pages(&batch).unwrap();
         release.store(1, Ordering::Release);
         assert_eq!(poll_until(&mut coord, Duration::from_secs(5)).unwrap().fence, Fence(1));
         assert!(coord.close().drained);
         assert!(peer1_handle.join().unwrap().drained);
 
-        // Peer migration failure propagates back to rank zero and poisons the coordinator.
+        // Synchronous migrate_kv_pages helper propagates peer failure and poisons the coordinator.
         let (local2, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
         let (mut peer2, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
         peer2.on_migrate = Some(Box::new(|_| Err(invalid("socket peer KV migration failed"))));
@@ -1976,7 +2060,371 @@ mod coordinator_tests {
         let err = coord2.migrate_kv_pages(&batch).unwrap_err();
         assert!(err.to_string().contains("socket peer KV migration failed"), "{err}");
         assert!(!coord2.close().drained);
-        assert!(!peer2_handle.join().unwrap().drained);
+        // Peer returned a drained migration rejection (stream never launched), so the peer
+        // itself stayed clean and exits on close/EOF without wedging.
+        let _ = peer2_handle.join().unwrap();
+    }
+
+    #[test]
+    fn parallel_coordinator_overlaps_async_kv_migration_with_in_flight_frames_and_barrier() {
+        use crate::cache::PageId;
+
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let mig_release = Arc::new(AtomicBool::new(false));
+        let commit_barrier = Arc::new(Barrier::new(3));
+
+        let (mut local, local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        local.async_migration_release = Some(Arc::clone(&mig_release));
+        let b0 = Arc::clone(&commit_barrier);
+        local.on_submit = Some(Box::new(move |_, _| {
+            b0.wait();
+            Ok(())
+        }));
+
+        let (mut peer1, peer1_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        peer1.async_migration_release = Some(Arc::clone(&mig_release));
+        let b1 = Arc::clone(&commit_barrier);
+        peer1.on_submit = Some(Box::new(move |_, _| {
+            b1.wait();
+            Ok(())
+        }));
+
+        let (mut peer2, peer2_trace) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        peer2.async_migration_release = Some(Arc::clone(&mig_release));
+        let b2 = Arc::clone(&commit_barrier);
+        peer2.on_submit = Some(Box::new(move |_, _| {
+            b2.wait();
+            Ok(())
+        }));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (root2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+        let h1 = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let h2 = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let mut coord = test_coordinator(local, [root1, root2]);
+
+        // 1. Submit Frame 1 (barrier proves peer COMMIT precedes rank-zero local submit).
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.local.outstanding() == 0 {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline, "timed out waiting for frame 1 commit");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // 2. Start non-blocking KV migration while Frame 1 is in flight.
+        let batch = vec![(PageId(4), PageId(40)), (PageId(5), PageId(41))];
+        assert_eq!(
+            coord
+                .start_kv_migration(&batch, OffloadPriority::Background, Fence(0))
+                .unwrap(),
+            KvMigrationStart::Pending
+        );
+        assert!(coord.poll_kv_migration().unwrap().is_none());
+
+        // 3. Reject overlapping migration without poisoning.
+        let dup_err = coord
+            .start_kv_migration(&batch, OffloadPriority::Urgent, Fence(0))
+            .unwrap_err();
+        assert!(dup_err.to_string().contains("already in flight"), "{dup_err}");
+        assert!(coord.poison.is_none());
+
+        // 4. Complete Frame 1 and submit+complete Frame 2 while migration stays in flight.
+        release.store(1, Ordering::Release);
+        assert_eq!(poll_until(&mut coord, Duration::from_secs(5)).unwrap().fence, Fence(1));
+        assert!(coord.poll_kv_migration().unwrap().is_none());
+
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        release.store(2, Ordering::Release);
+        assert_eq!(poll_until(&mut coord, Duration::from_secs(5)).unwrap().fence, Fence(2));
+        assert!(coord.poll_kv_migration().unwrap().is_none());
+
+        // 5. Release async migration and verify completion and forwarded priority/fence across all ranks.
+        mig_release.store(true, Ordering::Release);
+        let mig_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(outcome) = coord.poll_kv_migration().unwrap() {
+                assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+                assert!(outcome.drained);
+                break;
+            }
+            assert!(Instant::now() < mig_deadline, "timed out waiting for async KV migration");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+            assert_eq!(*trace.migrated.lock().unwrap(), vec![batch.clone()]);
+            assert_eq!(*trace.migration_priorities.lock().unwrap(), vec![OffloadPriority::Background]);
+            assert_eq!(*trace.migration_fences.lock().unwrap(), vec![Fence(0)]);
+        }
+
+        assert!(coord.close().drained);
+        assert!(h1.join().unwrap().drained);
+        assert!(h2.join().unwrap().drained);
+    }
+
+    #[test]
+    fn parallel_coordinator_recoverable_drained_peer_migration_failure_does_not_poison() {
+        use crate::cache::PageId;
+
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let mig_release = Arc::new(AtomicBool::new(true));
+
+        let (mut local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        local.async_migration_release = Some(Arc::clone(&mig_release));
+        let (mut peer1, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        peer1.async_migration_release = Some(Arc::clone(&mig_release));
+        peer1.on_migration_complete = Some(Box::new(|| {
+            Ok(KvMigrationOutcome::err(invalid("transient copy error"), true))
+        }));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let h1 = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let mut coord = test_coordinator(local, [root1]);
+
+        let batch = vec![(PageId(0), PageId(16))];
+        assert_eq!(
+            coord
+                .start_kv_migration(&batch, OffloadPriority::Urgent, Fence(0))
+                .unwrap(),
+            KvMigrationStart::Pending
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(outcome) = coord.poll_kv_migration().unwrap() {
+                break outcome;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for drained error outcome");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(outcome.drained);
+        assert!(outcome.result.unwrap_err().to_string().contains("transient copy error"));
+        assert!(coord.poison.is_none());
+
+        // Subsequent graph execution and clean close continue normally.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        release.store(1, Ordering::Release);
+        assert_eq!(poll_until(&mut coord, Duration::from_secs(5)).unwrap().fence, Fence(1));
+        assert!(coord.close().drained);
+        assert!(h1.join().unwrap().drained);
+    }
+
+    #[test]
+    fn parallel_coordinator_undrained_peer_migration_failure_drains_frames_and_poisons() {
+        use crate::cache::PageId;
+
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let mig_release = Arc::new(AtomicBool::new(false));
+
+        let (mut local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        local.async_migration_release = Some(Arc::clone(&mig_release));
+        let (mut peer1, peer1_trace) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        peer1.async_migration_release = Some(Arc::clone(&mig_release));
+        peer1.on_migration_complete = Some(Box::new(|| {
+            Ok(KvMigrationOutcome::err(invalid("undrained peer copy fault"), false))
+        }));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let h1 = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let mut coord = test_coordinator(local, [root1]);
+
+        // Submit Frame 1 and wait until committed on both ranks.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.local.outstanding() == 0 {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline, "timed out waiting for frame 1 commit");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Start migration while Frame 1 is in flight, then fail migration undrained.
+        let batch = vec![(PageId(0), PageId(16))];
+        assert_eq!(
+            coord
+                .start_kv_migration(&batch, OffloadPriority::Urgent, Fence(0))
+                .unwrap(),
+            KvMigrationStart::Pending
+        );
+        mig_release.store(true, Ordering::Release);
+        // Release Frame 1 shortly after so peer can drain Frame 1 before abandoning.
+        let rel_clone = Arc::clone(&release);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            rel_clone.store(1, Ordering::Release);
+        });
+
+        let poll_deadline = Instant::now() + Duration::from_secs(5);
+        let saw_error = loop {
+            match coord.poll_kv_migration() {
+                Ok(Some(KvMigrationOutcome {
+                    result: Err(error),
+                    drained: false,
+                })) => break error,
+                Err(error) => break error,
+                Ok(None) => {}
+                Ok(Some(other)) => panic!("unexpected undrained migration outcome: {other:?}"),
+            }
+            assert!(Instant::now() < poll_deadline, "timed out waiting for undrained failure");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(
+            saw_error.to_string().contains("undrained peer copy fault"),
+            "{saw_error}"
+        );
+        assert!(coord.poison.is_some());
+        assert!(!coord.close().drained);
+        let peer_shutdown = h1.join().unwrap();
+        assert!(!peer_shutdown.drained);
+        // Peer drained Frame 1 before exiting.
+        assert_eq!(*peer1_trace.submitted.lock().unwrap(), vec![Fence(1)]);
+    }
+
+    #[test]
+    fn parallel_coordinator_close_drains_in_flight_migration_and_frames() {
+        use crate::cache::PageId;
+
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let mig_release = Arc::new(AtomicBool::new(false));
+
+        let (mut local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        local.async_migration_release = Some(Arc::clone(&mig_release));
+        let (mut peer1, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        peer1.async_migration_release = Some(Arc::clone(&mig_release));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let h1 = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let mut coord = test_coordinator(local, [root1]);
+
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let batch = vec![(PageId(2), PageId(20))];
+        assert_eq!(
+            coord
+                .start_kv_migration(&batch, OffloadPriority::Background, Fence(0))
+                .unwrap(),
+            KvMigrationStart::Pending
+        );
+
+        let rel_frame = Arc::clone(&release);
+        let rel_mig = Arc::clone(&mig_release);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            rel_frame.store(1, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(20));
+            rel_mig.store(true, Ordering::Release);
+        });
+
+        let shutdown = coord.close();
+        assert!(shutdown.drained, "{:?}", shutdown.error);
+        assert!(shutdown.error.is_none(), "{:?}", shutdown.error);
+        assert!(h1.join().unwrap().drained);
+    }
+
+    #[test]
+    fn parallel_coordinator_migration_timeout_poisons_and_errors() {
+        use crate::cache::PageId;
+
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let mig_release_local = Arc::new(AtomicBool::new(true));
+        let mig_release_peer = Arc::new(AtomicBool::new(false));
+
+        let (mut local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        local.async_migration_release = Some(Arc::clone(&mig_release_local));
+        let (mut peer1, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        peer1.async_migration_release = Some(Arc::clone(&mig_release_peer));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let h1 = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let mut coord = test_coordinator(local, [root1]);
+        coord.timeout = Duration::from_millis(80);
+
+        let batch = vec![(PageId(0), PageId(16))];
+        assert_eq!(
+            coord
+                .start_kv_migration(&batch, OffloadPriority::Urgent, Fence(0))
+                .unwrap(),
+            KvMigrationStart::Pending
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let err = loop {
+            match coord.poll_kv_migration() {
+                Err(err) => break err,
+                Ok(None) => {}
+                Ok(Some(other)) => panic!("expected timeout, got {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "expected migration timeout");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(err.to_string().contains("deadline expired"), "{err}");
+        assert!(coord.poison.is_some());
+        assert!(!coord.close().drained);
+        mig_release_peer.store(true, Ordering::Release);
+        let _ = h1.join().unwrap();
+    }
+
+    #[test]
+    fn parallel_coordinator_defers_roce_rollover_until_in_flight_migration_completes() {
+        use crate::cache::PageId;
+
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let mig_release = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+
+        let (mut local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        local.async_migration_release = Some(Arc::clone(&mig_release));
+        let rollover_flag = Arc::clone(&local.needs_rollover);
+        let paused_local = Arc::clone(&paused);
+        local.on_pause = Some(Box::new(move || {
+            paused_local.store(true, Ordering::Release);
+            Ok(())
+        }));
+
+        let (mut peer1, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        peer1.async_migration_release = Some(Arc::clone(&mig_release));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let h1 = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let mut coord = test_coordinator(local, [root1]);
+
+        let batch = vec![(PageId(0), PageId(16))];
+        assert_eq!(
+            coord
+                .start_kv_migration(&batch, OffloadPriority::Background, Fence(0))
+                .unwrap(),
+            KvMigrationStart::Pending
+        );
+
+        // Trigger collective rollover while KV migration is still in flight.
+        rollover_flag.store(true, Ordering::Release);
+        assert_eq!(coord.submit(0, &[], false).unwrap(), None);
+        assert!(coord.reset_pending);
+        assert!(!paused.load(Ordering::Acquire));
+        assert!(coord.poll().unwrap().is_none());
+        assert!(!paused.load(Ordering::Acquire));
+
+        // Finish migration; rollover now runs cleanly and subsequent frame submits.
+        mig_release.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(outcome) = coord.poll_kv_migration().unwrap() {
+                assert!(outcome.result.is_ok());
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for migration");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert!(paused.load(Ordering::Acquire));
+        release.store(1, Ordering::Release);
+        assert_eq!(poll_until(&mut coord, Duration::from_secs(5)).unwrap().fence, Fence(1));
+        assert!(coord.close().drained);
+        assert!(h1.join().unwrap().drained);
     }
 
     #[test]
@@ -2571,7 +3019,11 @@ mod coordinator_tests {
             (PREPARE, vec![0u8; 32], READY),
             (SLEEP, vec![SLEEP_OP_VALIDATE, 1], SLEPT),
             (WAKE, vec![], WOKEN),
-            (MIGRATE_KV, encode_page_pairs(&[]), MIGRATED_KV),
+            (
+                MIGRATE_KV,
+                encode_kv_migration_request(&[], OffloadPriority::Urgent, Fence(0)),
+                MIGRATED_KV,
+            ),
         ] {
             let (peer, _trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
             let (root, sock) = crate::execution::rank_stream::test_pair().unwrap();
