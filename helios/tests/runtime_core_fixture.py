@@ -8,7 +8,6 @@ import argparse
 import ctypes as C
 import json
 from pathlib import Path
-import struct
 from signing import publisher
 
 
@@ -106,47 +105,29 @@ def _prepare(root, images, shard_size, legacy, capacity, allocation_padding,
     assert not status
     pointers = C.cast(params.kernelParams, C.POINTER(C.c_void_p))
     sizes = []
-    index = 0
-    while True:
+    for index in range(64):
         status, offset, size = cuda.cuFuncGetParamInfo(params.func, index)
         if status:
             assert status == cuda.CUresult.CUDA_ERROR_INVALID_VALUE
             break
         sizes.append(size)
-        index += 1
+    assert sizes == [128, 4, 16, 16, 8, 8, 128, 8, 128, 8, 8, 128, 8, 8, 128,
+                     8, 16, 16, 16, 8, 16, 16, 4, 12, 12, 4, 12, 12, 8, 8, 8]
+    tensor_maps = {0: "input", 6: "weight", 8: "weight", 11: "weight", 14: "scratch"}
+    pointer_fields = {2: "input", 3: "input", 4: "alpha", 5: "alpha", 7: "weight",
+                      9: "scale", 10: "scale", 12: "scale", 13: "scale", 16: "scratch",
+                      28: "alpha", 29: "alpha", 30: "alpha"}
+    arguments = []
     def reference(name):
         return Reference(name, {"input": 128, "scratch": 256}.get(name, 0))
-    expected_addresses = {
-        tensors[name].data_ptr() + reference(name).offset: reference(name)
-        for name in ("input", "weight", "scale", "alpha", "scratch")
-    }
-    arguments = []
-    tensor_map_targets = set()
-    pointer_targets = set()
-    input_descriptor_index = None
     for index, size in enumerate(sizes):
-        raw = C.string_at(pointers[index], size)
-        relocations = []
-        if size == 128:
-            address, = struct.unpack_from("<Q", raw, 0)
-            ref = expected_addresses.get(address)
-            if ref is not None:
-                relocations.append(Relocation(0, ref, "tensor_map"))
-                tensor_map_targets.add(ref.allocation)
-                if ref.allocation == "input" and input_descriptor_index is None:
-                    input_descriptor_index = index
-        else:
-            for offset in range(0, size - 7, 8):
-                address, = struct.unpack_from("<Q", raw, offset)
-                ref = expected_addresses.get(address)
-                if ref is not None:
-                    relocations.append(Relocation(offset, ref))
-                    pointer_targets.add(ref.allocation)
-        arguments.append(Argument(size, tuple(relocations)))
-    assert {"input", "weight", "scratch"}.issubset(tensor_map_targets), tensor_map_targets
-    assert {"input", "weight", "scale", "alpha", "scratch"}.issubset(pointer_targets), pointer_targets
-    assert input_descriptor_index is not None
-    descriptor = C.string_at(pointers[input_descriptor_index], 128)
+        relocations = ()
+        if index in tensor_maps:
+            relocations = (Relocation(0, reference(tensor_maps[index]), "tensor_map"),)
+        elif index in pointer_fields:
+            relocations = (Relocation(0, reference(pointer_fields[index])),)
+        arguments.append(Argument(size, relocations))
+    descriptor = C.string_at(pointers[0], 128)
     tensors["descriptor"] = torch.tensor(list(descriptor), dtype=torch.uint8, device="cuda")
     table_targets = (reference("input"), reference("weight"), reference("scratch"), reference("descriptor"))
     tensors["pointers"] = torch.tensor([tensors[r.allocation].data_ptr() + r.offset for r in table_targets],

@@ -4400,7 +4400,7 @@ mod tests {
         let files = [Arc::new(open_file(&path).unwrap())];
         for workers in [1, 2, 4, 8] {
             let stats = Arc::new(Stats::default());
-            let mut reader = Reader::from_files(
+            let mut reader = Reader::from_files_with_depth(
                 &files,
                 &planes,
                 false,
@@ -4409,6 +4409,7 @@ mod tests {
                 stats.clone(),
                 workers,
                 false,
+                16,
             )
             .unwrap();
             let mut actual = vec![0xA5u8; expected.len()];

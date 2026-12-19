@@ -389,7 +389,9 @@ and readmission, and packing verifies bit-exact agreement on every upload.
 
 Independent enums in `proto/runtime_core.proto` (lines 515–565) select tool
 parsers, reasoning parsers, image preparation, and image layouts as reusable
-algorithms. `TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
+algorithms. Omitting `FrontendContract.tools` declares no tool-call parser;
+custom tool delimiters and `tag_separator` require a declared tool parser.
+`TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
 `close` delimiters; `DELIMITED_ARGS_JSON` requires nonempty `open` and
 `args_marker`, empty `close`, optional `call_id_marker`, pairwise-distinct tool
 and reasoning markers, and either `THINK_TAGS` (activated only when both `open`
