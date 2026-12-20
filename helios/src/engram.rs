@@ -6983,6 +6983,8 @@ mod tests {
             None,
             None,
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .unwrap();
         let expected_ram = "resident=1/1,cache=0,scales=0,prefetch=0,workers=0";
@@ -7081,6 +7083,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            #[cfg(target_os = "linux")]
             None,
         )
         .unwrap()
