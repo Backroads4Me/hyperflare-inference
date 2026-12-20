@@ -355,7 +355,7 @@ pub fn compatible_for_weight_reuse(
 
 /// Render a `PreparationManifest` into a structured JSON object for `flare inspect`.
 /// Never fails on unfamiliar versions or scopes.
-pub(crate) fn preparation_json(manifest: &wire::PreparationManifest) -> Value {
+pub fn preparation_json(manifest: &wire::PreparationManifest) -> Value {
     json!({
         "version": manifest.version,
         "recipe": manifest.recipe,

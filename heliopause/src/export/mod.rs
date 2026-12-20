@@ -14,6 +14,7 @@ pub(crate) mod cubin;
 pub(crate) mod io;
 pub(crate) mod core;
 pub(crate) mod lcm_atoms;
+pub(crate) mod prepared_import;
 pub(crate) mod protection;
 pub(crate) mod reachability;
 pub(crate) mod recorder;

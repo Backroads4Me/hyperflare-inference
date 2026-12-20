@@ -237,9 +237,23 @@ After reachability pruning, retained recipe weight views serialize into
 `BundleIndex.rebuild_weights` and then `RankBody`'s `PreparedWeightCatalog`
 (stored inline or as a single zstd level-3 frame checked against decoded-size
 bounds before single-catalog decompression); meta tensors, discarded storage,
-and disposable scratch are marked unavailable. Designed, not implemented: a
-recipe importer and core rebuild command consuming those catalogs. `flare
-inspect` exposes `preparation` / `rebuild` (from the verified selected
+and disposable scratch are marked unavailable. `PreparedWeightImporter`
+(`ignition/preparation/prepared_weights.py`, backed by Heliopause's
+`export_open_prepared_core` in `heliopause/src/export/prepared_import.rs`)
+authenticates a signed payload core through Helios's Ed25519 and payload
+SHA-256 verifier, validates each rank's `PreparedWeightCatalog` (catalog
+version, fixed non-peer allocations, dtype widths, layout extents, relocation
+exclusion, weight-payload roles, and availability), materializes live PyTorch
+tensors while preserving strides, storage aliasing, and checkpoint provenance,
+and validates target `PreparationManifest` compatibility against the source
+deployment. `ignition rebuild CORE [options]` (`ignition/cli/rebuild.py`)
+hydrates baseline preparation parameters from the authenticated
+`PreparationManifest`, overlays explicit CLI serving-profile overrides, invokes
+`Recipe.rebuild(importer, plan, ...)` on a single host without reading the
+source checkpoint, preserves the source core's recorded license, and exports a
+signed runtime core. Multi-host core rebuild (`--ranks > 1`) and per-recipe
+`Recipe.rebuild` callbacks in external recipe packages are not yet implemented.
+`flare inspect` exposes `preparation` / `rebuild` (from the verified selected
 deployment or bounded `--unverified` primary metadata) and per-rank
 `rebuild_weights` (`version`, `tensors`, `unavailable`; `--all` includes full
 `RebuildWeights` or `PreparedWeightCatalog` catalogs) for both logical-resource

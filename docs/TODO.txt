@@ -173,8 +173,12 @@
     (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`). See
     core-format-design.md and orbit.md.
 
-[ ] Implement the recipe importer that validates a prepared-weight catalog and
+[x] Implement the recipe importer that validates a prepared-weight catalog and
     the core rebuild command designed in runtime-core-design.md.
+
+[ ] Implement multi-host core rebuild (`--ranks > 1`) and `Recipe.rebuild`
+    callbacks in external recipe packages (`hyperflare-recipes`) consuming
+    `PreparedWeightImporter`. See runtime-core-design.md.
 
 [ ] Run the host offload isolation measurements for the memory tier and the
     composite store with qualify/host_cache_isolation.py in

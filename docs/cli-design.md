@@ -50,13 +50,21 @@ and mDNS records, see [native inference APIs](api.md).
 This repository installs recipe-free `ignition` and console script
 `ignition-core` (`python -m ignition`); `ignition` with bundled official
 recipes comes from [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
-Subcommands (`ignition/cli/__init__.py`): `export`, `debug-serve`, `bench`,
-`join`, `convert`, `edit`, `keygen`, `key-password`, `sign`, `relocate-weights`. `MODEL`
-is a recipe alias, Hub ID (`org/name[@revision]`), or local checkpoint
-directory; when omitted, `export`, `debug-serve`, and `bench` all call
-`resolve_model()` (`defaults.model`, else `UsageError`; `bench` has no
-hardcoded fallback). `MODEL --help` generates that recipe's `RecipeParameters`
-offline without importing PyTorch, probing GPUs, or reading `config.toml`.
+Subcommands (`ignition/cli/__init__.py`): `export`, `rebuild`, `debug-serve`,
+`bench`, `join`, `convert`, `edit`, `keygen`, `key-password`, `sign`,
+`relocate-weights`. `MODEL` is a recipe alias, Hub ID (`org/name[@revision]`),
+or local checkpoint directory; when omitted, `export`, `debug-serve`, and
+`bench` all call `resolve_model()` (`defaults.model`, else `UsageError`;
+`bench` has no hardcoded fallback). `MODEL --help` generates that recipe's
+`RecipeParameters` offline without importing PyTorch, probing GPUs, or reading
+`config.toml`. `ignition rebuild CORE [options]` authenticates a signed payload
+core (file, directory, or local cache entry), hydrates baseline preparation
+parameters from its `PreparationManifest`, overlays explicit CLI serving-profile
+overrides (`--max-concurrency`, `--prefill-chunk-size`, `--autotune-effort`,
+`--no-compile`, and recipe-declared parameters), validates compatibility against
+the source core's weight semantics, tensor-parallel size, and GPU architecture,
+and invokes `Recipe.rebuild(importer, plan, ...)` to export a new signed core
+without reading the original checkpoint.
 
 See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 

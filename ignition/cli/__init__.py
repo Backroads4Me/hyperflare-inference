@@ -20,6 +20,71 @@ from ignition.parameters import (
 )
 
 _PREPARATION_COMMANDS = ("export", "debug-serve", "bench")
+_REBUILD_COMMAND = "rebuild"
+
+
+def _add_rebuild_arguments(subparser: argparse.ArgumentParser, *,
+                           recipes=(), prog="ignition", recipe=None, checkpoint=None) -> None:
+    from .help import catalog_epilog, model_epilog
+
+    subparser.usage = "%(prog)s CORE [options]"
+    subparser.epilog = (
+        model_epilog(recipe, checkpoint, prog=prog)
+        if recipe is not None and checkpoint is not None
+        else catalog_epilog(recipes=recipes, prog=prog)
+    )
+    subparser.add_argument(
+        "core", metavar="CORE",
+        help="signed payload core file, directory, or local cache entry (MODEL or MODEL@VERSION)",
+    )
+    subparser.add_argument(
+        "--output", type=Path, metavar="PATH",
+        help="standalone destination core directory or packed file; must not exist (default: shared model cache)",
+    )
+    subparser.add_argument(
+        "--form", choices=("directory", "packed"), default="directory",
+        help="payload container form: directory of companions or one packed .safetensors file (default: directory)",
+    )
+    subparser.add_argument(
+        "--deployment", metavar="ID",
+        help="select one deployment from a multi-deployment core by signed deployment_id",
+    )
+    subparser.add_argument(
+        "--tensor-parallel", type=int, metavar="N",
+        help="select one deployment from a multi-deployment core by tensor-parallel size",
+    )
+    subparser.add_argument(
+        "--publisher-key", dest="publisher_keys", action="append", type=Path, default=[],
+        help="trusted public publisher profile authenticating the source core; repeatable",
+    )
+    subparser.add_argument(
+        "--development-publisher", type=Path,
+        help="source development public profile (default: beside config)",
+    )
+    subparser.add_argument(
+        "--repo-id", metavar="NAMESPACE/REPOSITORY",
+        help="Hugging Face target used to organize local cache publication (default: source core model identity)",
+    )
+    subparser.add_argument("--official-source", metavar="URL", help="published checkpoint repository URL")
+    subparser.add_argument(
+        "--gpus", metavar="LIST",
+        help="GPU indices matching the selected deployment's tensor-parallel size (default: first GPUs that fit)",
+    )
+    subparser.add_argument("--verbose", action="store_true", help="per-phase detail on stderr")
+
+    params = RecipeParameters() if recipe is None else recipe.parameters
+    context = ParameterContext(recipe=recipe, checkpoint=checkpoint, root=params, defaults=params, command="rebuild")
+    params.add_arguments(subparser, context, include_multi_host=False)
+
+    advanced = next((g for g in subparser._action_groups if g.title == "advanced options"), None)
+    if advanced is None:
+        advanced = subparser.add_argument_group("advanced options")
+    advanced.add_argument(
+        "--tuning-gpus", metavar="LIST",
+        help="local GPUs for kernel tuning, starting with --gpus and followed by complete"
+             " TP replicas; serving TP size is unchanged (default: serving GPUs)",
+    )
+    subparser.set_defaults(roce_ring=False, roce_chain=False)
 
 
 def _add_preparation_base_arguments(subparser: argparse.ArgumentParser, *, command: str,
@@ -86,7 +151,7 @@ def _add_preparation_base_arguments(subparser: argparse.ArgumentParser, *, comma
 
 
 def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> argparse.ArgumentParser:
-    from . import bench, publishing, serve
+    from . import bench, publishing, rebuild, serve
     from .help import catalog_epilog
 
     recipes = tuple(recipes)
@@ -134,6 +199,12 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
                            help=argparse.SUPPRESS)
     _add_preparation_base_arguments(exporting, command="export", recipes=recipes, prog=prog,
                                     recipe=recipe, checkpoint=checkpoint)
+
+    rebuilding = command(
+        "rebuild", rebuild.rebuild,
+        "rebuild a signed runtime core for a new serving profile using its PreparedWeightCatalog",
+    )
+    _add_rebuild_arguments(rebuilding, recipes=recipes, prog=prog, recipe=recipe, checkpoint=checkpoint)
 
     benchmarking = command(
         "bench", bench.run,
@@ -348,6 +419,175 @@ def _match_offline(model: str, recipes: Sequence):
     return None
 
 
+def _prescan_rebuild(
+    tokens: Sequence[str], arities: Mapping[str, OptionArity],
+) -> tuple[bool, Path | None, str | None, str | None, int | None, list[Path], Path | None]:
+    """Scan `ignition rebuild` tokens for help, config, core locator, deployment, and profiles."""
+    wants_help = False
+    config_path: Path | None = None
+    raw_core: str | None = None
+    deployment: str | None = None
+    tensor_parallel: int | None = None
+    publisher_keys: list[Path] = []
+    development_publisher: Path | None = None
+    i = 0
+    n = len(tokens)
+    after_double_dash = False
+    while i < n:
+        tok = tokens[i]
+        if after_double_dash:
+            if raw_core is None:
+                raw_core = tok
+            i += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            i += 1
+            continue
+        if tok in ("-h", "--help"):
+            wants_help = True
+            i += 1
+            continue
+        if tok.startswith("--"):
+            flag, eq, inline = tok.partition("=")
+
+            def _take_value():
+                nonlocal i
+                if eq:
+                    i += 1
+                    return inline
+                if i + 1 < n:
+                    val = tokens[i + 1]
+                    i += 2
+                    return val
+                i += 1
+                return None
+
+            if flag == "--config":
+                val = _take_value()
+                if val is not None:
+                    config_path = Path(val)
+                continue
+            if flag == "--deployment":
+                deployment = _take_value()
+                continue
+            if flag == "--tensor-parallel":
+                val = _take_value()
+                if val is not None:
+                    try:
+                        tensor_parallel = int(val)
+                    except ValueError:
+                        tensor_parallel = None
+                continue
+            if flag == "--publisher-key":
+                val = _take_value()
+                if val is not None:
+                    publisher_keys.append(Path(val))
+                continue
+            if flag == "--development-publisher":
+                val = _take_value()
+                if val is not None:
+                    development_publisher = Path(val)
+                continue
+            arity = arities.get(flag)
+            if arity is not None:
+                if eq:
+                    i += 1
+                elif arity.min_args == 1:
+                    i += 2 if i + 1 < n else 1
+                elif arity.max_args == 1 and arity.optional_choices is not None:
+                    if i + 1 < n and not tokens[i + 1].startswith("-") and tokens[i + 1] in arity.optional_choices:
+                        i += 2
+                    else:
+                        i += 1
+                else:
+                    i += 1
+                continue
+            i += 1
+            continue
+        if tok.startswith("-") and tok != "-":
+            i += 1
+            continue
+        if raw_core is None:
+            raw_core = tok
+        i += 1
+    return (
+        wants_help, config_path, raw_core, deployment, tensor_parallel,
+        publisher_keys, development_publisher,
+    )
+
+
+def _parse_rebuild_args(tokens: list[str], *, recipes: Sequence, prog: str):
+    from types import SimpleNamespace
+    from ignition.preparation.prepared_weights import PreparedWeightImporter
+    from .config import Configuration
+    from .publishing import _public_profiles
+    from .rebuild import resolve_rebuild_model
+
+    rest = tokens[1:]
+    bare_root = _parser(recipes=recipes, prog=prog)
+    bare_sub = _subcommand_parser(bare_root, _REBUILD_COMMAND)
+    base_arities = _parser_option_arities(bare_sub)
+    recipe_arities = _all_recipe_option_arities(recipes, include_multi_host=False)
+    combined_arities = {**recipe_arities, **base_arities}
+
+    (
+        wants_help, config_path, raw_core, deployment, tensor_parallel,
+        publisher_keys, development_publisher,
+    ) = _prescan_rebuild(rest, combined_arities)
+
+    if wants_help and raw_core is None:
+        bare_sub.print_help()
+        bare_sub.exit(0)
+
+    if raw_core is None:
+        return bare_root.parse_args(tokens)
+
+    configuration = Configuration.load(config_path)
+    profile_args = SimpleNamespace(
+        publisher_keys=publisher_keys,
+        development_publisher=development_publisher,
+    )
+    try:
+        profiles = _public_profiles(profile_args, configuration)
+        with PreparedWeightImporter.open(
+            raw_core,
+            profiles=profiles,
+            cache=configuration.directory("core_cache"),
+            deployment=deployment,
+            tensor_parallel=tensor_parallel,
+            verify_payloads=False,
+            load_payloads=False,
+        ) as importer:
+            resolved = resolve_rebuild_model(importer, recipes=recipes)
+    except (FlareError, ValueError, OSError) as error:
+        if wants_help:
+            bare_sub.print_help()
+            bare_sub.exit(0)
+        if isinstance(error, FlareError):
+            raise
+        raise UsageError(str(error)) from error
+
+    recipe, checkpoint = resolved.recipe, resolved.checkpoint
+    dynamic_root = _parser(recipes=recipes, prog=prog, recipe=recipe, checkpoint=checkpoint)
+    dynamic_sub = _subcommand_parser(dynamic_root, _REBUILD_COMMAND)
+    if wants_help:
+        dynamic_sub.print_help()
+        dynamic_sub.exit(0)
+
+    args, unknown = dynamic_root.parse_known_args(tokens)
+    if unknown:
+        known_other_flags = (set(recipe_arities) | set(known_core_abi_flags())) - set(_parser_option_arities(dynamic_sub))
+        for token in unknown:
+            flag = token.partition("=")[0]
+            if flag in known_other_flags:
+                raise UsageError(f"{flag} is not supported by {checkpoint.alias}")
+        dynamic_sub.error(f"unrecognized arguments: {' '.join(unknown)}")
+    args._raw_argv = tuple(tokens)
+    args._option_arities = dict(_parser_option_arities(dynamic_sub))
+    return args
+
+
 def parse_args(argv=None, *, recipes=(), prog="ignition"):
     """Parse `ignition` CLI arguments with dynamic recipe-parameter registration and help."""
     from ignition.registry import resolve
@@ -355,6 +595,8 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
 
     tokens = list(sys.argv[1:] if argv is None else argv)
     recipes = tuple(recipes)
+    if tokens and tokens[0] == _REBUILD_COMMAND:
+        return _parse_rebuild_args(tokens, recipes=recipes, prog=prog)
     if not tokens or tokens[0] not in _PREPARATION_COMMANDS:
         return _parser(recipes=recipes, prog=prog).parse_args(tokens)
 

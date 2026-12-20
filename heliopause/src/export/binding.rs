@@ -111,6 +111,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     super::recorder::register(module)?;
     super::core::register(module)?;
     super::conversion::register(module)?;
+    super::prepared_import::register(module)?;
     super::weight_reuse::register(module)?;
     #[cfg(unix)]
     super::transfer::register(module)?;

@@ -239,6 +239,10 @@ class Recipe:
 
     `prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress)` loads,
     tunes, and captures the plan's serving catalog and returns the prepared model.
+    `rebuild(importer, plan, *, compile_forwards, kernel_cache, progress)`, when
+    provided, validates and loads prepared weights from an authenticated
+    `PreparedWeightImporter` without the original checkpoint, captures the plan's
+    serving catalog, and returns the prepared model.
     `usage(prepared)` reports each rank's device memory in rank order.
     `served_model_name` is the canonical model name advertised by the API,
     independent of checkpoint selection aliases and storage formats.
@@ -301,6 +305,9 @@ class Recipe:
     # Bytes per rank that the recipe parks in device-visible host memory instead of VRAM,
     # subtracted from the planner's resident-weight estimate. Called with the world size.
     host_offload_bytes: Callable[[int], int] | None = None
+    # Optional prepared-weight rebuild entrypoint invoked by `ignition rebuild`:
+    # `rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_graphs, core_storage)`.
+    rebuild: Callable | None = None
 
     def __post_init__(self):
         if type(self.page_tokens) is not int or self.page_tokens < 0:
@@ -313,6 +320,8 @@ class Recipe:
             raise TypeError("recipe inspect_replacement must be callable")
         if self.host_offload_bytes is not None and not callable(self.host_offload_bytes):
             raise TypeError("recipe host_offload_bytes must be callable")
+        if self.rebuild is not None and not callable(self.rebuild):
+            raise TypeError("recipe rebuild must be callable")
         if self.export_repository:
             import re
             if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', self.export_repository)
