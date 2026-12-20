@@ -13,11 +13,15 @@ pub const MIN_REPEAT_SUBSTRING_CHARS: usize = 40;
 /// Minimum consecutive repetitions of a substring of at least [`MIN_REPEAT_SUBSTRING_CHARS`]
 /// characters required to trigger detection.
 pub const MIN_CONSECUTIVE_SUBSTRING_REPEATS: usize = 4;
+/// Minimum length (in Unicode scalar values) for short-period high-repetition detection.
+pub const MIN_SHORT_REPEAT_SUBSTRING_CHARS: usize = 12;
+/// Minimum consecutive repetitions required for short periods (`12..40` chars).
+pub const MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS: usize = 8;
 /// Minimum word-sequence length for sliding-window cycle detection.
-pub const MIN_NGRAM_WORDS: usize = 12;
+pub const MIN_NGRAM_WORDS: usize = 16;
 /// Minimum non-overlapping occurrences of a [`MIN_NGRAM_WORDS`]-word n-gram inside the sliding
 /// window required to trigger detection.
-pub const MIN_NGRAM_REPEATS: usize = 3;
+pub const MIN_NGRAM_REPEATS: usize = 5;
 /// Maximum recent characters scanned for consecutive substring repetition per update.
 const SUBSTRING_WINDOW_CHARS: usize = 4096;
 /// Maximum recent words scanned for n-gram cycles per update.
@@ -40,11 +44,12 @@ pub struct LoopDetection {
     pub pre_loop_prefix: String,
 }
 
-/// Per-turn streaming monitor for `ReasoningDelta` and `TextDelta` chunks.
+/// Per-turn streaming monitor for `ReasoningDelta`, `TextDelta`, and `ToolCallDelta` chunks.
 #[derive(Clone, Debug, Default)]
 pub struct LoopGuard {
     reasoning_buf: String,
     text_buf: String,
+    tool_args_bufs: HashMap<u32, String>,
 }
 
 impl LoopGuard {
@@ -52,10 +57,12 @@ impl LoopGuard {
         Self::default()
     }
 
-    /// Resets accumulated reasoning and text buffers before a restarted or new round.
+    /// Resets accumulated reasoning, text, and tool-argument buffers before a restarted or new
+    /// round.
     pub fn reset(&mut self) {
         self.reasoning_buf.clear();
         self.text_buf.clear();
+        self.tool_args_bufs.clear();
     }
 
     pub fn reasoning(&self) -> &str {
@@ -84,6 +91,26 @@ impl LoopGuard {
         }
         self.text_buf.push_str(delta);
         detect_loop(&self.text_buf, false)
+    }
+
+    /// Appends a streaming `ToolCallDelta.arguments_delta` chunk for `call_index` and detects
+    /// consecutive substring repetition (such as degenerate loops inside `finish.summary` or
+    /// `write.content`) without applying word n-gram checks to structured JSON arrays.
+    pub fn push_tool_args(&mut self, call_index: u32, delta: &str) -> Option<LoopDetection> {
+        if delta.is_empty() {
+            return None;
+        }
+        let buf = self.tool_args_bufs.entry(call_index).or_default();
+        buf.push_str(delta);
+        let (period, repeats, prefix_end) = detect_consecutive_substring_repeat(buf)?;
+        let prefix = buf[..prefix_end].trim_end().to_owned();
+        Some(LoopDetection {
+            in_reasoning: false,
+            reason: format!(
+                "consecutive {period}-char substring repeated {repeats} times in tool arguments"
+            ),
+            pre_loop_prefix: prefix,
+        })
     }
 }
 
@@ -124,11 +151,13 @@ fn detect_loop(buf: &str, in_reasoning: bool) -> Option<LoopDetection> {
     None
 }
 
-/// Finds a suffix period `p >= MIN_REPEAT_SUBSTRING_CHARS` repeated at least
-/// `MIN_CONSECUTIVE_SUBSTRING_REPEATS` consecutive times and returns `(p, repeats, start_byte)`.
+/// Finds a suffix period repeated consecutively (`>= 40` chars repeated `>= 4` times, or
+/// `12..40` chars containing at least one alphanumeric char repeated `>= 8` times) and returns
+/// `(period, repeats, start_byte)`.
 fn detect_consecutive_substring_repeat(buf: &str) -> Option<(usize, usize, usize)> {
-    let min_total = MIN_REPEAT_SUBSTRING_CHARS * MIN_CONSECUTIVE_SUBSTRING_REPEATS;
-    if buf.len() < min_total {
+    let min_short_total =
+        MIN_SHORT_REPEAT_SUBSTRING_CHARS * MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS;
+    if buf.len() < min_short_total {
         return None;
     }
 
@@ -140,20 +169,52 @@ fn detect_consecutive_substring_repeat(buf: &str) -> Option<(usize, usize, usize
     }
 
     let n = tail_chars.len();
-    if n < min_total {
+    if n < min_short_total {
         return None;
     }
 
-    let max_period = n / MIN_CONSECUTIVE_SUBSTRING_REPEATS;
-    for period in MIN_REPEAT_SUBSTRING_CHARS..=max_period {
-        // Fast reject on the trailing boundary characters before checking the full run.
-        if tail_chars[n - 1].1 != tail_chars[n - 1 - period].1
-            || tail_chars[n - 1 - period].1 != tail_chars[n - 1 - 2 * period].1
-            || tail_chars[n - 1 - 2 * period].1 != tail_chars[n - 1 - 3 * period].1
-        {
+    if let Some(hit) = scan_consecutive_period_range(
+        &tail_chars,
+        MIN_REPEAT_SUBSTRING_CHARS,
+        n / MIN_CONSECUTIVE_SUBSTRING_REPEATS,
+        MIN_CONSECUTIVE_SUBSTRING_REPEATS,
+    ) {
+        return Some(hit);
+    }
+
+    let short_max = (MIN_REPEAT_SUBSTRING_CHARS - 1).min(n / MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS);
+    scan_consecutive_period_range(
+        &tail_chars,
+        MIN_SHORT_REPEAT_SUBSTRING_CHARS,
+        short_max,
+        MIN_SHORT_CONSECUTIVE_SUBSTRING_REPEATS,
+    )
+}
+
+fn scan_consecutive_period_range(
+    tail_chars: &[(usize, char)],
+    min_period: usize,
+    max_period: usize,
+    min_repeats: usize,
+) -> Option<(usize, usize, usize)> {
+    let n = tail_chars.len();
+    if min_period > max_period {
+        return None;
+    }
+
+    for period in min_period..=max_period {
+        // Fast reject on trailing boundary characters before checking the full run.
+        let mut boundary_match = true;
+        for rep in 1..min_repeats {
+            if tail_chars[n - 1].1 != tail_chars[n - 1 - rep * period].1 {
+                boundary_match = false;
+                break;
+            }
+        }
+        if !boundary_match {
             continue;
         }
-        let check_span = period * (MIN_CONSECUTIVE_SUBSTRING_REPEATS - 1);
+        let check_span = period * (min_repeats - 1);
         let mut matched = true;
         for offset in 1..=check_span {
             if tail_chars[n - offset].1 != tail_chars[n - offset - period].1 {
@@ -164,9 +225,16 @@ fn detect_consecutive_substring_repeat(buf: &str) -> Option<(usize, usize, usize
         if !matched {
             continue;
         }
+        // Ignore pure punctuation/whitespace dividers (e.g. `========` or blank lines).
+        if !tail_chars[n - period..n]
+            .iter()
+            .any(|(_, ch)| ch.is_alphanumeric())
+        {
+            continue;
+        }
 
         // Walk backward to the exact start of the periodic run within the window.
-        let min_run_len = period * MIN_CONSECUTIVE_SUBSTRING_REPEATS;
+        let min_run_len = period * min_repeats;
         let mut run_start_idx = n - min_run_len;
         while run_start_idx > 0
             && tail_chars[run_start_idx - 1].1 == tail_chars[run_start_idx - 1 + period].1
@@ -327,22 +395,41 @@ mod tests {
     }
 
     #[test]
-    fn detects_twelve_word_ngram_cycle_with_interleaved_text() {
+    fn detects_sixteen_word_ngram_cycle_with_interleaved_text() {
         let mut guard = LoopGuard::new();
         let prefix = "Found the root cause in session_store.rs line 88 where index locks leak.\n";
-        let cycle = "We should carefully verify every single boundary condition before applying the final patch";
+        let cycle = "We should carefully verify every single boundary condition and check every invariant before applying the final patch";
         assert!(cycle.split_whitespace().count() >= MIN_NGRAM_WORDS);
 
         assert!(guard.push_reasoning(prefix).is_none());
-        assert!(guard.push_reasoning(&format!("{cycle} for case alpha. ")).is_none());
-        assert!(guard.push_reasoning(&format!("{cycle} for case beta. ")).is_none());
+        for label in ["alpha", "beta", "gamma", "delta"] {
+            assert!(
+                guard
+                    .push_reasoning(&format!("{cycle} for case {label}. "))
+                    .is_none()
+            );
+        }
 
         let detected = guard
-            .push_reasoning(&format!("{cycle} for case gamma. "))
-            .expect("3rd non-overlapping 12-word n-gram occurrence must trigger");
+            .push_reasoning(&format!("{cycle} for case epsilon. "))
+            .expect("5th non-overlapping 16-word n-gram occurrence must trigger");
         assert!(detected.in_reasoning);
         assert!(detected.reason.contains("n-gram"));
         assert_eq!(detected.pre_loop_prefix, prefix.trim_end());
+    }
+
+    #[test]
+    fn parallel_test_case_planning_does_not_false_positive_ngram_guard() {
+        let mut guard = LoopGuard::new();
+        let template = "create a temp SessionStore and call prune_old_sessions with exclude_session_id and assert remaining";
+        for case in ["keep_two", "keep_zero", "keep_older"] {
+            assert!(
+                guard
+                    .push_reasoning(&format!("Test {case}: {template} matches expected ids.\n"))
+                    .is_none(),
+                "legitimate 3-case Rust test planning must not false-positive LoopGuard"
+            );
+        }
     }
 
     #[test]
@@ -387,5 +474,40 @@ mod tests {
             .push_reasoning(&text)
             .expect("low-novelty excessive reasoning must trigger");
         assert!(detected.in_reasoning);
+    }
+
+    #[test]
+    fn detects_short_phrase_and_tool_arg_loops_while_ignoring_punctuation_dividers() {
+        let mut guard = LoopGuard::new();
+        // Pure divider lines must not false-positive.
+        let divider = "=".repeat(240);
+        assert!(guard.push_text(&divider).is_none());
+        assert!(guard.push_tool_args(0, &divider).is_none());
+
+        // Short 20-char phrase repeated 8 times triggers quickly in text.
+        let mut short_guard = LoopGuard::new();
+        let phrase = "Wait, let me check. ";
+        let mut hit = None;
+        for _ in 0..8 {
+            if let Some(det) = short_guard.push_text(phrase) {
+                hit = Some(det);
+                break;
+            }
+        }
+        assert!(hit.is_some(), "short 20-char phrase x8 must trigger");
+
+        // Degenerate tool-argument repetition (e.g. stuck finish.summary) triggers immediately.
+        let mut args_guard = LoopGuard::new();
+        let repeat_seg = "checked src/lib.rs line 42 and confirmed it matches; ";
+        assert!(args_guard.push_tool_args(0, r#"{"summary":""#).is_none());
+        let mut arg_hit = None;
+        for _ in 0..5 {
+            if let Some(det) = args_guard.push_tool_args(0, repeat_seg) {
+                arg_hit = Some(det);
+                break;
+            }
+        }
+        let det = arg_hit.expect("repeating tool argument stream must trigger");
+        assert!(det.reason.contains("tool arguments"));
     }
 }

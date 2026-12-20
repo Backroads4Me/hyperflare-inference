@@ -173,8 +173,20 @@ impl BranchWorkspace {
         &self.repo_root
     }
 
-    /// Builds a [`ToolExecutor`] bound strictly to this worker's isolated workspace.
+    /// Builds a read-write [`ToolExecutor`] bound strictly to this worker's isolated overlay.
     pub fn tool_executor(&self, session_log_dir: PathBuf) -> ToolExecutor {
+        self.build_tool_executor(session_log_dir, false)
+    }
+
+    /// Builds a read-only [`ToolExecutor`] for `explore` forks: the repository source tree is
+    /// bind-mounted read-only inside the private mount namespace (with only `target/` writable
+    /// via a discarded per-worker overlay so test/check builds still work without touching host
+    /// files or allowing source mutations).
+    pub fn tool_executor_readonly(&self, session_log_dir: PathBuf) -> ToolExecutor {
+        self.build_tool_executor(session_log_dir, true)
+    }
+
+    fn build_tool_executor(&self, session_log_dir: PathBuf, read_only: bool) -> ToolExecutor {
         match &self.storage {
             #[cfg(target_os = "linux")]
             BranchStorage::Overlayfs {
@@ -182,16 +194,25 @@ impl BranchWorkspace {
                 work_dir,
                 merged_dir,
                 ..
-            } => ToolExecutor::new_overlay(
-                self.repo_root.clone(),
-                OverlayMountSpec {
-                    lower_dir: self.repo_root.clone(),
-                    upper_dir: upper_dir.clone(),
-                    work_dir: work_dir.clone(),
-                    merged_dir: merged_dir.clone(),
-                },
-                session_log_dir,
-            ),
+            } => {
+                if read_only {
+                    let _ = fs::create_dir_all(upper_dir.join("target"));
+                    let _ = fs::create_dir_all(work_dir.join("target"));
+                    let _ = fs::create_dir_all(merged_dir.join("target"));
+                    let _ = fs::create_dir_all(upper_dir.join("cargo-target"));
+                }
+                ToolExecutor::new_overlay(
+                    self.repo_root.clone(),
+                    OverlayMountSpec {
+                        lower_dir: self.repo_root.clone(),
+                        upper_dir: upper_dir.clone(),
+                        work_dir: work_dir.clone(),
+                        merged_dir: merged_dir.clone(),
+                        read_only,
+                    },
+                    session_log_dir,
+                )
+            }
         }
     }
 
@@ -1271,5 +1292,152 @@ mod tests {
             fs::read_to_string(repo.path().join("sub/fresh.txt")).unwrap(),
             "fresh\n"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn readonly_explore_executor_blocks_source_writes_while_allowing_target_overlay() {
+        let repo = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        fs::create_dir_all(repo.path().join("target")).unwrap();
+        fs::write(repo.path().join("target/cached.bin"), "cached\n").unwrap();
+
+        if let Err(reason) = OverlayfsBackend::is_available_for(repo.path()) {
+            eprintln!("skipping overlayfs test: unprivileged userns overlayfs unavailable: {reason}");
+            return;
+        }
+
+        let backend = OverlayfsBackend;
+        let ws = backend.create_branch(repo.path(), 0).unwrap();
+        let mut exec = ws.tool_executor_readonly(logs.path().to_path_buf());
+
+        let write_src = exec
+            .shell(
+                "ro-src-write",
+                "echo bad > src_mutated.rs",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(
+            write_src.is_error,
+            "source-tree writes in read-only explore must fail: {}",
+            write_src.content
+        );
+        assert!(
+            write_src.content.contains("Read-only file system"),
+            "expected EROFS in shell output: {}",
+            write_src.content
+        );
+
+        let write_target = exec
+            .shell(
+                "ro-target-write",
+                "cat lib.rs && cat target/cached.bin && echo built > target/out.bin && cat target/out.bin",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(
+            !write_target.is_error,
+            "target/ overlay must stay writable for test builds inside read-only explore: {}",
+            write_target.content
+        );
+        assert!(write_target.content.contains("built"));
+        assert!(!repo.path().join("src_mutated.rs").exists());
+        assert!(!repo.path().join("target/out.bin").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn back_to_back_overlay_shells_and_post_timeout_recovery_avoid_ebusy() {
+        let repo = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        fs::create_dir_all(repo.path().join("target")).unwrap();
+
+        if let Err(reason) = OverlayfsBackend::is_available_for(repo.path()) {
+            eprintln!("skipping overlayfs test: unprivileged userns overlayfs unavailable: {reason}");
+            return;
+        }
+
+        let backend = OverlayfsBackend;
+        let ws = backend.create_branch(repo.path(), 0).unwrap();
+        let mut rw = ws.tool_executor(logs.path().to_path_buf());
+
+        // Tight pipelined shells + timeout kill must never flake with overlay mount exit code 32.
+        for i in 0..8 {
+            let out = rw
+                .shell(
+                    &format!("rw-seq-{i}"),
+                    &format!("echo run-{i} > scratch-{i}.txt && cat scratch-{i}.txt | head -n 1"),
+                    None,
+                    Some(15),
+                    &AllowAllAuthorizer,
+                    ShellStreamHooks::default(),
+                )
+                .await;
+            assert!(
+                !out.is_error,
+                "tight back-to-back rw shell {i} failed: {}",
+                out.content
+            );
+            assert!(out.content.contains(&format!("run-{i}")));
+        }
+
+        let timed = rw
+            .shell(
+                "rw-timeout",
+                "sleep 30",
+                None,
+                Some(1),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(timed.is_error && timed.content.contains("timed out"));
+
+        let after_timeout = rw
+            .shell(
+                "rw-after-timeout",
+                "echo recovered > recovered.txt && cat recovered.txt",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(
+            !after_timeout.is_error,
+            "overlay shell immediately after timeout kill failed: {}",
+            after_timeout.content
+        );
+        assert!(after_timeout.content.contains("recovered"));
+
+        let ro_ws = backend.create_branch(repo.path(), 1).unwrap();
+        let mut ro = ro_ws.tool_executor_readonly(logs.path().to_path_buf());
+        for i in 0..8 {
+            let out = ro
+                .shell(
+                    &format!("ro-seq-{i}"),
+                    &format!("echo build-{i} > target/b-{i}.txt && cat target/b-{i}.txt | head -n 1"),
+                    None,
+                    Some(15),
+                    &AllowAllAuthorizer,
+                    ShellStreamHooks::default(),
+                )
+                .await;
+            assert!(
+                !out.is_error,
+                "tight back-to-back ro target shell {i} failed: {}",
+                out.content
+            );
+            assert!(out.content.contains(&format!("build-{i}")));
+        }
     }
 }

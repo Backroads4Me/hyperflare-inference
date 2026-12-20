@@ -76,13 +76,19 @@ without linking agent dependencies into `flare-cli`).
   speculative grammar without invalidating token 0:
   - Main trunk (`allowed_tools = ["explore", "modify", "race"]`,
     `require_tool_call = false`): answers non-repository questions directly and
-    orchestrates repository work through three fork tools:
+    orchestrates repository work through three fork tools (each string prompt
+    argument is strict-grammar bounded at `maxLength: 600` characters so trunk
+    delegation stays concise rather than duplicating inherited KV context):
     - `explore(question)`: forks the live trunk continuation directly
       (`require_exact_prefix = true`, `allowed_tools = ["read", "shell",
-      "finish"]`, `require_tool_call = true`) inside a discarded copy-on-write
-      overlay (leaving the repository untouched). Multiple `explore` calls in
+      "finish"]`, `require_tool_call = true`) inside a kernel-enforced read-only
+      bind mount over the repository source tree (with only `target/` writable
+      via a discarded per-worker overlay so test builds still run without
+      mutating source files). Multiple `explore` calls in
       one turn run concurrently off the same trunk continuation and return
-      `{success, summary}` plus verbatim disk-hydrated `pins`.
+      `{success, summary}` (a rich, self-contained summary so the main thread
+      does not need entire raw file contents) plus verbatim disk-hydrated
+      `pins`.
     - `modify(task)`: forks the live trunk continuation directly
       (`require_exact_prefix = true`, `allowed_tools = ["read", "edit",
       "write", "shell", "finish"]`, `require_tool_call = true`) inside an
@@ -95,7 +101,9 @@ without linking agent dependencies into `flare-cli`).
       list the paths in `Conflicts`, and auto-pin `±5` lines around each
       conflict region; modify-vs-delete keeps the modified file and reports a
       conflict; workers returning `success: false` contribute zero file
-      changes. Multi-hunk Myers unified diffs inline into the tool result.
+      changes. Multi-hunk Myers unified diffs inline up to 160 lines / 12 KiB
+      into the tool result alongside the full changed-file summary (truncating
+      larger greenfield diffs so trunk context stays compact).
     - `race(task, attempts?)`: forks the live trunk continuation directly into
       any number of parallel attempts (`attempts` is any integer `>= 1`,
       omitting it uses the default `3`, and it is clamped only by the core's
@@ -110,20 +118,27 @@ without linking agent dependencies into `flare-cli`).
 - **Unbounded turn loops and loop guards:** The trunk turn loop and every
   worker loop run until a final assistant answer (or `finish` tool call in
   workers), user cancellation, `LoopGuard` within-turn repetition recovery
-  (falling back to a user nudge whenever `strict_tools`, an `AnswerConstraint`,
-  or the DeepSeek encoder forbids `continue_final_message`), cross-round
-  identical tool-call detection (nudging on the 3rd identical round and ending
-  cleanly on the 4th without capping distinct progress), a stream error, or
-  context compaction. No round cap, time cap, or batch concurrency cap applies,
-  so a turn issues any number of concurrent `explore`, `modify`, or race
-  attempts. Parallel fork activation deltas number every sibling call and embed
-  the active assignment summary so chat templates that omit `tool_call_id`
-  route each fork unambiguously. When `exec` specifies `--output-schema` or
+  (detecting 40+ char consecutive repeats x4, 12..39 char alphanumeric repeats
+  x8 across reasoning, text, and streaming tool arguments, 16-word n-gram
+  cycles repeated 5 times, and low-novelty reasoning loops, falling back to a
+  user nudge whenever `strict_tools`, an `AnswerConstraint`, or the DeepSeek
+  encoder forbids `continue_final_message`), cross-round identical and
+  short-cycle tool-call detection (nudging on the 3rd match and ending cleanly
+  on the 4th without capping distinct progress), per-file redundant and
+  micro-read guards (counting consecutive redundant-read rounds at most once
+  per parallel batch and resetting on fresh progress or workspace mutation),
+  read-only `explore` write-attempt and consecutive no-op shell guards
+  (redirecting and cleanly ending transactions that attempt source writes or
+  grammar-steered probe loops instead of calling `finish`), a stream error, or
+  context compaction. No round cap, time cap, or batch concurrency cap applies, so a turn issues any number of concurrent `explore`, `modify`,
+  or race attempts. Fork activation deltas embed the active transaction scope
+  on both single and parallel calls and number every sibling call so chat
+  templates that omit `tool_call_id` route each fork unambiguously. When `exec` specifies `--output-schema` or
   `--output-lark`, the format instruction travels in the turn's user delta
   rather than mutating message 0, and custom Lark grammars defer to a final
   tool-free `TOOL_CHOICE_ALLOWED([])` turn under `strict_tools`.
 - **Worker tools and streaming `Append`:** Workers execute `read` (capped at
-  400 lines / 32 KiB, rejecting binary files), `edit` (exact unique replacement
+  2,000 lines / 64 KiB, rejecting binary files), `edit` (exact unique replacement
   with multi-hunk unified diff), `write` (atomic write, rejecting `.git/`),
   `shell` (`bash -c` when present with `/bin/sh -c` fallback on Unix,
   PTY-backed, ANSI-stripped, streaming `4 KiB` / `250 ms` chunks into gRPC

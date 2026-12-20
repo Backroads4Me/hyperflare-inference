@@ -222,7 +222,14 @@ pub fn format_explore_output(
     out
 }
 
-/// Formats a unified diff block that always inlines the full `diff.combined_diff`.
+/// Maximum diff lines inlined verbatim into the parent trunk tool result.
+pub const MAX_INLINE_DIFF_LINES: usize = 160;
+/// Maximum diff bytes inlined verbatim into the parent trunk tool result (`12 KiB`).
+pub const MAX_INLINE_DIFF_BYTES: usize = 12 * 1024;
+
+/// Formats a unified diff block for the parent trunk, always listing every changed file and
+/// inlining the diff up to [`MAX_INLINE_DIFF_LINES`] / [`MAX_INLINE_DIFF_BYTES`] so large
+/// greenfield creations do not bloat trunk context.
 pub fn format_diff_section(diff: &WorkspaceDiff) -> String {
     if diff.is_empty() {
         return "\n\nDiff: (no repository changes)".to_owned();
@@ -239,7 +246,27 @@ pub fn format_diff_section(diff: &WorkspaceDiff) -> String {
         diff.total_removed,
         file_list.join(", ")
     );
-    format!("{header}\n```diff\n{}```", diff.combined_diff)
+    let total_lines = diff.combined_diff.lines().count();
+    if total_lines <= MAX_INLINE_DIFF_LINES && diff.combined_diff.len() <= MAX_INLINE_DIFF_BYTES {
+        return format!("{header}\n```diff\n{}```", diff.combined_diff);
+    }
+
+    let mut preview = String::new();
+    let mut kept_lines = 0usize;
+    for line in diff.combined_diff.lines() {
+        if kept_lines >= MAX_INLINE_DIFF_LINES
+            || (!preview.is_empty() && preview.len() + line.len() + 1 > MAX_INLINE_DIFF_BYTES)
+        {
+            break;
+        }
+        preview.push_str(line);
+        preview.push('\n');
+        kept_lines += 1;
+    }
+    let omitted = total_lines.saturating_sub(kept_lines);
+    format!(
+        "{header}\n```diff\n{preview}... [truncated {omitted} remaining diff line(s); full files are on disk]\n```"
+    )
 }
 
 /// Formats merge conflicts and auto-pinned conflict regions returned to the main trunk.
@@ -369,5 +396,44 @@ mod tests {
         let handoff = format_compaction_handoff(raw, &allowed);
         assert!(handoff.contains("src/lib.rs: ok"));
         assert!(!handoff.contains("fake.rs"));
+    }
+
+    #[test]
+    fn format_diff_section_inlines_small_diffs_and_truncates_large_diffs() {
+        use crate::workspace::{FileChangeKind, WorkspaceFileChange};
+
+        let small = WorkspaceDiff {
+            files: vec![WorkspaceFileChange {
+                rel_path: "src/lib.rs".into(),
+                kind: FileChangeKind::Modified,
+                diff: "+pub fn ok() {}\n".into(),
+                added_lines: 1,
+                removed_lines: 0,
+            }],
+            combined_diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n+pub fn ok() {}\n".into(),
+            total_added: 1,
+            total_removed: 0,
+        };
+        let rendered_small = format_diff_section(&small);
+        assert!(rendered_small.contains("+pub fn ok() {}"));
+        assert!(!rendered_small.contains("truncated"));
+
+        let big_diff: String = (1..=300).map(|i| format!("+line {i}\n")).collect();
+        let large = WorkspaceDiff {
+            files: vec![WorkspaceFileChange {
+                rel_path: "src/big.rs".into(),
+                kind: FileChangeKind::Created,
+                diff: big_diff.clone(),
+                added_lines: 300,
+                removed_lines: 0,
+            }],
+            combined_diff: big_diff,
+            total_added: 300,
+            total_removed: 0,
+        };
+        let rendered_large = format_diff_section(&large);
+        assert!(rendered_large.contains("src/big.rs (+300 -0)"));
+        assert!(rendered_large.contains("truncated 140 remaining diff line(s)"));
+        assert!(!rendered_large.contains("+line 250\n"));
     }
 }

@@ -53,13 +53,19 @@ fn object_schema(properties: Vec<(&str, Value)>) -> Value {
     Value::Object(root)
 }
 
+/// Hard character ceiling enforced by strict grammar on transaction labels (`explore.question`,
+/// `modify.task`, `race.task`). Transactions run in your exact live context, so only a brief
+/// scope label is needed.
+pub const MAX_FORK_PROMPT_CHARS: usize = 600;
+
 fn static_explore_schema() -> Value {
     object_schema(vec![(
         "question",
         json!({
             "type": "string",
             "minLength": 1,
-            "description": "Focused read-only question to investigate. Forks your exact live context (conversation, reasoning, tool results, and pins) into an isolated read-only overlay; issue multiple explore calls in one turn to research independent questions in parallel."
+            "maxLength": MAX_FORK_PROMPT_CHARS,
+            "description": "Brief 1-2 sentence question or scope (max 600 chars) — opens a read-only transaction with your full live context to gather information and return a rich summary plus targeted pins while keeping raw reads off the main thread. Issue multiple explore calls in one turn to run concurrently."
         }),
     )])
 }
@@ -70,7 +76,8 @@ fn static_modify_schema() -> Value {
         json!({
             "type": "string",
             "minLength": 1,
-            "description": "Self-contained edit and verification goal. Forks your exact live context (conversation, reasoning, tool results, and pins) into an isolated copy-on-write overlay; issue multiple modify calls in one turn for independent edits whose diffs 3-way merge into the repository."
+            "maxLength": MAX_FORK_PROMPT_CHARS,
+            "description": "High-level 1-2 sentence direction and goal (max 600 chars) — inherits your live context, and the transaction reads any full source files it needs and works out the exact edits on its own. Issue multiple modify calls in one turn to run independent edit transactions concurrently and 3-way merge their commits."
         }),
     )])
 }
@@ -82,7 +89,8 @@ fn static_race_schema() -> Value {
             json!({
                 "type": "string",
                 "minLength": 1,
-                "description": "Single hard or ambiguous edit task to race across parallel attempts with diverse sampling. Each attempt forks your exact live context into an isolated copy-on-write overlay; the first successful attempt wins, cancels siblings, and applies its changes."
+                "maxLength": MAX_FORK_PROMPT_CHARS,
+                "description": "Brief edit transaction label (1-2 sentences, max 600 chars) to run across N parallel speculative transactions with diverse sampling; the first successful transaction commits and aborts the rest."
             }),
         ),
         (
@@ -209,21 +217,21 @@ fn static_finish_schema() -> Value {
             "success",
             json!({
                 "type": "boolean",
-                "description": "True only when the fork's goal is completely achieved and verified; false otherwise."
+                "description": "True once the transaction's goal is achieved (for modify/race: edits complete and verified; for explore: question answered); false otherwise."
             }),
         ),
         (
             "summary",
             json!({
                 "type": "string",
-                "description": "Concise, evidence-backed summary of findings, edits, verification results, or concrete failure reason."
+                "description": "For explore: a rich, self-contained summary (exact file paths, symbols, types, signatures, invariants, line numbers) so the main thread gets complete technical context without raw files. For modify/race: a concise summary of edits made, APIs added/updated, and verification results (or concrete failure reason)."
             }),
         ),
         (
             "pins",
             json!({
                 "type": "array",
-                "description": "Exact in-repo UTF-8 line spans to hydrate verbatim from disk back into the parent trunk.",
+                "description": "Targeted in-repo UTF-8 line spans to hydrate verbatim from disk back into the main thread (typically empty for modify/race).",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -247,56 +255,56 @@ pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Ve
     vec![
         ToolDefinition {
             name: "explore".into(),
-            description: "Fork your exact live context into an isolated read-only overlay (`read`, `shell`, `finish`) to investigate a repository question. Returns a summary and exact disk-hydrated code pins.".into(),
+            description: "Open an isolated read-only transaction (`read`, `shell`, `finish`; source tree mounted read-only) with your full live context to gather information while keeping raw reads and command output off the main thread; returns a rich, self-contained summary plus targeted disk-hydrated pins.".into(),
             parameters_json: serde_json::to_string(&static_explore_schema())
                 .expect("serialize explore schema"),
             strict,
         },
         ToolDefinition {
             name: "modify".into(),
-            description: "Fork your exact live context into an isolated copy-on-write overlay (`read`, `edit`, `write`, `shell`, `finish`) to apply and verify edits. Successful changes 3-way merge into the repository (overlapping edits emit conflict markers).".into(),
+            description: "Open an isolated copy-on-write edit transaction (`read`, `edit`, `write`, `shell`, `finish`) with your full live context to read, edit, and verify changes; committed diffs 3-way merge into the repository (overlapping edits emit conflict markers).".into(),
             parameters_json: serde_json::to_string(&static_modify_schema())
                 .expect("serialize modify schema"),
             strict,
         },
         ToolDefinition {
             name: "race".into(),
-            description: "Fork your exact live context into parallel copy-on-write overlays with diverse sampling for one hard or ambiguous task. The first attempt calling `finish(success=true)` wins, cancels siblings, and applies its changes.".into(),
+            description: "Run parallel speculative copy-on-write edit transactions with diverse sampling for one hard or ambiguous change; the first transaction calling `finish(success=true)` commits and aborts the rest.".into(),
             parameters_json: serde_json::to_string(&static_race_schema())
                 .expect("serialize race schema"),
             strict,
         },
         ToolDefinition {
             name: "read".into(),
-            description: "Read numbered lines from a UTF-8 text file inside the active fork workspace (capped at 400 lines / 32 KiB per call).".into(),
+            description: "Read numbered lines from a UTF-8 text file inside the active transaction (capped at 2000 lines / 64 KiB per call).".into(),
             parameters_json: serde_json::to_string(&static_read_schema())
                 .expect("serialize read schema"),
             strict,
         },
         ToolDefinition {
             name: "edit".into(),
-            description: "Replace one exact occurrence of target text in a file inside the active fork overlay and return a unified diff.".into(),
+            description: "Replace one exact occurrence of target text in a file inside the active edit transaction and return a unified diff.".into(),
             parameters_json: serde_json::to_string(&static_edit_schema())
                 .expect("serialize edit schema"),
             strict,
         },
         ToolDefinition {
             name: "write".into(),
-            description: "Create or overwrite a UTF-8 text file inside the active fork overlay, creating parent directories as needed.".into(),
+            description: "Create or overwrite a UTF-8 text file inside the active edit transaction, creating parent directories as needed.".into(),
             parameters_json: serde_json::to_string(&static_write_schema())
                 .expect("serialize write schema"),
             strict,
         },
         ToolDefinition {
             name: "shell".into(),
-            description: "Run a shell command in a PTY inside the active fork's isolated overlay workspace (use rg, find, git, cargo, pytest, etc.).".into(),
+            description: "Run a shell command in a PTY inside the active transaction's isolated filesystem (use rg, find, git, cargo, pytest, etc.).".into(),
             parameters_json: serde_json::to_string(&static_shell_schema())
                 .expect("serialize shell schema"),
             strict,
         },
         ToolDefinition {
             name: "finish".into(),
-            description: "Complete the active fork and return `{success, summary, pins}` to the parent trunk. Call `finish` alone after all workspace actions and checks are done.".into(),
+            description: "Complete the active transaction and return `{success, summary, pins}` to the main thread (committing edits on `success=true` in edit transactions, or discarding scratch state). Call `finish` alone once actions and checks are done.".into(),
             parameters_json: serde_json::to_string(&static_finish_schema())
                 .expect("serialize finish schema"),
             strict,
@@ -423,6 +431,10 @@ mod tests {
                         a.name
                     );
                 }
+            }
+            if matches!(a.name.as_str(), "explore" | "modify" | "race") {
+                let key = if a.name == "explore" { "question" } else { "task" };
+                assert_eq!(props[key]["maxLength"], json!(MAX_FORK_PROMPT_CHARS));
             }
         }
 

@@ -20,7 +20,7 @@ pub mod tui;
 pub mod workspace;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -81,17 +81,13 @@ use crate::{
 static FORK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_MAIN_SYSTEM_PROMPT: &str = "\
-You are Flare Code, a coding agent operating on a local repository.\n\
-All 8 tools (`explore`, `modify`, `race`, `read`, `edit`, `write`, `shell`, `finish`) are declared in this shared session prefix; the runtime grammar enforces which subset is callable on each turn.\n\
+You are Flare Code, a lean coding agent and an expert at delegating repository work through isolated transactions.\n\
+You keep your main conversation context economical and high-signal: you operate from rich summaries, diffs, and targeted code pins without needing raw files on the main thread. On the main thread, ONLY `explore`, `modify`, and `race` are callable (`read`, `edit`, `write`, `shell`, and `finish` are not callable on the main thread — they become callable inside a transaction). Answer non-repository questions directly without tools.\n\
+- `explore(question)`: read-only transaction (`read`, `shell`, `finish`) that gathers facts, module boundaries, types, and signatures while keeping raw reads off the main thread, returning a rich, self-contained summary plus targeted pins. Fan out multiple `explore` calls in one turn to research independent areas concurrently.\n\
+- `modify(task)`: copy-on-write edit transaction (`read`, `edit`, `write`, `shell`, `finish`) that can and will read any full source files it needs on its own, implement the changes, verify them, and commit its diff on `finish(success=true)`. Give `modify` only high-level direction and goals — trust `explore`'s summary (or open `modify` directly) and let `modify` read the files and work out exact edits itself. Fan out multiple `modify` calls in one turn whenever work spans independent modules or test suites; committed diffs 3-way merge automatically.\n\
+- `race(task, attempts?)`: parallel speculative edit transactions with diverse sampling for hard or ambiguous changes; the first `finish(success=true)` commits and aborts the rest.\n\
 \n\
-On the main trunk, ONLY `explore`, `modify`, and `race` are callable (`read`, `edit`, `write`, `shell`, and `finish` are blocked on the trunk and callable only inside forks). Answer non-repository questions directly without tools. For repository work, use your three fork tools:\n\
-- `explore(question)`: fork your exact live context into an isolated read-only overlay (`read`, `shell`, `finish`). Issue multiple `explore` calls in one turn to investigate independent questions in parallel.\n\
-- `modify(task)`: fork your exact live context into an isolated copy-on-write overlay (`read`, `edit`, `write`, `shell`, `finish`). Issue multiple `modify` calls in one turn for independent edits; successful diffs 3-way merge into the repository (overlapping edits emit standard conflict markers and auto-pinned conflict spans).\n\
-- `race(task, attempts?)`: fork your exact live context into parallel copy-on-write overlays with diverse sampling for one hard or ambiguous task (omit `attempts` for the default). The first attempt calling `finish(success=true)` wins, cancels siblings, and applies its overlay.\n\
-\n\
-Every `explore`, `modify`, or `race` call forks your exact live continuation — the fork already knows everything you know (your entire conversation, reasoning, tool results, and verbatim `L<n>:` pins). Give forks the goal and acceptance criteria rather than re-summarizing context they already see.\n\
-\n\
-When executing inside a fork, use your workspace tools (`read`, `shell`, plus `edit`/`write` in mutating forks) directly in the isolated overlay. Conclude by calling `finish(success, summary, pins)` alone after all edits and checks complete. Report `success: true` only when the task is complete and verified, and pin exact in-repo UTF-8 line spans (`path`, `start_line`, `end_line`, `note`) so the trunk receives verbatim lines from disk.";
+Every transaction inherits your live conversation and reasoning, so brief 1-2 sentence labels are all they need. Call `finish(success, summary, pins)` alone to complete a transaction.";
 
 /// Boxed future alias used by [`ApprovalHandler`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -1522,7 +1518,7 @@ impl AgentSession {
                         vec![text_message(
                             Role::User,
                             &format!(
-                                "[FORK: read-only explore overlay active] Investigate this question using `read` and `shell` (writes are discarded on join), then call `finish(success, summary, pins)` with exact in-repo line pins. Report `success: true` once you have answered the question (even if tests fail or requested code does not exist yet); report `success: false` only if you could not answer it:\n\n{question}"
+                                "[READ-ONLY TRANSACTION] Isolated read-only transaction (callable tools: `read`, `shell`, `finish`; source tree mounted read-only). Your role here is pure information gathering so the main thread can act or delegate `modify` transactions immediately (implementation happens later in `modify`). Gather the requested facts cleanly and return right away via `finish(success, summary, pins)` alone with a rich, self-contained `summary` (exact file paths, symbols, types, function signatures, invariants, dataflow, error types, and line numbers) plus targeted pins for any exact spans requested or worth citing verbatim. Report `success: true` once answered:\n\n{question}"
                             ),
                         )],
                         false,
@@ -1533,7 +1529,7 @@ impl AgentSession {
                             all_turn_calls,
                             call_id,
                             question,
-                            "[FORK: read-only explore overlay active] You are now executing this explore fork with full inherited context. Use `read` and `shell` to investigate (any writes are discarded on join), then call `finish(success, summary, pins)` alone with exact in-repo line pins. Report `success: true` once you have answered this question (even if tests fail or requested code does not exist yet); report `success: false` only if you could not answer it.",
+                            "[READ-ONLY TRANSACTION] Isolated read-only transaction (callable tools: `read`, `shell`, `finish`; source tree mounted read-only). Your role here is pure information gathering so the main thread can act or delegate `modify` transactions immediately (implementation happens later in `modify`). Gather the requested facts cleanly and return right away via `finish(success, summary, pins)` alone with a rich, self-contained `summary` (exact file paths, symbols, types, function signatures, invariants, dataflow, error types, and line numbers) plus targeted pins for any exact spans requested or worth citing verbatim. Report `success: true` once answered.",
                         ),
                         true,
                     )
@@ -1546,11 +1542,12 @@ impl AgentSession {
                     allow_session: self.allow_session.clone(),
                     denied_flag: denied_flag.clone(),
                 };
-                let executor = ws.tool_executor(self.store.logs_dir());
+                let executor = ws.tool_executor_readonly(self.store.logs_dir());
                 let ctx = WorkerExecContext {
                     fork_id: fork_id.clone(),
                     worker_index: idx as u32,
                     label,
+                    scope_brief: clamp_summary(question, 200),
                     kind: ForkKind::Explore,
                     parent_continuation_id: parent_continuation_id.to_owned(),
                     initial_deltas,
@@ -1696,7 +1693,7 @@ impl AgentSession {
                     all_turn_calls,
                     &tc.id,
                     task,
-                    "[FORK: copy-on-write modify overlay active] You are now executing this modify fork with full inherited context. Apply minimal exact edits with `read`, `edit`, `write`, and `shell`, verify them, then call `finish(success, summary, pins)` alone. Report `success: true` only when complete and verified.",
+                    "[EDIT TRANSACTION] Isolated copy-on-write edit transaction (callable tools: `read`, `edit`, `write`, `shell`, `finish`). Read any full source files you need, work out and apply exact edits, verify with required tests and lints, and call `finish(success, summary, pins)` alone with `success: true`, a concise summary of changes/APIs/test outcomes, and empty `pins` unless specific lines need main-thread attention.",
                 );
                 let authorizer = ScreenedAuthorizer {
                     screener: &self.screener,
@@ -1711,6 +1708,7 @@ impl AgentSession {
                     fork_id: fork_id.clone(),
                     worker_index: idx as u32,
                     label,
+                    scope_brief: clamp_summary(task, 200),
                     kind: ForkKind::Modify,
                     parent_continuation_id: parent_continuation_id.to_owned(),
                     initial_deltas,
@@ -1973,7 +1971,9 @@ impl AgentSession {
             };
             let executor = ws.tool_executor(self.store.logs_dir());
             let directive = format!(
-                "[FORK: copy-on-write race attempt {} of {} active] You are now executing an independent attempt for this task with full inherited context. Apply minimal exact edits with `read`, `edit`, `write`, and `shell`, verify them, then call `finish(success, summary, pins)` alone. Report `success: true` only when complete and verified.",
+                "[SPECULATIVE TRANSACTION attempt {} of {}] Attempt {} of {} parallel copy-on-write edit transactions (callable tools: `read`, `edit`, `write`, `shell`, `finish`). Read any full source files you need, work out and apply exact edits, verify with required tests and lints, and call `finish(success, summary, pins)` alone with `success: true`, a concise summary of changes/APIs/test outcomes, and empty `pins` to commit and abort the other attempts.",
+                idx + 1,
+                attempts,
                 idx + 1,
                 attempts
             );
@@ -1983,6 +1983,7 @@ impl AgentSession {
                 fork_id: fork_id.clone(),
                 worker_index: idx as u32,
                 label: labels[idx].clone(),
+                scope_brief: clamp_summary(&task, 200),
                 kind: ForkKind::Race,
                 parent_continuation_id: parent_continuation_id.to_owned(),
                 initial_deltas,
@@ -2388,6 +2389,20 @@ impl AgentSession {
                     }
                     if !tc.arguments_delta.is_empty() {
                         entry.arguments.push_str(&tc.arguments_delta);
+                        if let Some(detection) =
+                            loop_guard.push_tool_args(tc.call_index, &tc.arguments_delta)
+                        {
+                            let _ = tx
+                                .send(SessionClientEvent {
+                                    event: Some(session_client_event::Event::Cancel(CancelTurn {})),
+                                })
+                                .await;
+                            let clean_reasoning = loop_guard.reasoning().to_owned();
+                            return Ok(SingleTurnOutcome::LoopDetected {
+                                detection,
+                                clean_reasoning,
+                            });
+                        }
                     }
                     if tc.completed {
                         let args = if !tc.arguments_json.is_empty() {
@@ -2486,6 +2501,7 @@ struct WorkerExecContext {
     fork_id: String,
     worker_index: u32,
     label: String,
+    scope_brief: String,
     kind: ForkKind,
     parent_continuation_id: String,
     initial_deltas: Vec<ConversationMessage>,
@@ -2537,11 +2553,11 @@ fn build_fork_activation_deltas(
                         "{directive}\n\n[ACTIVE CALL {active_pos} OF {total} — HANDLE ONLY THIS ASSIGNMENT: {assignment_preview}]"
                     )
                 } else {
-                    directive.to_owned()
+                    format!("{directive}\n\n[ACTIVE TRANSACTION SCOPE: {assignment_preview}]")
                 }
             } else {
                 format!(
-                    "[SKIP — call {call_num} of {total} is handled by a parallel sibling fork. Do NOT perform call {call_num}; perform ONLY call {active_pos} of {total} ({assignment_preview}).]"
+                    "[SKIP — call {call_num} of {total} is handled by a parallel transaction. Do NOT perform call {call_num}; perform ONLY call {active_pos} of {total} ({assignment_preview}).]"
                 )
             };
             ConversationMessage {
@@ -2560,6 +2576,289 @@ fn build_fork_activation_deltas(
         .collect()
 }
 
+const WORKER_REPEAT_WINDOW: usize = 12;
+const MICRO_READ_LINE_THRESHOLD: usize = 12;
+const MAX_MICRO_READS_PER_UNCHANGED_FILE: usize = 6;
+const MAX_REDUNDANT_READ_STRIKES: usize = 4;
+const MAX_READONLY_WRITE_STRIKES: usize = 2;
+const MAX_EXPLORE_NOOP_SHELL_STRIKES: usize = 3;
+
+#[derive(Default)]
+struct WorkerProgressGuard {
+    last_call_signature: Option<Vec<(String, String)>>,
+    consecutive_identical_calls: usize,
+    recent_call_sigs: VecDeque<Vec<(String, String)>>,
+    read_spans: HashMap<String, Vec<(usize, usize)>>,
+    full_file_reads: HashSet<String>,
+    micro_reads_per_file: HashMap<String, usize>,
+    redundant_read_strikes: usize,
+    readonly_write_attempts: usize,
+    consecutive_noop_shells: usize,
+}
+
+#[derive(Debug)]
+enum RepeatVerdict {
+    Allow,
+    Nudge(String),
+    Terminate(String),
+}
+
+impl WorkerProgressGuard {
+    fn on_workspace_mutation(&mut self) {
+        self.recent_call_sigs.clear();
+        self.read_spans.clear();
+        self.full_file_reads.clear();
+        self.micro_reads_per_file.clear();
+        self.redundant_read_strikes = 0;
+    }
+
+    fn check_round_signature(&mut self, sig: Vec<(String, String)>) -> RepeatVerdict {
+        if self.last_call_signature.as_ref() == Some(&sig) {
+            self.consecutive_identical_calls += 1;
+        } else {
+            self.last_call_signature = Some(sig.clone());
+            self.consecutive_identical_calls = 0;
+        }
+        let prior_in_window = self
+            .recent_call_sigs
+            .iter()
+            .filter(|prev| *prev == &sig)
+            .count();
+        self.recent_call_sigs.push_back(sig);
+        while self.recent_call_sigs.len() > WORKER_REPEAT_WINDOW {
+            self.recent_call_sigs.pop_front();
+        }
+
+        if self.consecutive_identical_calls >= 3 {
+            return RepeatVerdict::Terminate(
+                "worker repeated identical tool calls across 4 consecutive rounds without progress"
+                    .into(),
+            );
+        }
+        if prior_in_window >= 3 {
+            return RepeatVerdict::Terminate(
+                "worker cycled between identical tool calls across recent rounds without progress"
+                    .into(),
+            );
+        }
+        if self.consecutive_identical_calls == 2 || prior_in_window == 2 {
+            return RepeatVerdict::Nudge(
+                "Repeated identical tool call detected. Do NOT repeat the same call or cycle between the same arguments; take a different action or call `finish(success, summary, pins)` now.".into(),
+            );
+        }
+        RepeatVerdict::Allow
+    }
+
+    /// Inspects a `read` tool call before execution to reject redundant re-reads of unchanged
+    /// spans and runaway micro-read loops on the same file. Counts at most one strike per round so
+    /// a parallel batch of verification reads never terminates a worker before it sees a nudge.
+    fn check_read_before_exec(
+        &mut self,
+        arguments_json: &str,
+        already_struck_this_round: bool,
+    ) -> RepeatVerdict {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(arguments_json) else {
+            return RepeatVerdict::Allow;
+        };
+        let Some(raw_path) = val.get("path").and_then(|v| v.as_str()) else {
+            return RepeatVerdict::Allow;
+        };
+        let path = normalize_guard_path(raw_path);
+        if path.is_empty() {
+            return RepeatVerdict::Allow;
+        }
+        let start = val
+            .get("start_line")
+            .and_then(|v| v.as_i64())
+            .filter(|&n| n >= 1)
+            .map(|n| n as usize);
+        let end = val
+            .get("end_line")
+            .and_then(|v| v.as_i64())
+            .filter(|&n| n >= 1)
+            .map(|n| n as usize);
+
+        let covered = if self.full_file_reads.contains(&path) {
+            true
+        } else if let (Some(s), Some(e)) = (start, end) {
+            let hi = e.max(s);
+            self.read_spans
+                .get(&path)
+                .is_some_and(|spans| spans.iter().any(|&(a, b)| a <= s && hi <= b))
+        } else {
+            false
+        };
+
+        if covered {
+            if !already_struck_this_round {
+                self.redundant_read_strikes += 1;
+                if self.redundant_read_strikes >= MAX_REDUNDANT_READ_STRIKES {
+                    return RepeatVerdict::Terminate(
+                        "worker repeatedly re-read unchanged file ranges without progress".into(),
+                    );
+                }
+            }
+            return RepeatVerdict::Nudge(format!(
+                "Redundant read: `{path}` lines {}-{} were already read earlier in this fork and the file has not changed. Use the numbered lines already in context or call `finish(success, summary, pins)` now.",
+                start.unwrap_or(1),
+                end.map(|e| e.to_string()).unwrap_or_else(|| "EOF".into()),
+            ));
+        }
+
+        if let (Some(s), Some(e)) = (start, end)
+            && e >= s
+            && (e - s + 1) <= MICRO_READ_LINE_THRESHOLD
+            && self.read_spans.contains_key(&path)
+        {
+            let count = self.micro_reads_per_file.entry(path.clone()).or_insert(0);
+            *count += 1;
+            if *count >= MAX_MICRO_READS_PER_UNCHANGED_FILE {
+                if !already_struck_this_round {
+                    self.redundant_read_strikes += 1;
+                    if self.redundant_read_strikes >= MAX_REDUNDANT_READ_STRIKES {
+                        return RepeatVerdict::Terminate(
+                            "worker issued excessive tiny reads on an unchanged file without progress"
+                                .into(),
+                        );
+                    }
+                }
+                return RepeatVerdict::Nudge(format!(
+                    "Too many tiny line-by-line reads on unchanged `{path}`. Read a larger section in one call (up to 2,000 lines) or call `finish(success, summary, pins)` now."
+                ));
+            }
+        }
+
+        RepeatVerdict::Allow
+    }
+
+    fn reset_redundant_read_strikes(&mut self) {
+        self.redundant_read_strikes = 0;
+    }
+
+    fn record_read_success(&mut self, arguments_json: &str, summary: &str, content: &str) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(arguments_json) else {
+            return;
+        };
+        let Some(raw_path) = val.get("path").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let path = normalize_guard_path(raw_path);
+        if path.is_empty() {
+            return;
+        }
+        if !content.starts_with('[') {
+            self.full_file_reads.insert(path.clone());
+        }
+        if let Some((start, end)) = parse_read_span_from_summary(summary) {
+            let spans = self.read_spans.entry(path).or_default();
+            spans.push((start, end));
+            spans.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+            for (s, e) in spans.drain(..) {
+                if let Some((_, prev_e)) = merged.last_mut()
+                    && s <= prev_e.saturating_add(1)
+                {
+                    *prev_e = (*prev_e).max(e);
+                } else {
+                    merged.push((s, e));
+                }
+            }
+            *spans = merged;
+        }
+    }
+
+    fn reset_noop_shells(&mut self) {
+        self.consecutive_noop_shells = 0;
+    }
+
+    /// Blocks consecutive no-op shell probes inside read-only `explore` transactions (such as
+    /// `echo ...` placeholders emitted when a model tries to call `modify`/`write` while
+    /// constrained to `read`/`shell`/`finish`).
+    fn check_explore_shell_before_exec(&mut self, arguments_json: &str) -> RepeatVerdict {
+        if !is_explore_noop_shell_command(arguments_json) {
+            self.consecutive_noop_shells = 0;
+            return RepeatVerdict::Allow;
+        }
+        self.consecutive_noop_shells += 1;
+        // After a read-only write error, escalate on the very first no-op probe instead of
+        // waiting for a second one.
+        let effective_strikes = self.consecutive_noop_shells
+            + usize::from(self.readonly_write_attempts > 0);
+        if effective_strikes >= MAX_EXPLORE_NOOP_SHELL_STRIKES {
+            return RepeatVerdict::Terminate(
+                "read-only transaction issued consecutive no-op shell commands without progress; call finish(success, summary, pins) to return to the main thread"
+                    .into(),
+            );
+        }
+        if effective_strikes >= 2 {
+            return RepeatVerdict::Nudge(
+                "No-op shell command blocked inside read-only transaction. Callable tools here are ONLY `read`, `shell`, and `finish` (`edit`, `write`, and `modify` are NOT callable until you call `finish`). Call `finish(success, summary, pins)` now to return to the main thread."
+                    .into(),
+            );
+        }
+        RepeatVerdict::Allow
+    }
+
+    /// Tracks attempts to modify the read-only source tree inside an `explore` transaction.
+    fn on_explore_readonly_write_error(&mut self) -> RepeatVerdict {
+        self.readonly_write_attempts += 1;
+        if self.readonly_write_attempts >= MAX_READONLY_WRITE_STRIKES {
+            return RepeatVerdict::Terminate(
+                "read-only transaction repeatedly attempted to modify the source tree; call modify on the main thread for edits"
+                    .into(),
+            );
+        }
+        RepeatVerdict::Nudge(
+            "\n\n[READ-ONLY TRANSACTION — WRITE BLOCKED] The source tree is mounted read-only, and `edit`, `write`, and `modify` are NOT callable inside `explore`. Do NOT run write or probe commands here. Call `finish(success: true, summary, pins)` NOW to return to the main thread, where `modify` is callable."
+                .into(),
+        )
+    }
+}
+
+fn is_explore_noop_shell_command(arguments_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(arguments_json) else {
+        return false;
+    };
+    let Some(cmd) = val.get("command").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed == "true" || trimmed == ":" {
+        return true;
+    }
+    let has_shell_ops = trimmed.contains('\n')
+        || trimmed.contains('|')
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains(';')
+        || trimmed.contains('&')
+        || trimmed.contains("$(")
+        || trimmed.contains('`');
+    if has_shell_ops {
+        return false;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    matches!(first, "echo" | "printf" | "true" | ":")
+}
+
+fn normalize_guard_path(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    trimmed
+        .strip_prefix("./")
+        .unwrap_or(&trimmed)
+        .to_owned()
+}
+
+fn parse_read_span_from_summary(summary: &str) -> Option<(usize, usize)> {
+    // Summary format from `tools::ToolExecutor::read`: "<path>:<start>-<end> (<n> lines)".
+    let head = summary.split_whitespace().next()?;
+    let range = head.rsplit_once(':')?.1;
+    let (s, e) = range.split_once('-')?;
+    let start = s.parse::<usize>().ok()?;
+    let end = e.parse::<usize>().ok()?;
+    (start >= 1 && end >= start).then_some((start, end))
+}
+
 async fn run_single_worker(
     ctx: WorkerExecContext,
     mut executor: ToolExecutor,
@@ -2573,8 +2872,7 @@ async fn run_single_worker(
     let mut is_first_round = true;
     let mut loop_breaks_used: usize = 0;
     let mut empty_tool_retries: usize = 0;
-    let mut last_call_signature: Option<Vec<(String, String)>> = None;
-    let mut consecutive_identical_calls: usize = 0;
+    let mut progress_guard = WorkerProgressGuard::default();
 
     let final_return = loop {
         if *ctx.cancel_rx.borrow() {
@@ -2768,47 +3066,48 @@ async fn run_single_worker(
             }
         }
 
-        // Detect cross-round identical worker tool-call loops without capping distinct progress.
+        // Detect consecutive or short-cycle identical worker tool-call loops without capping
+        // distinct progress.
         let call_sig: Vec<(String, String)> = done
             .tool_calls
             .iter()
             .map(|tc| (tc.name.clone(), tc.arguments_json.clone()))
             .collect();
-        if last_call_signature.as_ref() == Some(&call_sig) {
-            consecutive_identical_calls += 1;
-        } else {
-            last_call_signature = Some(call_sig);
-            consecutive_identical_calls = 0;
-        }
-        if consecutive_identical_calls >= 3 {
-            break WorkerReturn {
-                success: false,
-                summary: "worker repeated identical tool calls across 4 consecutive rounds without progress".into(),
-                pins: Vec::new(),
-            };
-        }
-        if consecutive_identical_calls == 2 {
-            delta_messages = done
-                .tool_calls
-                .iter()
-                .map(|tc| ConversationMessage {
-                    role: Role::Tool as i32,
-                    parts: vec![MessagePart {
-                        part: Some(message_part::Part::ToolResult(ToolResultPart {
-                            id: tc.id.clone(),
-                            name: tc.name.clone(),
-                            content: "Repeated identical tool call detected across 3 consecutive rounds. Do NOT repeat the same call; take a different action or call `finish(success, summary, pins)` now.".into(),
-                            is_error: true,
-                        })),
-                    }],
-                    phase: String::new(),
-                })
-                .collect();
-            continue;
+        match progress_guard.check_round_signature(call_sig) {
+            RepeatVerdict::Terminate(reason) => {
+                break WorkerReturn {
+                    success: false,
+                    summary: reason,
+                    pins: Vec::new(),
+                };
+            }
+            RepeatVerdict::Nudge(msg) => {
+                delta_messages = done
+                    .tool_calls
+                    .iter()
+                    .map(|tc| ConversationMessage {
+                        role: Role::Tool as i32,
+                        parts: vec![MessagePart {
+                            part: Some(message_part::Part::ToolResult(ToolResultPart {
+                                id: tc.id.clone(),
+                                name: tc.name.clone(),
+                                content: msg.clone(),
+                                is_error: true,
+                            })),
+                        }],
+                        phase: String::new(),
+                    })
+                    .collect();
+                continue;
+            }
+            RepeatVerdict::Allow => {}
         }
 
         let single_shell = done.tool_calls.len() == 1 && done.tool_calls[0].name == "shell";
         let mut next_deltas: Vec<ConversationMessage> = Vec::with_capacity(done.tool_calls.len());
+        let mut terminate_reason: Option<String> = None;
+        let mut round_had_redundant_read = false;
+        let mut round_had_fresh_progress = false;
 
         for tc in &done.tool_calls {
             if *ctx.cancel_rx.borrow() {
@@ -2841,6 +3140,111 @@ async fn run_single_worker(
                 continue;
             }
 
+            if tc.name == "read" {
+                match progress_guard
+                    .check_read_before_exec(&tc.arguments_json, round_had_redundant_read)
+                {
+                    RepeatVerdict::Terminate(reason) => {
+                        terminate_reason = Some(reason);
+                        break;
+                    }
+                    RepeatVerdict::Nudge(msg) => {
+                        round_had_redundant_read = true;
+                        let _ = ctx.event_tx.send(AgentEvent::WorkerToolCall {
+                            fork_id: ctx.fork_id.clone(),
+                            worker_index: ctx.worker_index,
+                            label: ctx.label.clone(),
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments_json: tc.arguments_json.clone(),
+                        });
+                        let card = ToolCard {
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments_json: tc.arguments_json.clone(),
+                            summary: "Redundant read blocked".into(),
+                            content: msg.clone(),
+                            is_error: true,
+                            diff: None,
+                            spill_log_path: None,
+                            elapsed_ms: 0,
+                        };
+                        let _ = ctx.event_tx.send(AgentEvent::WorkerToolResult {
+                            fork_id: ctx.fork_id.clone(),
+                            worker_index: ctx.worker_index,
+                            label: ctx.label.clone(),
+                            card,
+                        });
+                        next_deltas.push(ConversationMessage {
+                            role: Role::Tool as i32,
+                            parts: vec![MessagePart {
+                                part: Some(message_part::Part::ToolResult(ToolResultPart {
+                                    id: tc.id.clone(),
+                                    name: tc.name.clone(),
+                                    content: msg,
+                                    is_error: true,
+                                })),
+                            }],
+                            phase: String::new(),
+                        });
+                        continue;
+                    }
+                    RepeatVerdict::Allow => {
+                        progress_guard.reset_noop_shells();
+                    }
+                }
+            }
+
+            if ctx.kind == ForkKind::Explore && tc.name == "shell" {
+                match progress_guard.check_explore_shell_before_exec(&tc.arguments_json) {
+                    RepeatVerdict::Terminate(reason) => {
+                        terminate_reason = Some(reason);
+                        break;
+                    }
+                    RepeatVerdict::Nudge(msg) => {
+                        let _ = ctx.event_tx.send(AgentEvent::WorkerToolCall {
+                            fork_id: ctx.fork_id.clone(),
+                            worker_index: ctx.worker_index,
+                            label: ctx.label.clone(),
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments_json: tc.arguments_json.clone(),
+                        });
+                        let card = ToolCard {
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments_json: tc.arguments_json.clone(),
+                            summary: "No-op shell probe blocked".into(),
+                            content: msg.clone(),
+                            is_error: true,
+                            diff: None,
+                            spill_log_path: None,
+                            elapsed_ms: 0,
+                        };
+                        let _ = ctx.event_tx.send(AgentEvent::WorkerToolResult {
+                            fork_id: ctx.fork_id.clone(),
+                            worker_index: ctx.worker_index,
+                            label: ctx.label.clone(),
+                            card,
+                        });
+                        next_deltas.push(ConversationMessage {
+                            role: Role::Tool as i32,
+                            parts: vec![MessagePart {
+                                part: Some(message_part::Part::ToolResult(ToolResultPart {
+                                    id: tc.id.clone(),
+                                    name: tc.name.clone(),
+                                    content: msg,
+                                    is_error: true,
+                                })),
+                            }],
+                            phase: String::new(),
+                        });
+                        continue;
+                    }
+                    RepeatVerdict::Allow => {}
+                }
+            }
+
             let _ = ctx.event_tx.send(AgentEvent::WorkerToolCall {
                 fork_id: ctx.fork_id.clone(),
                 worker_index: ctx.worker_index,
@@ -2871,6 +3275,12 @@ async fn run_single_worker(
                 let client = ctx.client.clone();
                 let parent_id = current_cont_id.clone();
                 let tool_call_id = tc.id.clone();
+                let explore_append_trailer = (ctx.kind == ForkKind::Explore).then(|| {
+                    format!(
+                        "\n\n[read-only transaction (`read`, `shell`, `finish`) — scope: {}. Return your rich, self-contained summary via `finish(success, summary, pins)` as soon as answered so the main thread can proceed.]",
+                        ctx.scope_brief
+                    )
+                });
                 let handle = tokio::spawn(async move {
                     let (req_tx, req_rx) = mpsc::channel::<AppendRequest>(32);
                     let header = AppendHeader {
@@ -2902,6 +3312,16 @@ async fn run_single_worker(
                             break;
                         }
                     }
+                    if let Some(trailer) = explore_append_trailer {
+                        let _ = req_tx
+                            .send(AppendRequest {
+                                payload: Some(append_request::Payload::Chunk(AppendChunk {
+                                    text: trailer,
+                                    flush_prefill: true,
+                                })),
+                            })
+                            .await;
+                    }
                     drop(req_tx);
                     rpc.await.ok().and_then(Result::ok)
                 });
@@ -2927,13 +3347,48 @@ async fn run_single_worker(
             };
             let _ = display_pump.await;
 
+            if !outcome.is_error {
+                round_had_fresh_progress = true;
+                match tc.name.as_str() {
+                    "read" => progress_guard.record_read_success(
+                        &tc.arguments_json,
+                        &outcome.summary,
+                        &outcome.content,
+                    ),
+                    "edit" | "write" => progress_guard.on_workspace_mutation(),
+                    "shell" if ctx.kind != ForkKind::Explore => {
+                        progress_guard.on_workspace_mutation()
+                    }
+                    _ => {}
+                }
+            }
+
+            let hit_readonly_fs = ctx.kind == ForkKind::Explore
+                && tc.name == "shell"
+                && outcome
+                    .content
+                    .to_ascii_lowercase()
+                    .contains("read-only file system");
+            let readonly_verdict = if hit_readonly_fs {
+                Some(progress_guard.on_explore_readonly_write_error())
+            } else {
+                None
+            };
+
+            let mut model_content = outcome.content.clone();
+            let mut model_is_error = outcome.is_error;
+            if let Some(RepeatVerdict::Nudge(ref notice)) = readonly_verdict {
+                model_content.push_str(notice);
+                model_is_error = true;
+            }
+
             let card = ToolCard {
                 call_id: tc.id.clone(),
                 name: tc.name.clone(),
                 arguments_json: tc.arguments_json.clone(),
                 summary: outcome.summary,
-                content: outcome.content.clone(),
-                is_error: outcome.is_error,
+                content: model_content.clone(),
+                is_error: model_is_error,
                 diff: outcome.diff,
                 spill_log_path: outcome.spill_log_path,
                 elapsed_ms: outcome.elapsed_ms,
@@ -2950,7 +3405,7 @@ async fn run_single_worker(
                 && let Ok(Some(resp)) = handle.await
                 && let Some(info) = resp.continuation
             {
-                if !outcome.is_error {
+                if !model_is_error && readonly_verdict.is_none() {
                     advance_worker_continuation(
                         &ctx.client,
                         &ctx.parent_continuation_id,
@@ -2966,20 +3421,44 @@ async fn run_single_worker(
                 }
             }
 
+            if let Some(RepeatVerdict::Terminate(reason)) = readonly_verdict {
+                terminate_reason = Some(reason);
+                break;
+            }
+
             if !used_appended {
+                let mut delta_content = model_content;
+                if ctx.kind == ForkKind::Explore {
+                    delta_content.push_str(&format!(
+                        "\n\n[read-only transaction (`read`, `shell`, `finish`) — scope: {}. Return your rich, self-contained summary via `finish(success, summary, pins)` as soon as answered so the main thread can proceed.]",
+                        ctx.scope_brief
+                    ));
+                }
                 next_deltas.push(ConversationMessage {
                     role: Role::Tool as i32,
                     parts: vec![MessagePart {
                         part: Some(message_part::Part::ToolResult(ToolResultPart {
                             id: card.call_id,
                             name: card.name,
-                            content: card.content,
+                            content: delta_content,
                             is_error: card.is_error,
                         })),
                     }],
                     phase: String::new(),
                 });
             }
+        }
+
+        if let Some(reason) = terminate_reason {
+            break WorkerReturn {
+                success: false,
+                summary: reason,
+                pins: Vec::new(),
+            };
+        }
+
+        if !round_had_redundant_read && round_had_fresh_progress {
+            progress_guard.reset_redundant_read_strikes();
         }
 
         delta_messages = next_deltas;
@@ -3123,6 +3602,20 @@ async fn stream_worker_turn(
                 }
                 if !tc.arguments_delta.is_empty() {
                     entry.arguments.push_str(&tc.arguments_delta);
+                    if let Some(detection) =
+                        loop_guard.push_tool_args(tc.call_index, &tc.arguments_delta)
+                    {
+                        let _ = tx
+                            .send(SessionClientEvent {
+                                event: Some(session_client_event::Event::Cancel(CancelTurn {})),
+                            })
+                            .await;
+                        let clean_reasoning = loop_guard.reasoning().to_owned();
+                        return Ok(WorkerTurnOutcome::LoopDetected {
+                            reason: detection.reason,
+                            clean_reasoning,
+                        });
+                    }
                 }
                 if tc.completed {
                     let args = if !tc.arguments_json.is_empty() {

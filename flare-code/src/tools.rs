@@ -31,9 +31,9 @@ use crate::{
 };
 
 /// Default maximum lines returned by one `read` call.
-pub const DEFAULT_READ_MAX_LINES: usize = 400;
-/// Maximum formatted text bytes returned by one `read` call (`32 KiB`).
-pub const DEFAULT_READ_MAX_BYTES: usize = 32 * 1024;
+pub const DEFAULT_READ_MAX_LINES: usize = 2_000;
+/// Maximum formatted text bytes returned by one `read` call (`64 KiB`).
+pub const DEFAULT_READ_MAX_BYTES: usize = 64 * 1024;
 /// Default `shell` timeout in seconds.
 pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 120;
 /// Maximum permitted `shell` timeout in seconds.
@@ -268,6 +268,10 @@ pub struct OverlayMountSpec {
     pub upper_dir: PathBuf,
     pub work_dir: PathBuf,
     pub merged_dir: PathBuf,
+    /// When true (`explore` forks), bind-mount `lower_dir` read-only inside the private mount
+    /// namespace so shell commands cannot mutate source files while keeping `target/` writable
+    /// inside an isolated per-worker overlay for test/check builds.
+    pub read_only: bool,
 }
 
 /// Stateful workspace tool executor maintaining spill log paths and an in-memory file cache.
@@ -523,7 +527,7 @@ impl ToolExecutor {
         Ok(bytes)
     }
 
-    /// Reads numbered lines from a UTF-8 text file, enforcing 400-line and `32 KiB` caps.
+    /// Reads numbered lines from a UTF-8 text file, enforcing 2,000-line and `64 KiB` caps.
     pub async fn read(
         &mut self,
         path: &str,
@@ -1015,6 +1019,21 @@ fn preferred_unix_shell() -> &'static str {
     }
 }
 
+fn kill_pty_process_group(child: &mut dyn portable_pty::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.process_id() {
+        // PTY children start their own session (`pgid == pid`), so signalling `-pid` tears down
+        // wrapper shells and subprocesses together instead of leaving an orphan holding a mount.
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pty_command(
     safe_call_id: &str,
@@ -1050,15 +1069,56 @@ fn run_pty_command(
         #[cfg(not(unix))]
         let shell_bin = "/bin/sh";
 
+        // Retry transient `EBUSY` (exit 32) from asynchronous kernel `ovl_put_super` teardown on
+        // back-to-back overlay mounts, and synchronously `umount` before leaving the namespace so
+        // `upperdir`/`workdir` locks are released before the next tool call starts.
+        let ov_mount_fn = "ov_mount() { \
+_i=0; while :; do \
+_err=$(mount -t overlay overlay -o \"$1\" \"$2\" 2>&1) && return 0; \
+_rc=$?; _i=$((_i + 1)); \
+if [ \"$_rc\" -ne 32 ] || [ \"$_i\" -ge 40 ]; then printf '%s\\n' \"$_err\" >&2; return \"$_rc\"; fi; \
+sleep 0.05; \
+done; }; ";
+
         let mut c = CommandBuilder::new("unshare");
         c.arg("--user");
         c.arg("--map-root-user");
         c.arg("--mount");
         c.arg("/bin/sh");
         c.arg("-c");
-        c.arg(format!(
-            "mount -t overlay overlay -o \"userxattr,lowerdir=$1,upperdir=$2,workdir=$3\" \"$4\" && mount --bind \"$4\" \"$1\" && cd \"$5\" && exec {shell_bin} -c \"$6\""
-        ));
+        if ov.read_only {
+            c.arg(format!(
+                "{ov_mount_fn}\
+mount --bind \"$1\" \"$1\" && mount -o remount,ro,bind \"$1\" || exit $?; \
+_ov_t=0; \
+if [ -d \"$1/target\" ]; then \
+  ov_mount \"userxattr,lowerdir=$1/target,upperdir=$2/target,workdir=$3/target\" \"$4/target\" || exit $?; \
+  mount --bind \"$4/target\" \"$1/target\" || {{ umount \"$4/target\" 2>/dev/null; exit 1; }}; \
+  _ov_t=1; \
+else \
+  export CARGO_TARGET_DIR=\"${{CARGO_TARGET_DIR:-$2/cargo-target}}\"; \
+fi; \
+export PYTHONDONTWRITEBYTECODE=1; \
+(cd \"$5\" && {shell_bin} -c \"$6\"); \
+_rc=$?; \
+if [ \"$_ov_t\" -eq 1 ]; then \
+  umount \"$1/target\" 2>/dev/null || umount -l \"$1/target\" 2>/dev/null || true; \
+  umount \"$4/target\" 2>/dev/null || umount -l \"$4/target\" 2>/dev/null || true; \
+fi; \
+exit \"$_rc\""
+            ));
+        } else {
+            c.arg(format!(
+                "{ov_mount_fn}\
+ov_mount \"userxattr,lowerdir=$1,upperdir=$2,workdir=$3\" \"$4\" || exit $?; \
+mount --bind \"$4\" \"$1\" || {{ umount \"$4\" 2>/dev/null; exit 1; }}; \
+(cd \"$5\" && {shell_bin} -c \"$6\"); \
+_rc=$?; \
+umount \"$1\" 2>/dev/null || umount -l \"$1\" 2>/dev/null || true; \
+umount \"$4\" 2>/dev/null || umount -l \"$4\" 2>/dev/null || true; \
+exit \"$_rc\""
+            ));
+        }
         c.arg("--");
         c.arg(ov.lower_dir.to_string_lossy().as_ref());
         c.arg(ov.upper_dir.to_string_lossy().as_ref());
@@ -1066,7 +1126,7 @@ fn run_pty_command(
         c.arg(ov.merged_dir.to_string_lossy().as_ref());
         c.arg(target_cwd.to_string_lossy().as_ref());
         c.arg(command);
-        c.cwd(&ov.lower_dir);
+        c.cwd("/");
         c
     } else {
         #[cfg(unix)]
@@ -1156,12 +1216,12 @@ fn run_pty_command(
     loop {
         if hooks.cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             cancelled = true;
-            let _ = child.kill();
+            kill_pty_process_group(&mut *child);
             break;
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            let _ = child.kill();
+            kill_pty_process_group(&mut *child);
             break;
         }
 
@@ -1805,26 +1865,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_handles_ranges_400_line_cap_32k_byte_cap_and_binary_rejection() {
+    async fn read_handles_ranges_2000_line_cap_64k_byte_cap_and_binary_rejection() {
         let (repo, _logs, mut exec) = make_executor();
-        let many_lines: String = (1..=500).map(|i| format!("line-{i}\n")).collect();
+        let many_lines: String = (1..=2200).map(|i| format!("line-{i}\n")).collect();
         fs::write(repo.path().join("many.txt"), &many_lines).unwrap();
 
         let res = exec.read("many.txt", None, None, &AllowAllAuthorizer).await;
         assert!(!res.is_error);
-        assert!(res.content.starts_with("[many.txt: lines 1-400 of 500]\n"));
+        assert!(res.content.starts_with("[many.txt: lines 1-2000 of 2200]\n"));
         assert!(res.content.contains("L1: line-1\n"));
-        assert!(res.content.contains("L400: line-400\n"));
-        assert!(!res.content.contains("L401: line-401"));
+        assert!(res.content.contains("L2000: line-2000\n"));
+        assert!(!res.content.contains("L2001: line-2001"));
 
         let slice = exec
             .read("many.txt", Some(10), Some(12), &AllowAllAuthorizer)
             .await;
         assert!(!slice.is_error);
-        assert!(slice.content.starts_with("[many.txt: lines 10-12 of 500]\n"));
+        assert!(slice.content.starts_with("[many.txt: lines 10-12 of 2200]\n"));
         assert!(slice.content.contains("L10: line-10\nL11: line-11\nL12: line-12\n"));
 
-        let wide_lines: String = (1..=100)
+        let wide_lines: String = (1..=200)
             .map(|i| format!("row-{i:03}-{}\n", "x".repeat(600)))
             .collect();
         fs::write(repo.path().join("wide.txt"), &wide_lines).unwrap();

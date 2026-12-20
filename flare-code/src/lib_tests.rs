@@ -129,7 +129,9 @@ fn active_fork_call_id(start: &StartTurn) -> Option<String> {
     for msg in &start.delta_messages {
         for part in &msg.parts {
             if let Some(message_part::Part::ToolResult(tr)) = &part.part
-                && tr.content.starts_with("[FORK:")
+                && (tr.content.starts_with("[READ-ONLY TRANSACTION]")
+                    || tr.content.starts_with("[EDIT TRANSACTION]")
+                    || tr.content.starts_with("[SPECULATIVE TRANSACTION"))
             {
                 return Some(tr.id.clone());
             }
@@ -1674,6 +1676,8 @@ async fn worker_eagerly_deletes_intermediate_continuations_across_many_rounds_an
                         drop(st);
                         if round < 14 {
                             if round.is_multiple_of(2) {
+                                let start = (round / 2) * 20 + 1;
+                                let end = start + 19;
                                 send_tool_call_turn(
                                     &tx,
                                     &id,
@@ -1681,7 +1685,7 @@ async fn worker_eagerly_deletes_intermediate_continuations_across_many_rounds_an
                                         0,
                                         &format!("r-{round}"),
                                         "read",
-                                        json!({"path": "lib.rs", "start_line": 1, "end_line": 3}).to_string(),
+                                        json!({"path": "many.txt", "start_line": start, "end_line": end}).to_string(),
                                     )],
                                     160 + round as u64,
                                 );
@@ -1693,7 +1697,7 @@ async fn worker_eagerly_deletes_intermediate_continuations_across_many_rounds_an
                                         0,
                                         &format!("sh-{round}"),
                                         "shell",
-                                        json!({"command": "echo ok", "cwd": null, "timeout_seconds": null}).to_string(),
+                                        json!({"command": format!("echo ok-{round}"), "cwd": ".", "timeout_seconds": null}).to_string(),
                                     )],
                                     160 + round as u64,
                                 );
@@ -1720,6 +1724,8 @@ async fn worker_eagerly_deletes_intermediate_continuations_across_many_rounds_an
     let repo = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
     init_git_repo(repo.path());
+    let many_lines: String = (1..=200).map(|i| format!("line-{i}\n")).collect();
+    fs::write(repo.path().join("many.txt"), many_lines).unwrap();
 
     // Tight 5-entry LRU cap: without eager deletion, 15 rounds + 7 Appends = 22 worker
     // continuations would evict both `root-1` and `trunk-call` mid-turn!
@@ -2714,6 +2720,25 @@ fn fork_activation_deltas_unambiguously_identify_active_call_without_relying_on_
     assert!(texts[2].contains("call 3 of 3"));
     assert!(texts[2].contains("call 2 of 3"));
     assert!(texts[2].contains("FEATURE B: transactions"));
+
+    // Single-call activation must also echo the active transaction scope.
+    let single = vec![make_tool_call_part(
+        "only",
+        "explore",
+        r#"{"question":"Check Cargo.toml dependencies"}"#,
+    )];
+    let single_deltas = build_fork_activation_deltas(
+        &single,
+        "only",
+        "Check Cargo.toml dependencies",
+        "[READ-ONLY TRANSACTION]",
+    );
+    assert_eq!(single_deltas.len(), 1);
+    let single_text = match &single_deltas[0].parts[0].part {
+        Some(message_part::Part::ToolResult(tr)) => tr.content.clone(),
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    assert!(single_text.contains("ACTIVE TRANSACTION SCOPE: Check Cargo.toml dependencies"));
 }
 
 #[tokio::test]
@@ -3381,4 +3406,692 @@ async fn lark_answer_format_defers_to_tool_free_final_turn_under_strict_tools() 
     );
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn worker_blocks_redundant_rereads_and_jittered_read_cycles_while_allowing_post_edit_rereads() {
+    struct State {
+        store: BoundedMockStore,
+        explore_round: usize,
+        modify_round: usize,
+        explore_tool_results: Vec<(bool, String)>,
+        modify_tool_results: Vec<(bool, String)>,
+    }
+
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _req: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-dsml".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                tool_parser_kind: "dsml".into(),
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = self.0.lock().unwrap().store.put("root");
+            Ok(Response::new(cont_info(&id, "", 80)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            if !self.0.lock().unwrap().store.get(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(cont_info(&id, "", 80)))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let deleted = self
+                .0
+                .lock()
+                .unwrap()
+                .store
+                .delete(&req.into_inner().continuation_id);
+            Ok(Response::new(DeleteContinuationResponse { deleted }))
+        }
+
+        async fn append(
+            &self,
+            _req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        type SessionStream = Pin<Box<dyn Stream<Item = Result<SessionServerEvent, Status>> + Send>>;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(64);
+            tokio::spawn(async move {
+                while let Some(Ok(ev)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = ev.event else {
+                        continue;
+                    };
+                    let tools = allowed_tools(&start);
+                    let is_trunk = tools.contains(&"explore");
+                    let is_modify = tools.contains(&"edit");
+                    let mut st = state.lock().unwrap();
+                    if is_trunk {
+                        let id = st.store.put("trunk");
+                        let has_explore_res = start.delta_messages.iter().any(|m| {
+                            m.parts.iter().any(|p| {
+                                matches!(
+                                    &p.part,
+                                    Some(message_part::Part::ToolResult(tr)) if tr.name == "explore"
+                                )
+                            })
+                        });
+                        let has_modify_res = start.delta_messages.iter().any(|m| {
+                            m.parts.iter().any(|p| {
+                                matches!(
+                                    &p.part,
+                                    Some(message_part::Part::ToolResult(tr)) if tr.name == "modify"
+                                )
+                            })
+                        });
+                        drop(st);
+                        if has_modify_res {
+                            send_text_turn(&tx, &id, "Done.", 180);
+                        } else if has_explore_res {
+                            send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "mod-1",
+                                    "modify",
+                                    json!({"task": "Update lib.rs and re-read it"}).to_string(),
+                                )],
+                                150,
+                            );
+                        } else {
+                            send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "exp-1",
+                                    "explore",
+                                    json!({"question": "Inspect lib.rs"}).to_string(),
+                                )],
+                                120,
+                            );
+                        }
+                    } else if !is_modify {
+                        for m in &start.delta_messages {
+                            for p in &m.parts {
+                                if let Some(message_part::Part::ToolResult(tr)) = &p.part
+                                    && tr.name == "read"
+                                {
+                                    st.explore_tool_results
+                                        .push((tr.is_error, tr.content.clone()));
+                                }
+                            }
+                        }
+                        let r = st.explore_round;
+                        st.explore_round += 1;
+                        let id = st.store.put("exp-w");
+                        drop(st);
+                        let (s, e) = match r {
+                            0 => (1, 50),
+                            1 => (10, 10),
+                            2 => (10, 12),
+                            3 => (10, 10),
+                            _ => (10, 11),
+                        };
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                &format!("rd-{r}"),
+                                "read",
+                                json!({"path": "src/big.rs", "start_line": s, "end_line": e})
+                                    .to_string(),
+                            )],
+                            140 + r as u64,
+                        );
+                    } else {
+                        for m in &start.delta_messages {
+                            for p in &m.parts {
+                                if let Some(message_part::Part::ToolResult(tr)) = &p.part
+                                    && tr.name == "read"
+                                {
+                                    st.modify_tool_results
+                                        .push((tr.is_error, tr.content.clone()));
+                                }
+                            }
+                        }
+                        let r = st.modify_round;
+                        st.modify_round += 1;
+                        let id = st.store.put("mod-w");
+                        drop(st);
+                        match r {
+                            0 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "mr-0",
+                                    "read",
+                                    json!({"path": "src/big.rs", "start_line": 1, "end_line": 50})
+                                        .to_string(),
+                                )],
+                                160,
+                            ),
+                            1 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "me-1",
+                                    "edit",
+                                    json!({"path": "src/big.rs", "target": "line 10", "replacement": "line 10 updated"})
+                                        .to_string(),
+                                )],
+                                170,
+                            ),
+                            2 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "mr-2",
+                                    "read",
+                                    json!({"path": "src/big.rs", "start_line": 1, "end_line": 50})
+                                        .to_string(),
+                                )],
+                                180,
+                            ),
+                            _ => send_finish_turn(
+                                &tx,
+                                &id,
+                                json!({"success": true, "summary": "Edited and verified.", "pins": []}),
+                                190,
+                            ),
+                        }
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    let big_src: String = (1..=60).map(|i| format!("// line {i}\n")).collect();
+    fs::write(repo.path().join("src/big.rs"), big_src).unwrap();
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        explore_round: 0,
+        modify_round: 0,
+        explore_tool_results: Vec::new(),
+        modify_tool_results: Vec::new(),
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let res = session
+        .run_turn(
+            "Check then edit src/big.rs",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.text, "Done.");
+    assert!(
+        res.tool_cards[0]
+            .content
+            .contains("worker repeatedly re-read unchanged file ranges"),
+        "expected redundant-read termination, got: {}",
+        res.tool_cards[0].content
+    );
+    assert!(!res.tool_cards[1].is_error, "modify worker must succeed");
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.explore_round, 5, "jittered redundant read loop must terminate on 4th strike");
+    assert_eq!(st.explore_tool_results.len(), 4);
+    assert!(!st.explore_tool_results[0].0, "initial read succeeds");
+    assert!(st.explore_tool_results[1].0 && st.explore_tool_results[1].1.contains("Redundant read"));
+    assert!(st.explore_tool_results[2].0 && st.explore_tool_results[2].1.contains("Redundant read"));
+    assert!(st.explore_tool_results[3].0 && st.explore_tool_results[3].1.contains("Redundant read"));
+
+    assert_eq!(st.modify_tool_results.len(), 2);
+    assert!(!st.modify_tool_results[0].0, "initial modify read succeeds");
+    assert!(
+        !st.modify_tool_results[1].0 && st.modify_tool_results[1].1.contains("line 10 updated"),
+        "post-edit re-read must succeed after workspace mutation"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_explicit_redirect() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        explore_one_round: usize,
+        explore_two_round: usize,
+        explore_one_deltas: Vec<(bool, String)>,
+        explore_two_deltas: Vec<(bool, String)>,
+        appended_texts: Vec<String>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 32_768,
+                max_concurrency: 4,
+                strict_tools: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            _: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = self.0.lock().unwrap().store.put("root");
+            Ok(Response::new(cont_info(&id, "", 80)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            if self.0.lock().unwrap().store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 80)))
+            } else {
+                Err(Status::not_found(format!("continuation {id} not found")))
+            }
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let deleted = self
+                .0
+                .lock()
+                .unwrap()
+                .store
+                .delete(&req.into_inner().continuation_id);
+            Ok(Response::new(DeleteContinuationResponse { deleted }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut s = req.into_inner();
+            let mut parent = String::new();
+            let mut appended = String::new();
+            while let Some(Ok(item)) = s.next().await {
+                match item.payload {
+                    Some(append_request::Payload::Header(h)) => {
+                        parent = h.parent_continuation_id;
+                    }
+                    Some(append_request::Payload::Chunk(c)) => {
+                        appended.push_str(&c.text);
+                    }
+                    None => {}
+                }
+            }
+            let mut st = self.0.lock().unwrap();
+            st.appended_texts.push(appended);
+            let id = st.store.put("append");
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info(&id, &parent, 120)),
+                prompt_tokens: 120,
+                reused_tokens: 80,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let tools = allowed_tools(&start);
+                    let mut st = state.lock().unwrap();
+                    let parent = start.parent_continuation_id.clone();
+                    if !st.store.get(&parent) {
+                        send_session_error(&tx, "not_found", format!("missing {parent}"));
+                        continue;
+                    }
+
+                    if tools.contains(&"explore") {
+                        let r = st.trunk_round;
+                        st.trunk_round += 1;
+                        let id = st.store.put("trunk");
+                        drop(st);
+                        match r {
+                            0 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "exp-ro",
+                                    "explore",
+                                    json!({"question": "Inspect lib.rs only"}).to_string(),
+                                )],
+                                120,
+                            ),
+                            1 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "exp-noop",
+                                    "explore",
+                                    json!({"question": "Check directory layout"}).to_string(),
+                                )],
+                                150,
+                            ),
+                            _ => send_text_turn(&tx, &id, "Both explore guards verified.", 180),
+                        }
+                    } else if st.trunk_round == 1 {
+                        // First explore: read (sees scope reminder), write attempt (gets EROFS
+                        // redirect), then two no-op echo probes (nudged on #1 after EROFS,
+                        // terminated on #2).
+                        for m in &start.delta_messages {
+                            for p in &m.parts {
+                                if let Some(message_part::Part::ToolResult(tr)) = &p.part {
+                                    st.explore_one_deltas
+                                        .push((tr.is_error, tr.content.clone()));
+                                }
+                            }
+                        }
+                        let r = st.explore_one_round;
+                        st.explore_one_round += 1;
+                        let id = st.store.put("exp1");
+                        drop(st);
+                        match r {
+                            0 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "r1",
+                                    "read",
+                                    json!({"path": "lib.rs", "start_line": 1, "end_line": 10})
+                                        .to_string(),
+                                )],
+                                130,
+                            ),
+                            1 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "w1",
+                                    "shell",
+                                    json!({"command": "touch lib.rs.probe", "cwd": ".", "timeout_seconds": null})
+                                        .to_string(),
+                                )],
+                                135,
+                            ),
+                            2 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "n1",
+                                    "shell",
+                                    json!({"command": "echo switching to modify", "cwd": ".", "timeout_seconds": null})
+                                        .to_string(),
+                                )],
+                                140,
+                            ),
+                            _ => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "n2",
+                                    "shell",
+                                    json!({"command": "echo still stuck", "cwd": ".", "timeout_seconds": null})
+                                        .to_string(),
+                                )],
+                                145,
+                            ),
+                        }
+                    } else {
+                        // Second explore: 1st echo allowed, real `ls` resets counter, then 3
+                        // consecutive echoes -> #1 allowed, #2 nudged, #3 terminated.
+                        for m in &start.delta_messages {
+                            for p in &m.parts {
+                                if let Some(message_part::Part::ToolResult(tr)) = &p.part {
+                                    st.explore_two_deltas
+                                        .push((tr.is_error, tr.content.clone()));
+                                }
+                            }
+                        }
+                        let r = st.explore_two_round;
+                        st.explore_two_round += 1;
+                        let id = st.store.put("exp2");
+                        drop(st);
+                        let cmd = match r {
+                            0 => "echo warmup",
+                            1 => "ls -1",
+                            2 => "echo probe-1",
+                            3 => "echo probe-2",
+                            _ => "echo probe-3",
+                        };
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                &format!("s-{r}"),
+                                "shell",
+                                json!({"command": cmd, "cwd": ".", "timeout_seconds": null})
+                                    .to_string(),
+                            )],
+                            160 + r as u64,
+                        );
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        trunk_round: 0,
+        explore_one_round: 0,
+        explore_two_round: 0,
+        explore_one_deltas: Vec::new(),
+        explore_two_deltas: Vec::new(),
+        appended_texts: Vec::new(),
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let res = session
+        .run_turn(
+            "Verify explore guards",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.text, "Both explore guards verified.");
+    assert!(
+        res.tool_cards[0]
+            .content
+            .contains("consecutive no-op shell commands"),
+        "expected no-op termination after EROFS, got: {}",
+        res.tool_cards[0].content
+    );
+    assert!(
+        res.tool_cards[1]
+            .content
+            .contains("consecutive no-op shell commands"),
+        "expected no-op termination on 3rd consecutive echo, got: {}",
+        res.tool_cards[1].content
+    );
+    assert!(!repo.path().join("lib.rs.probe").exists());
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.explore_one_round, 4);
+    // Delta 0: activation with scope; Delta 1: read with scope reminder; Delta 2: EROFS redirect;
+    // Delta 3: immediate no-op shell nudge after EROFS.
+    assert!(st.explore_one_deltas[0].1.contains("ACTIVE TRANSACTION SCOPE: Inspect lib.rs only"));
+    assert!(st.explore_one_deltas[1].1.contains("`read`, `shell`, `finish`"));
+    assert!(st.explore_one_deltas[1].1.contains("Inspect lib.rs only"));
+    assert!(
+        st.explore_one_deltas[2].0
+            && st.explore_one_deltas[2]
+                .1
+                .contains("[READ-ONLY TRANSACTION — WRITE BLOCKED]"),
+        "expected EROFS redirect, got: {:?}",
+        st.explore_one_deltas[2]
+    );
+    assert!(
+        st.explore_one_deltas[3].0
+            && st.explore_one_deltas[3]
+                .1
+                .contains("No-op shell command blocked"),
+        "expected immediate no-op nudge after EROFS, got: {:?}",
+        st.explore_one_deltas[3]
+    );
+
+    assert_eq!(st.explore_two_round, 5);
+    // Delta 0 is activation; rounds 0, 1, 2 used Append (no delta); round 3 (2nd consecutive
+    // echo after ls reset) produced the no-op nudge delta!
+    assert_eq!(st.explore_two_deltas.len(), 2);
+    assert!(
+        st.explore_two_deltas[1].0
+            && st.explore_two_deltas[1]
+                .1
+                .contains("No-op shell command blocked"),
+        "expected no-op nudge on 2nd consecutive echo, got: {:?}",
+        st.explore_two_deltas[1]
+    );
+    assert!(
+        st.appended_texts
+            .iter()
+            .any(|t| t.contains("`read`, `shell`, `finish`") && t.contains("Check directory layout")),
+        "explore Append stream must include the read-only scope trailer: {:?}",
+        st.appended_texts
+    );
+
+    server_task.abort();
+}
+
+#[test]
+fn redundant_read_guard_counts_parallel_batch_once_and_resets_after_fresh_progress() {
+    let mut guard = WorkerProgressGuard::default();
+    let full = json!({"path": "src/lib.rs", "start_line": 1, "end_line": 100}).to_string();
+    assert!(matches!(
+        guard.check_read_before_exec(&full, false),
+        RepeatVerdict::Allow
+    ));
+    guard.record_read_success(&full, "src/lib.rs:1-100 (100 lines)", "L1: fn a() {}");
+
+    // Four overlapping reads inside a single parallel round must count as only 1 strike, never
+    // immediately terminating the worker before it sees a nudge.
+    let mut struck = false;
+    for (s, e) in [(1, 10), (20, 30), (40, 50), (60, 70)] {
+        let args = json!({"path": "src/lib.rs", "start_line": s, "end_line": e}).to_string();
+        match guard.check_read_before_exec(&args, struck) {
+            RepeatVerdict::Nudge(_) => struck = true,
+            other => panic!("expected Nudge for parallel batch overlap, got {other:?}"),
+        }
+    }
+    assert_eq!(guard.redundant_read_strikes, 1);
+
+    // Fresh progress on a subsequent round resets the consecutive strike counter.
+    guard.reset_redundant_read_strikes();
+    assert_eq!(guard.redundant_read_strikes, 0);
+
+    // Four consecutive rounds of redundant reads still terminate cleanly.
+    for round in 1..=4 {
+        let args = json!({"path": "src/lib.rs", "start_line": round, "end_line": round + 5})
+            .to_string();
+        let verdict = guard.check_read_before_exec(&args, false);
+        if round < 4 {
+            assert!(matches!(verdict, RepeatVerdict::Nudge(_)));
+        } else {
+            assert!(matches!(verdict, RepeatVerdict::Terminate(_)));
+        }
+    }
 }
