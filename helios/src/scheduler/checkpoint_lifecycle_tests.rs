@@ -1005,6 +1005,7 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
             max_new_tokens: 4,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -1159,6 +1160,7 @@ fn chained_deferred_prefill_tail_reservations_match_lifecycle_model() {
             max_new_tokens: 4,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })

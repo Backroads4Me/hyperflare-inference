@@ -5182,6 +5182,7 @@ mod omni_tests {
             max_new_tokens,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         }

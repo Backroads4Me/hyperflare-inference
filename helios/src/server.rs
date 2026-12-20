@@ -7,8 +7,10 @@
 //! Native HTTP admission, bounded generation streams and direct graph scheduling.
 
 mod config;
+pub(crate) mod continuations;
 mod dashboard;
 pub(crate) mod diffusion_runtime;
+pub mod grpc;
 mod http;
 mod images;
 mod inference;
@@ -392,6 +394,8 @@ struct HttpState {
     videos: Option<Arc<videos::VideoStore>>,
     voice_store: Option<Arc<audio::VoiceStore>>,
     responses: Arc<responses::ResponseStore>,
+    pub(crate) continuations: Arc<continuations::ContinuationStore>,
+    pub(crate) served_names: Vec<String>,
     thinking_token_budget: Option<u32>,
     context_hint: String,
     capacity_hint: String,
@@ -767,6 +771,7 @@ impl Server {
             }
         };
         let (shutdown_watch_tx, _) = watch::channel(false);
+        let continuations = Arc::new(continuations::ContinuationStore::default());
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
@@ -785,6 +790,8 @@ impl Server {
             videos: video_store,
             voice_store,
             responses: Arc::new(responses::ResponseStore::default()),
+            continuations,
+            served_names: config.served_names.clone(),
             thinking_token_budget: config.thinking_token_budget,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
@@ -1105,7 +1112,7 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         served_names,
         state.thinking_token_budget,
     ));
-    Router::new()
+    let authed = Router::new()
         .merge(models::router_with_catalog(model_catalog.clone()))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
@@ -1154,12 +1161,17 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
         .route("/v1/wake_up", post(wake_up_handler))
         .route("/v1/cache/reset", post(cache_reset_handler))
-        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .with_state(state.clone())
+        .merge(tonic::service::Routes::new(grpc::service(state.clone())).into_axum_router())
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
+    let public = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/worker", get(worker_telemetry))
+        .with_state(state);
+    authed
+        .merge(public)
         .layer(DefaultBodyLimit::max(max_body_bytes))
-        .with_state(state)
 }
 
 async fn health(State(state): State<Arc<HttpState>>) -> Response {
@@ -1929,6 +1941,15 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: 
                 .chain(anthropic)
                 .all(|v| constant_time_eq(v, key.as_bytes()));
         if !valid {
+            if request
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.starts_with("application/grpc"))
+            {
+                return tonic::Status::unauthenticated("missing or invalid API key")
+                    .into_http::<axum::body::Body>();
+            }
             return http::error(
                 protocol,
                 StatusCode::UNAUTHORIZED,

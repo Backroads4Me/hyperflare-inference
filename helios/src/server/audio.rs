@@ -1295,6 +1295,7 @@ async fn handle_speech(
         logprobs: false,
         logprob_token_ids: Vec::new(),
         prompt_logprobs: false,
+        prefill_only: false,
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
     };
@@ -1726,6 +1727,7 @@ mod tests {
             logprobs: false,
             logprob_token_ids: vec![],
             prompt_logprobs: false,
+            prefill_only: false,
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
         };
@@ -2738,6 +2740,8 @@ mod tests {
                 videos: None,
                 voice_store: Some(store),
                 responses: Arc::new(crate::server::responses::ResponseStore::default()),
+                continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+                served_names: served_names.clone(),
                 thinking_token_budget: None,
                 context_hint: String::new(),
                 capacity_hint: String::new(),

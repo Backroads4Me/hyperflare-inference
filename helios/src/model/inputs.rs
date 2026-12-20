@@ -65,7 +65,7 @@ pub fn pack_inputs(
         {
             return Err("model rows require unique physical slots".into());
         }
-        admissions[slot]
+        let admission = admissions[slot]
             .as_ref()
             .filter(|admission| admission.handle == lane.request)
             .ok_or("missing or stale native request admission")?;
@@ -86,8 +86,9 @@ pub fn pack_inputs(
             i32::try_from(lane.tokens).map_err(|_| "model row exceeds token capacity")?;
         frame.samples[row] = i32::from(
             !step.lane_kind(row).is_prefill()
-                || lane.start_position.checked_add(lane.tokens as u64)
-                    == Some(live.prompt_tokens as u64),
+                || (admission.max_new_tokens > 0
+                    && lane.start_position.checked_add(lane.tokens as u64)
+                        == Some(live.prompt_tokens as u64)),
         );
     }
     inputs.pack(&frame)

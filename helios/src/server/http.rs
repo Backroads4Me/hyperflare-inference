@@ -1741,6 +1741,7 @@ fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
             3u8.hash(&mut head);
             name.hash(&mut head);
         }
+        inference::ToolChoice::Allowed { .. } => 0u8.hash(&mut head),
     }
     request.tools.len().hash(&mut head);
     for tool in &request.tools {

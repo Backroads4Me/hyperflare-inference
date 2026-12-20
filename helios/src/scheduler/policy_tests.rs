@@ -382,6 +382,7 @@ fn add(s: &mut RequestScheduler, id: u32, prompt: usize, output: u32) -> Request
         max_new_tokens: output,
         grammar_constrained: false,
         prompt_logprobs: false,
+        prefill_only: false,
         growable_output: false,
         preserve_message_anchor: false,
     })
@@ -1460,6 +1461,7 @@ fn long_conversations_use_work_budget_and_cross_unselected_messages() {
             max_new_tokens: 2,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         }).unwrap());
@@ -2047,6 +2049,7 @@ fn prerequisite_cohort_accounts_for_ready_batch_mates() {
             max_new_tokens: 128,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -2679,6 +2682,7 @@ fn mixed_cancellation_keeps_other_rows_live_and_retires_pages_only_after_complet
             max_new_tokens: 128,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -3556,7 +3560,7 @@ fn terminal_snapshot_publishes_exact_partial_page_for_shared_cache_geometries() 
         s.commit(&plan, fence).unwrap();
         let spec = RequestSpec { prompt: vec![1; page_tokens + 1], message_boundaries: vec![],
             conditioning: vec![], max_new_tokens: 1, grammar_constrained: false,
-            prompt_logprobs: false, growable_output: false, preserve_message_anchor: false };
+            prompt_logprobs: false, prefill_only: false, growable_output: false, preserve_message_anchor: false };
         assert_eq!(s.plan_admission(&spec).unwrap().resident_tokens(), 0);
         assert_eq!(s.stats().snapshot_publications, publications);
         complete_timed(&mut s, &plan, fence, 0, true, gpu_time(MS / 10));
@@ -3652,6 +3656,7 @@ fn feedback_prefill_tails_progress_before_existing_generations_finish() {
                         max_new_tokens: 256,
                         grammar_constrained: false,
                         prompt_logprobs: false,
+                        prefill_only: false,
                         growable_output: true,
                         preserve_message_anchor: false,
                     })
@@ -3963,6 +3968,7 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
             max_new_tokens: 1,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -5286,6 +5292,7 @@ fn terminal_prefill_runs_at_checkpoint_boundary_cut() {
             max_new_tokens: 4,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -5456,6 +5463,7 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
             max_new_tokens: 4,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -5604,6 +5612,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
             max_new_tokens: 1,
             grammar_constrained: false,
             prompt_logprobs: true,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -5875,6 +5884,7 @@ fn normalizer_spec(token: u32, prompt: usize, boundaries: &[usize], output: u32)
         max_new_tokens: output,
         grammar_constrained: false,
         prompt_logprobs: false,
+        prefill_only: false,
         growable_output: true,
         preserve_message_anchor: !boundaries.is_empty(),
     }
@@ -6024,6 +6034,7 @@ fn mixed_chunk_normalizer(
             max_new_tokens: 16,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: true,
         })
@@ -6133,6 +6144,7 @@ fn mixed_normalizer_and_offers(
             max_new_tokens: 16,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: true,
         })
@@ -7052,6 +7064,7 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
             max_new_tokens: 1,
             grammar_constrained: false,
             prompt_logprobs: true,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -7080,6 +7093,7 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
             max_new_tokens: 4,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -7172,6 +7186,7 @@ fn run_turn_to_completion(
             max_new_tokens,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -8208,6 +8223,7 @@ fn first_output_wait_pricing_is_inert_for_throughput_zero_decoders_and_score_onl
             max_new_tokens: 0,
             grammar_constrained: false,
             prompt_logprobs: true,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -8286,6 +8302,7 @@ fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service
             max_new_tokens: 64,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -8332,6 +8349,7 @@ fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service
             max_new_tokens: 64,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -8515,6 +8533,7 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
             max_new_tokens: 64,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -8548,6 +8567,7 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
             max_new_tokens: 64,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -8623,6 +8643,7 @@ fn terminal_prefill_clearing_deferred_state_at_interior_anchor_preserves_wait() 
             max_new_tokens: 16,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -10100,6 +10121,7 @@ fn first_output_wait_preserved_across_age_priced_non_terminal_prefill_chunks() {
             max_new_tokens: 64,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -10216,6 +10238,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             max_new_tokens: 64,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -10321,6 +10344,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             max_new_tokens: 64,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -10371,6 +10395,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             max_new_tokens: 64,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -11163,6 +11188,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: true,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -13152,6 +13178,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
             max_new_tokens: 16,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: true,
         })
@@ -13181,6 +13208,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
             max_new_tokens: 1,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: true,
         })
@@ -13626,6 +13654,7 @@ fn open_reasoning_anchor_split_avoids_redundant_endpoint_and_tail_starvation() {
                 max_new_tokens: 256,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: true,
             })
@@ -13735,6 +13764,7 @@ fn open_reasoning_anchor_split_avoids_redundant_endpoint_and_tail_starvation() {
             max_new_tokens: 64,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: true,
         })
@@ -13777,6 +13807,7 @@ fn coalescing_indivisible_tail_receives_full_surplus_without_inflating_multi_chu
             max_new_tokens: 256,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: true,
         })

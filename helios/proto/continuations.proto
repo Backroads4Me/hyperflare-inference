@@ -1,0 +1,282 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package flare.continuations.v1;
+
+// Native HTTP/2 turn-boundary continuation service.
+// Reuses Helios's prompt encoders, strict-grammar compiler, and prefix-cache anchors
+// without exposing domain-specific client concepts.
+service ContinuationService {
+  // Negotiate loaded core limits, grammar capabilities, and logprob support.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (CapabilitiesResponse);
+
+  // Create, inspect, or delete an in-memory turn-boundary continuation handle.
+  rpc CreateContinuation(CreateContinuationRequest) returns (ContinuationInfo);
+  rpc GetContinuation(GetContinuationRequest) returns (ContinuationInfo);
+  rpc DeleteContinuation(DeleteContinuationRequest) returns (DeleteContinuationResponse);
+
+  // Zero-decode background prefill (max_new_tokens = 0, zero age price) publishing an Anchor
+  // checkpoint. Clients stream incremental text chunks (such as subprocess output) while work
+  // runs so post-tool prefill overlaps with client execution.
+  rpc Append(stream AppendRequest) returns (AppendResponse);
+
+  // Bidirectional single-branch turn stream supporting strict tools, structured answer
+  // constraints, and CancelTurn.
+  rpc Session(stream SessionClientEvent) returns (stream SessionServerEvent);
+}
+
+message GetCapabilitiesRequest {}
+
+message CoreParameterSpec {
+  string name = 1;
+  float default_value = 2;
+  float min_value = 3;
+  float max_value = 4;
+}
+
+message CapabilitiesResponse {
+  string model_id = 1;
+  repeated string served_names = 2;
+  uint32 max_model_len = 3;
+  uint32 vocab_size = 4;
+  uint32 max_concurrency = 5;
+  bool strict_tools = 6;
+  bool speculative_grammar_delivery = 7;
+  string tool_parser_kind = 8;
+  bool allow_logprobs = 9;
+  repeated CoreParameterSpec core_parameters = 10;
+  uint32 default_max_tokens = 11;
+  uint32 prefill_chunk_size = 12;
+  bool is_sleeping = 13;
+  uint32 sleep_level = 14;
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_SYSTEM = 1;
+  ROLE_DEVELOPER = 2;
+  ROLE_USER = 3;
+  ROLE_ASSISTANT = 4;
+  ROLE_TOOL = 5;
+}
+
+message ToolCallPart {
+  string id = 1;
+  string name = 2;
+  string arguments_json = 3;
+}
+
+message ToolResultPart {
+  string id = 1;
+  string name = 2;
+  string content = 3;
+  bool is_error = 4;
+}
+
+message MessagePart {
+  oneof part {
+    string text = 1;
+    string reasoning = 2;
+    ToolCallPart tool_call = 3;
+    ToolResultPart tool_result = 4;
+  }
+}
+
+message ConversationMessage {
+  Role role = 1;
+  repeated MessagePart parts = 2;
+  string phase = 3;
+}
+
+message ToolDefinition {
+  string name = 1;
+  string description = 2;
+  // JSON Schema rendered into the model prompt template and compiled when strict is true.
+  string parameters_json = 3;
+  bool strict = 4;
+}
+
+enum ToolChoiceMode {
+  TOOL_CHOICE_AUTO = 0;
+  TOOL_CHOICE_NONE = 1;
+  TOOL_CHOICE_REQUIRED = 2;
+  TOOL_CHOICE_NAMED = 3;
+  // Restrict callable tools to `allowed_tools` via grammar/output validation without modifying
+  // the rendered prompt prefix (`options["tools"]` and message 0 stay invariant).
+  TOOL_CHOICE_ALLOWED = 4;
+}
+
+message ToolChoice {
+  ToolChoiceMode mode = 1;
+  string named_tool = 2;
+  // Subset (possibly empty) of the continuation's declared tools permitted on this turn when
+  // `mode == TOOL_CHOICE_ALLOWED`.
+  repeated string allowed_tools = 3;
+  // When `mode == TOOL_CHOICE_ALLOWED`, require at least one tool call from `allowed_tools`.
+  bool require_tool_call = 4;
+}
+
+message AnswerConstraint {
+  oneof constraint {
+    bool json_object = 1;
+    string json_schema = 2;
+    string lark = 3;
+  }
+}
+
+message SamplingConfig {
+  optional uint64 seed = 1;
+  optional double temperature = 2;
+  optional double top_p = 3;
+  optional double min_p = 4;
+  optional int64 top_k = 5;
+  optional double repetition_penalty = 6;
+  optional double presence_penalty = 7;
+  optional double frequency_penalty = 8;
+}
+
+message ContinuationInfo {
+  string continuation_id = 1;
+  string parent_continuation_id = 2;
+  uint64 consumed_tokens = 3;
+  uint32 message_count = 4;
+  uint64 created_unix_ms = 5;
+  string model_id = 6;
+}
+
+message CreateContinuationRequest {
+  repeated ConversationMessage messages = 1;
+  repeated ToolDefinition tools = 2;
+  map<string, float> core_parameters = 3;
+  string cache_salt = 4;
+  // When true, prefill and publish an Anchor checkpoint immediately.
+  bool prefill = 5;
+}
+
+message GetContinuationRequest {
+  string continuation_id = 1;
+}
+
+message DeleteContinuationRequest {
+  string continuation_id = 1;
+}
+
+message DeleteContinuationResponse {
+  bool deleted = 1;
+}
+
+message AppendHeader {
+  string parent_continuation_id = 1;
+  Role role = 2;
+  string tool_call_id = 3;
+  string tool_name = 4;
+  bool is_error = 5;
+  repeated ToolDefinition tools = 6;
+  map<string, float> core_parameters = 7;
+  string cache_salt = 8;
+}
+
+message AppendChunk {
+  string text = 1;
+  // When true, trigger an intermediate background prefill pass up to the bytes received so far.
+  bool flush_prefill = 2;
+}
+
+message AppendRequest {
+  oneof payload {
+    AppendHeader header = 1;
+    AppendChunk chunk = 2;
+  }
+}
+
+message AppendResponse {
+  ContinuationInfo continuation = 1;
+  uint64 prompt_tokens = 2;
+  uint64 reused_tokens = 3;
+  uint64 elapsed_ms = 4;
+}
+
+message SessionClientEvent {
+  oneof event {
+    StartTurn start = 1;
+    CancelTurn cancel = 2;
+  }
+}
+
+message StartTurn {
+  string parent_continuation_id = 1;
+  repeated ConversationMessage delta_messages = 2;
+  repeated ToolDefinition tools = 3;
+  optional ToolChoice tool_choice = 4;
+  bool parallel_tool_calls = 5;
+  optional AnswerConstraint answer_constraint = 6;
+  optional SamplingConfig sampling = 7;
+  map<string, float> core_parameters = 8;
+  string cache_salt = 9;
+  // Maps to Helios's continue_final_message option ("", "true", "content", "reasoning_content").
+  string continue_final_message = 10;
+  optional uint32 max_output_tokens = 11;
+  optional uint32 thinking_token_budget = 12;
+  // When true (requires `parent_continuation_id`), Helios verifies before admission that the
+  // rendered prompt starts with the parent continuation's exact token prefix and fails closed
+  // with `failed_precondition` if any token diverges.
+  bool require_exact_prefix = 13;
+}
+
+message CancelTurn {}
+
+message TurnStarted {
+  string turn_id = 1;
+  uint64 prompt_tokens = 2;
+  uint64 reused_tokens = 3;
+  bool speculative_grammar_active = 4;
+  // Exact leading token count matching the parent continuation's rendered + generated tokens.
+  uint64 parent_prefix_tokens = 5;
+}
+
+message TextDelta {
+  string text = 1;
+}
+
+message ReasoningDelta {
+  string text = 1;
+}
+
+message ToolCallDelta {
+  uint32 call_index = 1;
+  string id = 2;
+  string name = 3;
+  string arguments_delta = 4;
+  bool completed = 5;
+  string arguments_json = 6;
+}
+
+message TurnCompleted {
+  ContinuationInfo continuation = 1;
+  string finish_reason = 2;
+  uint64 prompt_tokens = 3;
+  uint64 reused_tokens = 4;
+  uint64 output_tokens = 5;
+  uint64 ttft_ms = 6;
+  uint64 elapsed_ms = 7;
+}
+
+message SessionError {
+  string code = 1;
+  string message = 2;
+}
+
+message SessionServerEvent {
+  uint64 sequence = 1;
+  oneof event {
+    TurnStarted started = 2;
+    TextDelta text_delta = 3;
+    ReasoningDelta reasoning_delta = 4;
+    ToolCallDelta tool_call_delta = 5;
+    TurnCompleted completed = 6;
+    SessionError error = 7;
+  }
+}

@@ -2352,6 +2352,8 @@ mod tests {
             videos: Some(store),
             voice_store: None,
             responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: served_names.clone(),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),

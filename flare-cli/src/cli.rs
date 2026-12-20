@@ -84,6 +84,13 @@ pub enum Command {
     /// Monitor live Parallax expert-movement and persistent-worker telemetry.
     #[command(alias = "worker")]
     Parallax(ParallaxArgs),
+    /// Run the interactive coding agent against a Flare server.
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Code {
+        /// Arguments forwarded directly to the `flare-code` executable.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARG")]
+        args: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -4070,5 +4077,54 @@ mod cache_cli_tests {
                 .windows(2)
                 .any(|w| w == ["--embedding-table-storage", "auto"])
         );
+    }
+
+    #[test]
+    fn code_subcommand_forwards_flags_and_help_without_colliding_with_agent() {
+        let parsed = Cli::try_parse_from([
+            "flare",
+            "code",
+            "exec",
+            "--json",
+            "--output-schema",
+            "schema.json",
+            "--help",
+            "fix the bug",
+        ])
+        .unwrap();
+        let Command::Code { args } = parsed.command else {
+            panic!("expected Code command");
+        };
+        let strings: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(
+            strings,
+            vec![
+                "exec",
+                "--json",
+                "--output-schema",
+                "schema.json",
+                "--help",
+                "fix the bug",
+            ]
+        );
+
+        let with_config = Cli::try_parse_from([
+            "flare",
+            "--config",
+            "/tmp/custom.toml",
+            "code",
+            "--url",
+            "http://127.0.0.1:8000",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_config.config,
+            Some(PathBuf::from("/tmp/custom.toml"))
+        );
+        let Command::Code { args } = with_config.command else {
+            panic!("expected Code command");
+        };
+        let strings: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(strings, vec!["--url", "http://127.0.0.1:8000"]);
     }
 }

@@ -22,7 +22,7 @@ runtime-core = ["dep:serde", "dep:serde_json", "dep:prost", "dep:prost-build", "
 frontend = ["dep:serde", "dep:tokenizers", "dep:serde_json", "dep:sha2", "dep:ryu", "dep:deepseek-recipe-core", "dep:deepseek-recipe-encoding"]
 images = ["frontend", "dep:png", "dep:turbojpeg", "dep:image-webp", "dep:gif"]
 grammar = ["frontend", "dep:llguidance"]
-server = ["dep:serde", "images", "grammar", "dep:axum", "dep:tokio", "dep:async-stream", "dep:base64", "dep:ratatui", "dep:crossterm", "dep:futures-util", "dep:flate2", "dep:zstd", "dep:brotli", "dep:httpdate", "dep:deepseek-recipe"]
+server = ["dep:serde", "images", "grammar", "dep:axum", "dep:tokio", "dep:async-stream", "dep:base64", "dep:ratatui", "dep:crossterm", "dep:futures-util", "dep:flate2", "dep:zstd", "dep:brotli", "dep:httpdate", "dep:deepseek-recipe", "dep:prost", "dep:tonic", "dep:tonic-prost", "dep:tonic-prost-build"]
 # RoCEnante's native Rust RDMA proxy for ranks on separate hosts; loads libibverbs.so.1 lazily at run time.
 roce = ["runtime-core"]
 # Lets the prefix cache pool's data channel use RDMA when its manager offers it (experimental);
@@ -57,7 +57,9 @@ png = { version = "0.18.1", optional = true }
 image-webp = { version = "0.2.4", optional = true }
 gif = { version = "0.14.2", default-features = false, features = ["std"], optional = true }
 turbojpeg = { version = "=1.5.1", default-features = false, features = ["cmake"], optional = true }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "multipart", "ws"], optional = true }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio", "multipart", "ws"], optional = true }
+tonic = { version = "0.14", default-features = false, features = ["router", "codegen"], optional = true }
+tonic-prost = { version = "0.14", optional = true }
 tokio = { version = "1.53.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "macros"], optional = true }
 async-stream = { version = "0.3.6", optional = true }
 base64 = { version = "0.22.1", optional = true }
@@ -71,12 +73,14 @@ flare-selene = { path = "../selene", features = ["test-support"] }
 minijinja = { version = "=2.24.0", features = ["loader", "preserve_order", "loop_controls"] }
 minijinja-contrib = { version = "=2.24.0", features = ["pycompat"] }
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect", "handshake"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "router", "codegen"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 flare-selene-manager = { path = "../selene-manager", features = ["test-support"] }
 
 [build-dependencies]
 prost-build = { version = "0.14", optional = true }
+tonic-prost-build = { version = "0.14", optional = true }
 
 [[bench]]
 name = "template"

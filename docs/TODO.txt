@@ -201,6 +201,15 @@
     `flare/src/controller.rs`); `flare run` already applies all three keys and
     desktop `Configuration` already parses and validates them.
 
+[ ] Decide whether flare-code bounds a trunk or forked worker loop that makes
+    progress without repeating itself: neither the trunk turn loop nor worker
+    fork loops have a round or time cap, so a turn ends only when the model
+    completes (or calls `finish`), the user cancels, LoopGuard exhausts
+    repetition recovery, context compaction runs, or a stream error closes it.
+    Close when an action-bounded progress guard (no round that changed the
+    workspace, produced a new pin, or advanced the conversation) is specified,
+    or the unbounded loops are accepted.
+
 [ ] Qualify multi-host `--rank` + `--prefix-cache-pool` with
     `--lossless-kv-compression cpu|gpu` (both pool-only and combined with local
     `--prefix-cache-disk`) on live multi-host GPUs; in-process CPU tests cover

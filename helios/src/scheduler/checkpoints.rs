@@ -813,6 +813,9 @@ impl<'a> IntervalPrefillPricer<'a> {
 
 impl LiveRequest {
     pub(super) fn checkpoint_anchor(&self) -> usize {
+        if self.prefill_only {
+            return self.prompt_tokens;
+        }
         self.message_boundaries
             .iter()
             .rev()

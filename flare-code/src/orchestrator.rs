@@ -1,0 +1,373 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+//! Structured orchestration helpers for `explore`, `modify`, and `race` forked workers,
+//! disk-hydrated `pins`, unified diff formatting, and `85%` context compaction.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use crate::grammar::{
+    build_compaction_answer_constraint, build_compaction_schema, build_worker_return_constraint,
+    build_worker_return_schema,
+};
+use crate::{
+    tools::{CodePin, HydratedPin},
+    workspace::{MergeConflict, WorkspaceDiff},
+};
+
+/// Default parallel attempts for `race(task)` when `attempts` is omitted. This is a default,
+/// not a ceiling: an explicit `attempts` argument is honored up to the loaded core's
+/// `max_concurrency`.
+pub const DEFAULT_RACE_ATTEMPTS: u32 = 3;
+/// Default context occupancy ratio (`last_prompt_tokens / max_model_len`) triggering compaction.
+pub const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.85;
+/// Maximum mid-stream loop-guard restarts allowed in a single user turn.
+pub const MAX_LOOP_BREAKS_PER_TURN: usize = 2;
+/// Minimum clean reasoning character count required to keep reasoning across a loop-guard restart
+/// with `continue_final_message = "content"`.
+pub const MIN_KEPT_REASONING_CHARS: usize = 64;
+
+/// High-level semantic fork mode displayed in TUI cards and events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkKind {
+    Explore,
+    Modify,
+    Race,
+}
+
+impl ForkKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Explore => "Explore",
+            Self::Modify => "Modify",
+            Self::Race => "Race",
+        }
+    }
+}
+
+/// Structured JSON payload produced by every worker at completion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerReturn {
+    pub success: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub pins: Vec<CodePin>,
+}
+
+/// Complete outcome of executing one `explore(question)` call or `/probe <question>` command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreResult {
+    pub question: String,
+    pub success: bool,
+    pub summary: String,
+    pub pins: Vec<HydratedPin>,
+    pub dropped_pins: usize,
+    pub deleted_continuations: usize,
+    pub formatted: String,
+}
+
+/// Parses `{"question": "..."}` arguments for `explore`.
+pub fn parse_explore_args(arguments_json: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct ExploreArgs {
+        question: String,
+    }
+    let parsed: ExploreArgs = serde_json::from_str(arguments_json)
+        .map_err(|err| format!("invalid explore arguments: {err}"))?;
+    let trimmed = parsed.question.trim();
+    if trimmed.is_empty() {
+        return Err("explore question must not be empty".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Parses `{"task": "..."}` arguments for `modify`.
+pub fn parse_modify_args(arguments_json: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct ModifyArgs {
+        task: String,
+    }
+    let parsed: ModifyArgs = serde_json::from_str(arguments_json)
+        .map_err(|err| format!("invalid modify arguments: {err}"))?;
+    let trimmed = parsed.task.trim();
+    if trimmed.is_empty() {
+        return Err("modify task must not be empty".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Parses `{"task": "...", "attempts": <integer >= 1> | null}` arguments for `race`.
+pub fn parse_race_args(arguments_json: &str) -> Result<(String, Option<u32>), String> {
+    #[derive(Deserialize)]
+    struct RaceArgs {
+        task: String,
+        #[serde(default)]
+        attempts: Option<i64>,
+    }
+    let parsed: RaceArgs = serde_json::from_str(arguments_json)
+        .map_err(|err| format!("invalid race arguments: {err}"))?;
+    let trimmed = parsed.task.trim();
+    if trimmed.is_empty() {
+        return Err("race task must not be empty".into());
+    }
+    let attempts = match parsed.attempts {
+        None => None,
+        Some(n) if n < 1 => return Err("race attempts must be at least 1".into()),
+        Some(n) => Some(n as u32),
+    };
+    Ok((trimmed.to_owned(), attempts))
+}
+
+/// Parses a worker's final `{success, summary, pins}` JSON response.
+pub fn parse_worker_return_json(raw: &str) -> Option<WorkerReturn> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let json_slice = if trimmed.starts_with("```") {
+        trimmed
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim()
+    } else {
+        trimmed
+    };
+    let val: Value = serde_json::from_str(json_slice).ok()?;
+    let success = val.get("success")?.as_bool()?;
+    let summary = val.get("summary")?.as_str()?.trim().to_owned();
+    let pins = val
+        .get("pins")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let path = obj.get("path")?.as_str()?.trim().to_owned();
+                    let start_line = obj.get("start_line")?.as_u64()? as usize;
+                    let end_line = obj.get("end_line")?.as_u64()? as usize;
+                    let note = obj
+                        .get("note")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if path.is_empty() {
+                        return None;
+                    }
+                    Some(CodePin {
+                        path,
+                        start_line,
+                        end_line,
+                        note,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(WorkerReturn {
+        success,
+        summary,
+        pins,
+    })
+}
+
+/// Formats disk-verified [`HydratedPin`] entries into exact numbered `L<n>:` blocks.
+pub fn format_pins_block(pins: &[HydratedPin], dropped: usize) -> String {
+    if pins.is_empty() && dropped == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    if !pins.is_empty() {
+        out.push_str("\n\nPins (verbatim from disk):");
+        for pin in pins {
+            if pin.note.is_empty() {
+                out.push_str(&format!("\n--- {}:{}-{} ---\n", pin.path, pin.start_line, pin.end_line));
+            } else {
+                out.push_str(&format!(
+                    "\n--- {}:{}-{} ({}) ---\n",
+                    pin.path, pin.start_line, pin.end_line, pin.note
+                ));
+            }
+            out.push_str(&pin.snippet);
+        }
+    }
+    if dropped > 0 {
+        out.push_str(&format!(
+            "\n[dropped {dropped} invalid/out-of-repo pin reference(s)]"
+        ));
+    }
+    out
+}
+
+/// Formats one `explore` worker outcome returned to the main trunk.
+pub fn format_explore_output(
+    success: bool,
+    summary: &str,
+    pins: &[HydratedPin],
+    dropped_pins: usize,
+) -> String {
+    let mut out = format!(
+        "success: {success}\nSummary: {}",
+        summary.trim()
+    );
+    out.push_str(&format_pins_block(pins, dropped_pins));
+    out
+}
+
+/// Formats a unified diff block that always inlines the full `diff.combined_diff`.
+pub fn format_diff_section(diff: &WorkspaceDiff) -> String {
+    if diff.is_empty() {
+        return "\n\nDiff: (no repository changes)".to_owned();
+    }
+    let file_list: Vec<String> = diff
+        .files
+        .iter()
+        .map(|f| format!("{} (+{} -{})", f.rel_path, f.added_lines, f.removed_lines))
+        .collect();
+    let header = format!(
+        "\n\nChanged files ({}, +{} -{}): {}",
+        diff.files.len(),
+        diff.total_added,
+        diff.total_removed,
+        file_list.join(", ")
+    );
+    format!("{header}\n```diff\n{}```", diff.combined_diff)
+}
+
+/// Formats merge conflicts and auto-pinned conflict regions returned to the main trunk.
+pub fn format_conflicts_section(
+    conflicts: &[MergeConflict],
+    conflict_pins: &[HydratedPin],
+) -> String {
+    if conflicts.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n\nConflicts (standard conflict markers written to disk):");
+    for conflict in conflicts {
+        let spans: Vec<String> = conflict
+            .conflict_spans
+            .iter()
+            .map(|s| format!("L{}-L{}", s.start_line, s.end_line))
+            .collect();
+        if spans.is_empty() {
+            out.push_str(&format!("\n- {}: {}", conflict.rel_path, conflict.reason));
+        } else {
+            out.push_str(&format!(
+                "\n- {} ({}): {}",
+                conflict.rel_path,
+                spans.join(", "),
+                conflict.reason
+            ));
+        }
+    }
+    if !conflict_pins.is_empty() {
+        out.push_str(&format_pins_block(conflict_pins, 0));
+    }
+    out
+}
+
+/// One touched-file entry emitted by `85%` context anchor compaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionTouchedFile {
+    pub path: String,
+    pub note: String,
+}
+
+/// Structured handoff payload produced by schema-constrained context compaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionSummary {
+    pub goal: String,
+    pub completed_edits: Vec<String>,
+    pub open_issues: Vec<String>,
+    pub touched_files: Vec<CompactionTouchedFile>,
+}
+
+/// Parses a structured compaction JSON answer, filters `touched_files` against verified repo paths,
+/// and formats a concise handoff prompt for the fresh anchored continuation.
+pub fn format_compaction_handoff(raw: &str, touched_files: &BTreeSet<String>) -> String {
+    if let Ok(mut parsed) = serde_json::from_str::<CompactionSummary>(raw.trim()) {
+        parsed
+            .touched_files
+            .retain(|item| touched_files.contains(&item.path));
+        let mut out = String::from("Compacted session context:\n");
+        out.push_str(&format!("Goal: {}\n", parsed.goal.trim()));
+        if !parsed.completed_edits.is_empty() {
+            out.push_str("Completed edits:\n");
+            for item in &parsed.completed_edits {
+                out.push_str(&format!("- {}\n", item.trim()));
+            }
+        }
+        if !parsed.open_issues.is_empty() {
+            out.push_str("Open issues:\n");
+            for item in &parsed.open_issues {
+                out.push_str(&format!("- {}\n", item.trim()));
+            }
+        }
+        if !parsed.touched_files.is_empty() {
+            out.push_str("Touched files:\n");
+            for tf in &parsed.touched_files {
+                out.push_str(&format!("- {}: {}\n", tf.path, tf.note.trim()));
+            }
+        }
+        out
+    } else {
+        format!("Compacted session context:\n{}", raw.trim())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_explore_modify_race_and_worker_return_json() {
+        assert_eq!(
+            parse_explore_args(r#"{"question":"Where is auth?"}"#).unwrap(),
+            "Where is auth?"
+        );
+        assert_eq!(
+            parse_modify_args(r#"{"task":"Fix parser"}"#).unwrap(),
+            "Fix parser"
+        );
+        assert_eq!(
+            parse_race_args(r#"{"task":"Fix race","attempts":null}"#).unwrap(),
+            ("Fix race".to_owned(), None)
+        );
+        assert_eq!(
+            parse_race_args(r#"{"task":"Fix race","attempts":9}"#).unwrap(),
+            ("Fix race".to_owned(), Some(9))
+        );
+        assert_eq!(
+            parse_race_args(r#"{"task":"Fix race","attempts":1}"#).unwrap(),
+            ("Fix race".to_owned(), Some(1))
+        );
+        assert!(parse_race_args(r#"{"task":"Fix race","attempts":0}"#).is_err());
+
+        let ret = parse_worker_return_json(
+            r#"{"success":true,"summary":"Found auth.","pins":[{"path":"src/auth.rs","start_line":10,"end_line":20,"note":"bearer check"}]}"#,
+        )
+        .unwrap();
+        assert!(ret.success);
+        assert_eq!(ret.summary, "Found auth.");
+        assert_eq!(ret.pins.len(), 1);
+        assert_eq!(ret.pins[0].path, "src/auth.rs");
+    }
+
+    #[test]
+    fn compaction_handoff_filters_ungrounded_touched_files() {
+        let mut allowed = BTreeSet::new();
+        allowed.insert("src/lib.rs".into());
+        let raw = r#"{"goal":"fix","completed_edits":["e1"],"open_issues":[],"touched_files":[{"path":"src/lib.rs","note":"ok"},{"path":"fake.rs","note":"hallucinated"}]}"#;
+        let handoff = format_compaction_handoff(raw, &allowed);
+        assert!(handoff.contains("src/lib.rs: ok"));
+        assert!(!handoff.contains("fake.rs"));
+    }
+}

@@ -330,7 +330,7 @@ impl RequestScheduler {
         };
         if policy::terminal_cleanup(request) {
             for &batch in self.costs.batches(GraphKind::Snapshot) {
-                consider(GraphKind::Snapshot, batch, 1, 0.0, true);
+                consider(GraphKind::Snapshot, batch, 1, 0.0, !request.prefill_only);
             }
         } else if prefill {
             let start = request.consumed_tokens as usize;

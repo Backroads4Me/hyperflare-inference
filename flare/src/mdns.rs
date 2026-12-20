@@ -29,13 +29,14 @@ pub const AGENT_SERVICE_TYPE: &str = "_flare-agent._tcp.local.";
 const MAX_TXT_ENTRY_BYTES: usize = 255;
 /// Value of the TXT key `txtvers`, which versions the TXT key set.
 const TXT_VERSION: &str = "1";
-/// The profile's tokens for text-generation routes under `/v1`.
-const TEXT_PROTOCOLS: [&str; 5] = [
+/// The profile's tokens for text-generation routes under `/v1` and gRPC continuations.
+const TEXT_PROTOCOLS: [&str; 6] = [
     "chat-completions",
     "responses",
     "messages",
     "completions",
     "count-tokens",
+    "continuations-grpc",
 ];
 /// The profile's token for the image-generation route under `/v1`.
 const IMAGE_PROTOCOL: &str = "images-generations";
@@ -746,7 +747,8 @@ mod tests {
                 ("auth", "1".to_owned()),
                 (
                     "protocols",
-                    "chat-completions,responses,messages,completions,count-tokens".to_owned()
+                    "chat-completions,responses,messages,completions,count-tokens,continuations-grpc"
+                        .to_owned(),
                 ),
                 ("product", "flare".to_owned()),
                 ("id", "00abcdef01234567".to_owned()),
@@ -779,7 +781,7 @@ mod tests {
         };
         assert_eq!(
             protocols_for_capabilities(&caps(vec![Modality::Text])).as_deref(),
-            Some("chat-completions,responses,messages,completions,count-tokens")
+            Some("chat-completions,responses,messages,completions,count-tokens,continuations-grpc")
         );
         assert_eq!(
             protocols_for_capabilities(&caps(vec![Modality::Image])).as_deref(),
@@ -787,7 +789,9 @@ mod tests {
         );
         assert_eq!(
             protocols_for_capabilities(&caps(vec![Modality::Text, Modality::Image])).as_deref(),
-            Some("chat-completions,responses,messages,completions,count-tokens,images-generations")
+            Some(
+                "chat-completions,responses,messages,completions,count-tokens,continuations-grpc,images-generations"
+            )
         );
         assert_eq!(
             protocols_for_capabilities(&caps(vec![Modality::Video])),

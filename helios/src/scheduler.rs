@@ -256,6 +256,9 @@ pub struct RequestSpec {
     pub max_new_tokens: u32,
     pub grammar_constrained: bool,
     pub prompt_logprobs: bool,
+    /// Prefill the prompt and publish a prompt-end `Anchor` checkpoint without
+    /// generating output tokens (`max_new_tokens == 0`, zero age price).
+    pub prefill_only: bool,
     /// Reserve pages for the prompt and one page of output, then grow them while the
     /// request decodes. When pages run out the scheduler may preempt such a request:
     /// it finishes through its terminal checkpoint and the runtime readmits its history.
@@ -346,6 +349,7 @@ pub struct LiveRequest {
     pub capture_prompt_endpoint: bool,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
+    pub(super) prefill_only: bool,
     execution_limit: u64,
     history: PrefixHistory,
     tokens: Vec<u32>,
@@ -473,7 +477,11 @@ impl LiveRequest {
         } else if self.audio_encode_pending {
             RequestPhase::AudioEncode
         } else if self.consumed_tokens == self.prompt_tokens as u64 {
-            RequestPhase::Resume
+            if self.prefill_only {
+                RequestPhase::Finishing
+            } else {
+                RequestPhase::Resume
+            }
         } else {
             RequestPhase::Prefill
         }
@@ -1366,6 +1374,9 @@ impl RequestScheduler {
 
     pub(super) fn has_active_age_priced_stream(&self) -> bool {
         self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
+            if r.prefill_only {
+                return false;
+            }
             if policy::terminal_cleanup(r) {
                 self.policy.terminal_age_price > 0.0
             } else {
@@ -3019,7 +3030,8 @@ impl RequestScheduler {
             || spec.message_boundaries.first() == Some(&0)
             || spec.message_boundaries.last().is_some_and(|n| *n > spec.prompt.len())
             || spec.message_boundaries.windows(2).any(|pair| pair[0] >= pair[1])
-            || (spec.max_new_tokens == 0 && !spec.prompt_logprobs)
+            || (spec.max_new_tokens == 0 && !spec.prompt_logprobs && !spec.prefill_only)
+            || (spec.prefill_only && (spec.max_new_tokens != 0 || spec.prompt_logprobs))
             || spec
                 .prompt
                 .len()
@@ -3300,6 +3312,7 @@ impl RequestScheduler {
             defer_uneconomical_anchor: false,
             capture_prompt_endpoint: false,
             prompt_logprobs: spec.prompt_logprobs,
+            prefill_only: spec.prefill_only,
             execution_limit: execution_limit as u64,
             error_code: None,
             history,
@@ -3363,6 +3376,9 @@ impl RequestScheduler {
             && let Some(id) = lookup.checkpoint
         {
             self.record_publication(id);
+            if spec.prefill_only && lookup.consumed_tokens == self.request(handle)?.prompt_tokens as u64 {
+                self.promote_request_anchor(handle)?;
+            }
         }
         if prefix.is_some() || inbound.is_some() {
             self.bump_prefix_topology();
@@ -5670,6 +5686,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -5713,6 +5730,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -5748,6 +5766,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -5780,6 +5799,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -5814,6 +5834,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -5891,6 +5912,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -5903,6 +5925,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -6149,6 +6172,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -6190,6 +6214,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -6222,6 +6247,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })
@@ -6315,6 +6341,7 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
             })

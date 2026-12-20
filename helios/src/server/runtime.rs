@@ -54,6 +54,9 @@ pub struct Prompt {
     pub logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
+    /// Prefill the prompt and publish a prompt-end `Anchor` checkpoint without
+    /// generating output tokens (`max_new_tokens == 0`, zero age price).
+    pub prefill_only: bool,
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction`.
     pub preserve_message_anchor: bool,
@@ -907,6 +910,7 @@ impl Incoming {
             max_new_tokens: self.prompt.max_new_tokens,
             grammar_constrained: self.one_shot_mask.is_some() || self.prompt.grammar.is_some(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
+            prefill_only: self.prompt.prefill_only,
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
         }
@@ -1539,6 +1543,7 @@ pub struct ModelRuntime {
     finished: Arc<(Mutex<bool>, Condvar)>,
     metrics: Arc<super::metrics::Metrics>,
     input_store: Option<flare_selene::input::InputStore>,
+    has_grammar_delivery: bool,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
     sleep_transitioning: Arc<AtomicBool>,
@@ -1919,6 +1924,10 @@ impl ModelRuntime {
         } else {
             None
         };
+        let has_grammar_delivery = manifest.grammar_delivery.is_some()
+            && manifest.graphs.iter().any(|g| {
+                matches!(g.kind, GraphKind::Decode | GraphKind::Speculative) && g.grammar_delivery
+            });
         let worker_diffusion_catalog = diffusion_catalog.clone();
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,
@@ -2237,6 +2246,7 @@ impl ModelRuntime {
                 diffusion_catalog,
                 event_capacity,
                 input_store,
+                has_grammar_delivery,
                 capacity,
                 thread: Mutex::new(Some(thread)),
                 shutdown: Mutex::new(None),
@@ -2341,6 +2351,10 @@ impl ModelRuntime {
 
     pub(super) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         self.input_store.as_ref()
+    }
+
+    pub fn has_grammar_delivery(&self) -> bool {
+        self.has_grammar_delivery
     }
 
     pub(super) fn sleep_or_transitioning(&self) -> bool {
@@ -2494,6 +2508,23 @@ impl ModelRuntime {
     }
     pub fn generate(&self, prompt: Prompt) -> Result<Generation> {
         self.enqueue(prompt, None)
+    }
+
+    /// Prefill `prompt` without decoding tokens (`max_new_tokens = 0`, `prefill_only = true`,
+    /// `preserve_message_anchor = true`) so Helios publishes a prompt-end `Anchor` checkpoint.
+    pub fn prefill_anchor(&self, mut prompt: Prompt) -> Result<Generation> {
+        prompt.max_new_tokens = 0;
+        prompt.prefill_only = true;
+        prompt.preserve_message_anchor = true;
+        prompt.reasoning_cut = None;
+        prompt.grammar = None;
+        prompt.tml_guard = None;
+        prompt.stop_sequences.clear();
+        prompt.stop_strings.clear();
+        prompt.logprobs = false;
+        prompt.logprob_token_ids.clear();
+        prompt.prompt_logprobs = false;
+        self.generate(prompt)
     }
 
     #[cfg(test)]
@@ -3545,6 +3576,38 @@ impl<'a> Worker<'a> {
         // Drain any in-flight Selene host prefix-cache copy-outs, restores, and exports while
         // refusing new export pins so GPU KV cache can be evicted completely without UAF.
         if self.store.is_some() {
+            // Flush pending scheduler publications, deferred stores/copyouts, and in-flight
+            // outbound transfers before entering sleep drain so recently published durable
+            // continuations persist to Selene disk prior to VMM physical unmapping.
+            let flush_deadline = started + timeout.mul_f64(0.75);
+            loop {
+                let progress = self.service_store()?;
+                let stats = self.store.as_ref().unwrap().stats();
+                let has_pending = self.scheduler.has_pending_publications()
+                    || !self.deferred_stores.is_empty()
+                    || !self.deferred_copyouts.is_empty()
+                    || stats.outbound_in_flight > 0;
+                if !has_pending {
+                    break;
+                }
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "native model runtime is stopping",
+                    ));
+                }
+                if std::time::Instant::now() >= flush_deadline {
+                    break;
+                }
+                if !progress
+                    && stats.outbound_in_flight == 0
+                    && !self.scheduler.has_pending_publications()
+                    && !stats.disk_write_backoff
+                {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
             self.draining_for_sleep = true;
             // Discard pending/deferred outbound publications before draining so in-flight
             // completions never trigger new outbound store submissions during sleep drain.
@@ -6013,7 +6076,12 @@ impl<'a> Worker<'a> {
                             && request
                                 .last_token
                                 .is_some_and(|token| self.config.eos_token_ids.contains(&token));
-                        let reason = if user_stop || eos { "stop" } else { "length" };
+                        let prefill_only = request.incoming.prompt.prefill_only;
+                        let reason = if prefill_only || user_stop || eos {
+                            "stop"
+                        } else {
+                            "length"
+                        };
                         for token in request.stops.finish() {
                             request
                                 .incoming
@@ -7881,6 +7949,7 @@ mod tests {
                 grammar: crate::model::AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
+                prefill_only: false,
             })
         });
         let lane = |slot: usize| ScheduledLane {
@@ -8042,6 +8111,7 @@ mod tests {
             max_new_tokens: 20,
             grammar_constrained,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         };
@@ -8128,6 +8198,7 @@ mod tests {
                 logprobs: false,
                 logprob_token_ids: vec![],
                 prompt_logprobs: false,
+                prefill_only: false,
                 ignore_eos: false,
                 cache_salt: None,
                 grammar: None,
@@ -8329,6 +8400,7 @@ mod tests {
             max_new_tokens: 10,
             grammar_constrained,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         }
@@ -8472,6 +8544,7 @@ mod tests {
                 grammar: crate::model::AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
+                prefill_only: false,
             });
         }
         let mut stopped = Vec::new();
@@ -9093,6 +9166,7 @@ mod tests {
             max_new_tokens: 10,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         };

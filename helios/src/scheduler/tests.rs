@@ -722,6 +722,7 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         max_new_tokens: max_new,
         grammar_constrained: false,
         prompt_logprobs: false,
+        prefill_only: false,
         growable_output: false,
         preserve_message_anchor: false,
     }
@@ -2999,6 +3000,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             max_new_tokens: 8,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
         })
@@ -5949,4 +5951,135 @@ fn completed_migration_clears_pinned_eviction_pressure_for_later_migrations() {
     assert!(s.has_pinned_checkpoints());
     assert!(!s.has_pinned_eviction_pressure());
     s.abort_kv_migration_batch(batch, true).unwrap();
+}
+
+#[test]
+fn prefill_only_completes_with_zero_output_zero_age_price_and_publishes_anchor_for_full_reuse() {
+    let mut s = scheduler(4, 32, 4);
+    s.prefill_graphs(&[128, 256, 512]).unwrap();
+    s.enable_publications();
+
+    let prompt: Vec<u32> = (10..266).collect();
+    let prefill_spec = RequestSpec {
+        prompt: prompt.clone(),
+        message_boundaries: vec![128],
+        conditioning: Vec::new(),
+        max_new_tokens: 0,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        prefill_only: true,
+        growable_output: false,
+        preserve_message_anchor: true,
+    };
+
+    // Contradictory specs (prefill_only with max_new_tokens > 0 or prompt_logprobs) must fail.
+    let mut bad = prefill_spec.clone();
+    bad.max_new_tokens = 1;
+    assert!(s.admit(bad).is_err());
+    let mut bad = prefill_spec.clone();
+    bad.prompt_logprobs = true;
+    assert!(s.admit(bad).is_err());
+
+    let handle = s.admit(prefill_spec.clone()).unwrap();
+    assert!(!s.has_active_age_priced_stream());
+    let (values, age_price, _) = s.lane_values(0);
+    assert_eq!(age_price, 0.0);
+    assert_eq!(values[handle.slot as usize].age_price, 0.0);
+
+    // Step 1: Init (GPU sets status=2 for max_new_tokens == 0).
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    s.commit(&init, Fence(1)).unwrap();
+    s.complete(Fence(1), &records(handle, 1, 0, 0, -1, 2), Default::default())
+        .unwrap();
+    assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Prefill);
+    assert!(!s.has_active_age_priced_stream());
+
+    // Step 2: Prefill through prompt end with status=2 and 0 generated tokens.
+    let mut fence = 2u64;
+    while s.request(handle).unwrap().phase == RequestPhase::Prefill {
+        let plan = s.plan().unwrap();
+        assert!(plan.kind.is_prefill());
+        let lane = &plan.lanes[0];
+        let end = (lane.start_position + lane.tokens as u64) as i64;
+        s.commit(&plan, Fence(fence)).unwrap();
+        s.complete(
+            Fence(fence),
+            &records(handle, fence, end, 0, -1, 2),
+            Default::default(),
+        )
+        .unwrap();
+        fence += 1;
+    }
+
+    // Must transition to Snapshot to publish the prompt-end Anchor, still with age_price == 0.0.
+    assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Snapshot);
+    assert!(!s.has_active_age_priced_stream());
+    let (values, age_price, _) = s.lane_values(0);
+    assert_eq!(age_price, 0.0);
+    assert_eq!(values[handle.slot as usize].age_price, 0.0);
+
+    // Step 3: Snapshot completes and publishes prompt-end Anchor, transitioning to Finishing.
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    s.commit(&snap, Fence(fence)).unwrap();
+    s.complete(
+        Fence(fence),
+        &records(handle, fence, 256, 0, -1, 2),
+        Default::default(),
+    )
+    .unwrap();
+    fence += 1;
+
+    let live = s.request(handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Finishing);
+    assert_eq!(live.generated_tokens, 0);
+    assert_eq!(live.consumed_tokens, 256);
+    assert_eq!(live.reused_prompt_tokens(), 0);
+    s.finish(handle).unwrap();
+
+    assert_eq!(s.stats().checkpoint_anchor_captures, 1);
+    assert_eq!(s.stats().prompt_checkpoints, 1);
+    let pubs = s.take_publications();
+    assert!(
+        pubs.iter().any(|p| p.key.consumed_tokens == 256
+            && p.capture_role == flare_selene::CaptureRole::Anchor),
+        "expected prompt-end Anchor publication at 256 tokens, got {pubs:?}"
+    );
+
+    // Subsequent normal decode request with the exact same prompt reuses 100% of prompt tokens.
+    let decode_handle = s
+        .admit(RequestSpec {
+            prompt: prompt.clone(),
+            message_boundaries: vec![128],
+            conditioning: Vec::new(),
+            max_new_tokens: 8,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        })
+        .unwrap();
+    assert_eq!(s.request(decode_handle).unwrap().reused_prompt_tokens(), 256);
+    s.cancel(decode_handle).unwrap();
+
+    // A second prefill_only request hitting 100% of the cached prompt completes via Restore -> Finishing
+    // without ever entering Resume or generating a token.
+    let cached_handle = s.admit(prefill_spec).unwrap();
+    assert_eq!(s.request(cached_handle).unwrap().reused_prompt_tokens(), 256);
+    assert_eq!(s.request(cached_handle).unwrap().phase, RequestPhase::Restore);
+    let restore = s.plan().unwrap();
+    assert_eq!(restore.kind, GraphKind::Restore);
+    s.commit(&restore, Fence(fence)).unwrap();
+    s.complete(
+        Fence(fence),
+        &records(cached_handle, fence, 256, 0, -1, 2),
+        Default::default(),
+    )
+    .unwrap();
+    let live_cached = s.request(cached_handle).unwrap();
+    assert_eq!(live_cached.phase, RequestPhase::Finishing);
+    assert_eq!(live_cached.generated_tokens, 0);
+    s.finish(cached_handle).unwrap();
 }

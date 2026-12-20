@@ -53,6 +53,7 @@ fn prompt_prefill_gpu_and_native_costs() {
                         }, core_parameters: Default::default(), max_new_tokens: budget, reasoning_cut: None, stop_sequences: vec![], stop_strings: vec![],
                         grammar: None, tml_guard: None, ignore_eos: false, cache_salt: None, logprobs: false,
                         logprob_token_ids: vec![], prompt_logprobs: scored,
+                        prefill_only: false,
                         preserve_message_anchor: false,
                         defer_uneconomical_anchor: false,
                     };

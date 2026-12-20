@@ -82,6 +82,12 @@ pub enum ToolChoice {
     None,
     Required,
     Named(String),
+    /// Grammar- and validator-only subset of declared tools that leaves the rendered prompt
+    /// prefix invariant (`options["tools"]` and system instructions stay untouched).
+    Allowed {
+        tools: Vec<String>,
+        required: bool,
+    },
 }
 impl Tool {
     pub fn native_name(&self) -> String {
@@ -199,6 +205,18 @@ impl Request {
         if let ToolChoice::Named(name) = &self.tool_choice {
             if !names.contains(name) {
                 return Err(format!("selected tool {name:?} is not declared in tools").into());
+            }
+        }
+        if let ToolChoice::Allowed { tools, required } = &self.tool_choice {
+            if *required && tools.is_empty() {
+                return Err(
+                    "allowed tool choice with require_tool_call needs at least one tool".into(),
+                );
+            }
+            for name in tools {
+                if !names.contains(name) {
+                    return Err(format!("allowed tool {name:?} is not declared in tools").into());
+                }
             }
         }
         Ok(())

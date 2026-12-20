@@ -362,16 +362,37 @@ fn prepare_inference_inner(
         .tools
         .as_ref()
         .map(|t| (t.kind, t.wrapping_newlines as usize, t.tag_separator.clone()));
+    let allows_any_tools = match &request.tool_choice {
+        ToolChoice::None => false,
+        ToolChoice::Allowed { tools, .. } => !tools.is_empty(),
+        ToolChoice::Auto | ToolChoice::Required | ToolChoice::Named(_) => true,
+    };
     let selected_tool = |tool: &super::inference::Tool| match &request.tool_choice {
         ToolChoice::Named(name) => tool.native_name() == *name,
-        _ => true,
+        ToolChoice::Allowed { tools, .. } => {
+            let native = tool.native_name();
+            tools.iter().any(|allowed| allowed == &native)
+        }
+        ToolChoice::None => false,
+        ToolChoice::Auto | ToolChoice::Required => true,
     };
-    let has_active_strict_tool = request.tool_choice != ToolChoice::None
+    if let Some(out) = output.as_mut()
+        && let ToolChoice::Allowed { tools, .. } = &request.tool_choice
+    {
+        out.content.tools.retain(|entry| {
+            entry
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| tools.iter().any(|allowed| allowed == name))
+        });
+    }
+    let has_active_strict_tool = allows_any_tools
         && request
             .tools
             .iter()
             .any(|tool| tool.strict && selected_tool(tool));
-    let has_compilable_custom_grammar = request.tool_choice != ToolChoice::None
+    let has_compilable_custom_grammar = allows_any_tools
         && tool_syntax.as_ref().is_some_and(|(kind, _, _)| {
             request.tools.iter().any(|tool| {
                 selected_tool(tool)
@@ -430,7 +451,9 @@ fn prepare_inference_inner(
             allow_undeclared: request.tool_choice == ToolChoice::Auto,
             require_call: matches!(
                 request.tool_choice,
-                ToolChoice::Required | ToolChoice::Named(_)
+                ToolChoice::Required
+                    | ToolChoice::Named(_)
+                    | ToolChoice::Allowed { required: true, .. }
             ),
             single_call: !request.parallel_tool_calls,
         };
@@ -579,8 +602,7 @@ fn prepare_inference_inner(
                     .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::TmlJson)
             })
             .and_then(|out| {
-                let allow_tools =
-                    !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
+                let allow_tools = !request.tools.is_empty() && allows_any_tools;
                 let allow_thinking = crate::frontend::tml::thinking_enabled(frontend, &options);
                 let eos_ids: &[u32] = if ignore_eos { &[] } else { &config.eos_token_ids };
                 crate::output::tml::TmlFrameGuard::new(
@@ -659,6 +681,7 @@ fn prepare_inference_inner(
                 .as_ref()
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
+            prefill_only: false,
             preserve_message_anchor,
             defer_uneconomical_anchor: trailing_message_mutated,
         },
@@ -679,6 +702,7 @@ pub(super) fn template_inputs<'a>(
 ) -> Result<(Vec<Value>, Option<&'a super::inference::RawPrompt>, serde_json::Map<String, Value>)> {
     use super::inference::{Constraint, Input, ToolChoice};
     let opts = &request.options;
+    let preserve_prefix_choice = matches!(request.tool_choice, ToolChoice::Allowed { .. });
     // Encoders without their own tool-choice and response-format syntax receive
     // shared instruction messages.
     let shared_lowering = !frontend.prompt_encoder().renders_tool_choice();
@@ -686,7 +710,7 @@ pub(super) fn template_inputs<'a>(
         Input::Conversation(messages) => (
             super::inference::template_messages(
                 messages,
-                if shared_lowering {
+                if shared_lowering && !preserve_prefix_choice {
                     request.tool_choice.clone()
                 } else {
                     ToolChoice::Auto
@@ -701,22 +725,24 @@ pub(super) fn template_inputs<'a>(
     frontend.normalize_inline_system_messages(&mut normalized)?;
     let mut options = opts.template.clone();
     let mut system_schema = None;
-    match &opts.constraint {
-        Some(Constraint::Json(schema)) => {
-            if frontend.renders_json_schema() {
-                options.insert("json_schema".into(), schema.clone());
-            } else {
-                system_schema = Some(schema.clone());
+    if !preserve_prefix_choice {
+        match &opts.constraint {
+            Some(Constraint::Json(schema)) => {
+                if frontend.renders_json_schema() {
+                    options.insert("json_schema".into(), schema.clone());
+                } else {
+                    system_schema = Some(schema.clone());
+                }
             }
-        }
-        Some(Constraint::JsonObject) => {
-            if frontend.renders_json_object_format() || !shared_lowering {
-                options.insert("response_format".into(), "json_object".into());
-            } else {
-                system_schema = Some(serde_json::json!({"type":"object"}));
+            Some(Constraint::JsonObject) => {
+                if frontend.renders_json_object_format() || !shared_lowering {
+                    options.insert("response_format".into(), "json_object".into());
+                } else {
+                    system_schema = Some(serde_json::json!({"type":"object"}));
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
     if raw.is_none()
         && let Some(schema) = system_schema
@@ -729,7 +755,7 @@ pub(super) fn template_inputs<'a>(
         )?;
     }
     let tool_choice = match request.tool_choice {
-        ToolChoice::Auto => None,
+        ToolChoice::Auto | ToolChoice::Allowed { .. } => None,
         ToolChoice::None => Some("none"),
         ToolChoice::Required => Some("required"),
         ToolChoice::Named(_) => Some("auto"),

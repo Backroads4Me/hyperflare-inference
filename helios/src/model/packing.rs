@@ -1047,7 +1047,14 @@ impl Inputs {
                     SnapshotConsumedTokens => values.push(live.snapshot_consumed() as i64),
                     SamplingSeed => values.push(admission.sampling.seed as i64),
                     SamplingTopK => values.push(admission.sampling.top_k as i64),
-                    MaxNewTokens => values.push(admission.max_new_tokens as i64),
+                    MaxNewTokens => values.push(if admission.prefill_only {
+                        // Captured INIT kernels mark slots FINISHED when budget == 0, which
+                        // causes PREFILL kernels to skip the row. Keep device status RUNNING
+                        // while frame.samples[row] == 0 suppresses token sampling.
+                        1
+                    } else {
+                        admission.max_new_tokens as i64
+                    }),
                     EosTokenIds => values.extend(
                         frame
                             .config

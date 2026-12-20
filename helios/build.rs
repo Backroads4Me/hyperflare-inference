@@ -111,4 +111,13 @@ fn main() {
             .compile_protos(&["proto/core.proto"], &["proto"])
             .expect("compile payload core protobuf schema");
     }
+    #[cfg(feature = "server")]
+    {
+        println!("cargo:rerun-if-changed=proto/continuations.proto");
+        tonic_prost_build::configure()
+            .build_server(true)
+            .build_client(true)
+            .compile_protos(&["proto/continuations.proto"], &["proto"])
+            .expect("compile continuations gRPC protobuf schema");
+    }
 }

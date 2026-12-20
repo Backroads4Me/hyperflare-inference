@@ -684,6 +684,11 @@ impl Encoder {
                         return Err(format!("model emitted tool {name:?}, but tool_choice selects {selected:?}").into());
                     }
                 }
+                if let ToolChoice::Allowed { tools, .. } = &self.tool_choice
+                    && !tools.iter().any(|allowed| allowed == name)
+                {
+                    return Err(format!("model emitted tool {name:?}, which is outside allowed_tools").into());
+                }
                 if self.tool_choice != ToolChoice::Auto && self.tool(name).is_none() {
                     return Err(format!("model emitted undeclared tool {name}").into());
                 }
@@ -815,8 +820,12 @@ impl Encoder {
         if abandoned {
             self.incomplete_item = None;
         }
-        if matches!(self.tool_choice, ToolChoice::Required | ToolChoice::Named(_))
-            && !self.outputs[index].has_tools()
+        if matches!(
+            self.tool_choice,
+            ToolChoice::Required
+                | ToolChoice::Named(_)
+                | ToolChoice::Allowed { required: true, .. }
+        ) && !self.outputs[index].has_tools()
         {
             return Err("required tool choice was not satisfied: the model did not produce a completed tool call".into());
         }
@@ -1019,6 +1028,11 @@ impl Encoder {
                     ToolChoice::Named(name) => json!({
                         "type": if self.tool(name).is_some_and(|tool| tool.custom) { "custom" } else { "function" },
                         "name": name,
+                    }),
+                    ToolChoice::Allowed { tools, required } => json!({
+                        "type": "allowed_tools",
+                        "mode": if *required { "required" } else { "auto" },
+                        "tools": tools.iter().map(|name| json!({"type": "function", "name": name})).collect::<Vec<_>>(),
                     }),
                 };
                 let text_format = self
