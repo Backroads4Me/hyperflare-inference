@@ -11159,9 +11159,9 @@ mod tests {
             Arc::new(std::sync::Mutex::new(SplitTimingCopier {
                 layout,
                 inner: disk_base_copier,
-                wall_elapsed: Duration::from_millis(180),
+                wall_elapsed: Duration::from_millis(800),
                 active_elapsed: Duration::from_micros(10),
-                delay_inbound: Duration::from_millis(180),
+                delay_inbound: Duration::from_millis(800),
                 delayed: std::collections::VecDeque::new(),
             }));
         let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), mem_copier).unwrap();
@@ -11282,19 +11282,22 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         while store.disk.stats().fetched < 1 {
             assert!(Instant::now() < deadline, "timed out waiting for contended disk fetch");
+            let before_progress = store.disk.stats().progress;
             let mut disk_events = Vec::new();
             store.disk.poll(&mut disk_events).unwrap();
-            std::thread::sleep(Duration::from_millis(1));
+            if store.disk.stats().progress == before_progress && store.disk.stats().fetched < 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         let contended_disk_hit = store.disk.lookup(&h2, 0, u64::MAX).unwrap();
         let disk_wall_seconds =
             contended_disk_hit.bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
         assert!(
-            !crate::worth_restore(disk_wall_seconds, 0.100),
+            !crate::worth_restore(disk_wall_seconds, 0.500),
             "DiskStore::stats().inbound_rate lost wall-clock wait: wall_seconds={disk_wall_seconds}s"
         );
         assert!(
-            crate::worth_restore(contended_disk_hit.estimated_seconds, 0.100),
+            crate::worth_restore(contended_disk_hit.estimated_seconds, 0.500),
             "DiskStore::hit should price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
             contended_disk_hit.estimated_seconds,
             store.disk.stats().active_inbound_rate,
@@ -11318,11 +11321,11 @@ mod tests {
         );
         // Choose a prefill saving that wall-clock contended inbound_rate still rejects
         // while allowing uncontended active_inbound_rate on slower direct-I/O volumes.
-        cp3.prefill_saved_ns = 500_000_000;
+        cp3.prefill_saved_ns = 1_500_000_000;
         let cp3_raw_bytes = over_pages as u64 * PAGE_RECORD + ROW_RECORD;
         let cp3_wall_estimate = cp3_raw_bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
         assert!(
-            !crate::worth_restore(cp3_wall_estimate, 0.500),
+            !crate::worth_restore(cp3_wall_estimate, 1.500),
             "cp3 must remain unprofitable under contended wall-clock inbound_rate: estimated={cp3_wall_estimate}s (inbound_rate={})",
             store.disk.stats().inbound_rate
         );

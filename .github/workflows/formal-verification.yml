@@ -58,13 +58,14 @@ jobs:
   lifecycle:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    timeout-minutes: 45
-    runs-on: linux-amd64-cpu16
+    timeout-minutes: 60
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'linux-amd64-cpu16' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Set up NVIDIA proxy cache
+        if: github.event_name != 'pull_request'
         uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
         continue-on-error: true
       - uses: actions/setup-python@v5
@@ -106,13 +107,14 @@ jobs:
   kani:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    timeout-minutes: 45
-    runs-on: linux-amd64-cpu16
+    timeout-minutes: 90
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'linux-amd64-cpu16' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Set up NVIDIA proxy cache
+        if: github.event_name != 'pull_request'
         uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
         continue-on-error: true
       - name: Install Rust toolchain

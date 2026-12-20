@@ -56,29 +56,33 @@ jobs:
           fi
 
   native:
+    name: native (${{ matrix.target }}, ${{ matrix.helios_features }})
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: linux-amd64-cpu16
+            pr_os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             helios_features: runtime-core,server
           - os: linux-arm64-cpu16
+            pr_os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             helios_features: runtime-core,server,roce
           - os: windows-amd64-cpu16
+            pr_os: windows-2025
             target: x86_64-pc-windows-msvc
             helios_features: runtime-core,server
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ github.event_name == 'pull_request' && matrix.pr_os || matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Set up NVIDIA proxy cache
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && github.event_name != 'pull_request'
         uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
         continue-on-error: true
       - uses: actions/setup-python@v5
@@ -239,13 +243,14 @@ jobs:
   rdma:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    timeout-minutes: 45
-    runs-on: linux-amd64-cpu16
+    timeout-minutes: 60
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'linux-amd64-cpu16' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Set up NVIDIA proxy cache
+        if: github.event_name != 'pull_request'
         uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
         continue-on-error: true
       - name: Install Rust toolchain
