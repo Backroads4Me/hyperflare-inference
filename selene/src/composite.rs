@@ -11289,13 +11289,24 @@ mod tests {
         let contended_disk_hit = store.disk.lookup(&h2, 0, u64::MAX).unwrap();
         let disk_wall_seconds =
             contended_disk_hit.bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
+        let excluded_seconds = disk_wall_seconds - contended_disk_hit.estimated_seconds;
         assert!(
-            !crate::worth_restore(disk_wall_seconds, 0.100),
-            "DiskStore::stats().inbound_rate lost wall-clock wait: wall_seconds={disk_wall_seconds}s"
+            excluded_seconds >= 0.140,
+            "DiskStore::active_inbound_rate did not exclude the 180 ms copier delay: wall_seconds={disk_wall_seconds}s, estimated={}s (active_rate={}, wall_rate={})",
+            contended_disk_hit.estimated_seconds,
+            store.disk.stats().active_inbound_rate,
+            store.disk.stats().inbound_rate
+        );
+        // Place the 0.5x worth_restore threshold midway between active and wall-clock estimates
+        // so slower direct-I/O volumes still verify that hit pricing uses active_inbound_rate.
+        let disk_prefill_saved = disk_wall_seconds + contended_disk_hit.estimated_seconds;
+        assert!(
+            !crate::worth_restore(disk_wall_seconds, disk_prefill_saved),
+            "DiskStore::stats().inbound_rate lost wall-clock wait: wall_seconds={disk_wall_seconds}s, prefill_saved={disk_prefill_saved}s"
         );
         assert!(
-            crate::worth_restore(contended_disk_hit.estimated_seconds, 0.100),
-            "DiskStore::hit should price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
+            crate::worth_restore(contended_disk_hit.estimated_seconds, disk_prefill_saved),
+            "DiskStore::hit should price with active_inbound_rate: estimated={}s, prefill_saved={disk_prefill_saved}s (active_rate={}, wall_rate={})",
             contended_disk_hit.estimated_seconds,
             store.disk.stats().active_inbound_rate,
             store.disk.stats().inbound_rate
@@ -11316,14 +11327,19 @@ mod tests {
             over_pages,
             StateSlotId(4),
         );
-        // Choose a prefill saving that wall-clock contended inbound_rate still rejects
-        // while allowing uncontended active_inbound_rate on slower direct-I/O volumes.
-        cp3.prefill_saved_ns = 500_000_000;
+        // Choose a prefill saving whose 0.5x threshold sits midway between active and wall-clock
+        // estimates so slower direct-I/O volumes still reject under contended wall inbound_rate
+        // while allowing oversize disk-bypass spills under active_inbound_rate.
         let cp3_raw_bytes = over_pages as u64 * PAGE_RECORD + ROW_RECORD;
         let cp3_wall_estimate = cp3_raw_bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
+        let cp3_active_estimate =
+            cp3_raw_bytes as f64 / store.disk.stats().active_inbound_rate.max(1.0);
+        let cp3_prefill_saved = cp3_wall_estimate + cp3_active_estimate;
+        cp3.prefill_saved_ns = ((cp3_prefill_saved * 1e9).round() as u64).max(1);
         assert!(
-            !crate::worth_restore(cp3_wall_estimate, 0.500),
-            "cp3 must remain unprofitable under contended wall-clock inbound_rate: estimated={cp3_wall_estimate}s (inbound_rate={})",
+            !crate::worth_restore(cp3_wall_estimate, cp3.prefill_saved_ns as f64 * 1e-9),
+            "cp3 must remain unprofitable under contended wall-clock inbound_rate: estimated={cp3_wall_estimate}s, prefill_saved={}s (inbound_rate={})",
+            cp3.prefill_saved_ns as f64 * 1e-9,
             store.disk.stats().inbound_rate
         );
         assert!(

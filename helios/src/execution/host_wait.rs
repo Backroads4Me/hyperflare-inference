@@ -390,7 +390,7 @@ mod gpu_store_tests {
                                 .check(
                                     "cuStreamWriteValue64_v2",
                                     write64(
-                                        stream.raw_handle() as _,
+                                        stream.raw_handle(),
                                         target_device as u64,
                                         old_target.wrapping_add(1),
                                         0,
