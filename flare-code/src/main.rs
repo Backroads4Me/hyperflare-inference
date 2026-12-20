@@ -44,6 +44,10 @@ struct Cli {
     #[arg(long, global = true)]
     allow_unsafe: bool,
 
+    /// Skip the repository's `AGENTS.md` guidance when composing the system prompt.
+    #[arg(long, global = true)]
+    no_agents_md: bool,
+
     /// Repository root directory (defaults to the current working directory).
     #[arg(long, global = true)]
     repo: Option<PathBuf>,
@@ -152,6 +156,7 @@ fn build_harness_config(
     config.api_key = cli.api_key.clone().or(cfg_api_key);
     config.resume_session_id = resume_override.or_else(|| cli.resume.clone());
     config.allow_unsafe = cli.allow_unsafe;
+    config.load_agents_md = !cli.no_agents_md;
     Ok(config)
 }
 
@@ -355,5 +360,25 @@ limit = "24 GiB"
         let (url, key) = read_config_defaults(&cfg);
         assert_eq!(url.as_deref(), Some("http://127.0.0.1:8123"));
         assert_eq!(key.as_deref(), Some("secret-key"));
+    }
+
+    #[test]
+    fn no_agents_md_flag_disables_repository_guidance_loading() {
+        let default_cli =
+            Cli::try_parse_from(["flare-code", "--repo", "/tmp/repo", "Inspect lib.rs"])
+                .expect("parse default args");
+        let default_cfg = build_harness_config(&default_cli, None).unwrap();
+        assert!(default_cfg.load_agents_md);
+
+        let opt_out_cli = Cli::try_parse_from([
+            "flare-code",
+            "--repo",
+            "/tmp/repo",
+            "--no-agents-md",
+            "Inspect lib.rs",
+        ])
+        .expect("parse opt-out args");
+        let opt_out_cfg = build_harness_config(&opt_out_cli, None).unwrap();
+        assert!(!opt_out_cfg.load_agents_md);
     }
 }

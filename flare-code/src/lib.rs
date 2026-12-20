@@ -8,6 +8,7 @@
 //! disk-hydrated verbatim code pins, `/v1/systemone` safety screening, and PTY-to-`Append`
 //! background prefill streaming.
 
+pub mod agents_md;
 pub mod client;
 pub mod grammar;
 pub mod loop_guard;
@@ -119,6 +120,8 @@ pub struct HarnessConfig {
     pub resume_session_id: Option<String>,
     pub allow_unsafe: bool,
     pub system_prompt: Option<String>,
+    /// Appends the repository's `AGENTS.md` guidance to the trunk system prompt.
+    pub load_agents_md: bool,
     pub session_store_dir: Option<PathBuf>,
     /// Context occupancy fraction (`last_prompt_tokens / max_model_len`) triggering compaction.
     pub compaction_threshold: f64,
@@ -133,6 +136,7 @@ impl HarnessConfig {
             resume_session_id: None,
             allow_unsafe: false,
             system_prompt: None,
+            load_agents_md: true,
             session_store_dir: None,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
         }
@@ -489,12 +493,18 @@ impl AgentSession {
         self
     }
 
-    fn main_system_prompt_text(config: &HarnessConfig) -> &str {
-        config
+    /// Builds message 0 of every trunk continuation: the configured or default system prompt plus
+    /// the repository's `AGENTS.md` guidance when [`HarnessConfig::load_agents_md`] is set.
+    fn main_system_prompt_text(config: &HarnessConfig) -> String {
+        let base = config
             .system_prompt
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(DEFAULT_MAIN_SYSTEM_PROMPT)
+            .unwrap_or(DEFAULT_MAIN_SYSTEM_PROMPT);
+        if !config.load_agents_md {
+            return base.to_owned();
+        }
+        agents_md::compose_system_prompt(base, &config.repo_root)
     }
 
     fn session_tools(capabilities: &CapabilitiesResponse) -> Vec<ToolDefinition> {
@@ -513,7 +523,7 @@ impl AgentSession {
         store: &SessionStore,
         config: &HarnessConfig,
     ) -> Result<(SessionRecord, u64), HarnessError> {
-        let system_msg = text_message(Role::System, Self::main_system_prompt_text(config));
+        let system_msg = text_message(Role::System, &Self::main_system_prompt_text(config));
         let session_id = generate_session_id();
         let created = client
             .create_continuation(CreateContinuationRequest {
@@ -555,7 +565,7 @@ impl AgentSession {
             Err(_) => {
                 let mut messages = vec![text_message(
                     Role::System,
-                    Self::main_system_prompt_text(config),
+                    &Self::main_system_prompt_text(config),
                 )];
                 for stored in &record.transcript_fallback {
                     messages.push(stored_to_proto_message(stored));
@@ -681,7 +691,7 @@ impl AgentSession {
             Err(_) => {
                 let mut messages = vec![text_message(
                     Role::System,
-                    Self::main_system_prompt_text(&self.config),
+                    &Self::main_system_prompt_text(&self.config),
                 )];
                 for stored in &self.record.transcript_fallback {
                     messages.push(stored_to_proto_message(stored));
@@ -752,7 +762,7 @@ impl AgentSession {
     async fn rebuild_trunk_continuation(&mut self) -> Result<String, HarnessError> {
         let mut messages = vec![text_message(
             Role::System,
-            Self::main_system_prompt_text(&self.config),
+            &Self::main_system_prompt_text(&self.config),
         )];
         for stored in &self.record.transcript_fallback {
             messages.push(stored_to_proto_message(stored));
@@ -2196,7 +2206,7 @@ impl AgentSession {
             .client
             .create_continuation(CreateContinuationRequest {
                 messages: vec![
-                    text_message(Role::System, Self::main_system_prompt_text(&self.config)),
+                    text_message(Role::System, &Self::main_system_prompt_text(&self.config)),
                     text_message(Role::User, &handoff),
                 ],
                 tools: Self::session_tools(&self.capabilities),

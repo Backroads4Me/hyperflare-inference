@@ -115,6 +115,18 @@ without linking agent dependencies into `flare-cli`).
       and promotes its workspace to the repository while reporting losing
       attempt summaries as negative evidence; if all attempts fail, the
       repository remains untouched.
+- **Repository guidance in message 0:** `flare-code/src/agents_md.rs` reads
+  `AGENTS.md` from `repo_root` and up to eight ancestor directories, spending a
+  shared 32 KiB budget from the repository root outward so only the least
+  specific guidance can be clipped, and appends the result as a
+  `[REPOSITORY GUIDANCE]` section that names each source path. The section
+  enters the system prompt through `HarnessConfig::load_agents_md` (enabled by
+  default, disabled by `--no-agents-md`) and is recomposed on session creation,
+  continuation rebuild, and compaction, so message 0 stays byte-identical across
+  constructions and forked workers inherit the guidance with the shared prefix.
+  `AGENTS.md` files in subdirectories are not searched because the trunk does
+  not know which subdirectories a turn will touch; a worker that needs one reads
+  it with `read`.
 - **Unbounded turn loops and loop guards:** The trunk turn loop and every
   worker loop run until a final assistant answer (or `finish` tool call in
   workers), user cancellation, `LoopGuard` within-turn repetition recovery

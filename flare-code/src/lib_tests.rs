@@ -4057,6 +4057,155 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
     server_task.abort();
 }
 
+fn continuation_message_text(message: &ConversationMessage) -> String {
+    let mut text = String::new();
+    for part in &message.parts {
+        if let Some(message_part::Part::Text(body)) = &part.part {
+            text.push_str(body);
+        }
+    }
+    text
+}
+
+#[test]
+fn main_system_prompt_text_appends_repository_guidance_once_and_stays_byte_identical() {
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    fs::write(repo.path().join("AGENTS.md"), "Run cargo test offline.\n").unwrap();
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    let first = AgentSession::main_system_prompt_text(&cfg);
+    let second = AgentSession::main_system_prompt_text(&cfg);
+    assert_eq!(
+        first, second,
+        "message 0 must be byte-identical across constructions so forks keep sharing the KV prefix"
+    );
+    assert!(first.starts_with(DEFAULT_MAIN_SYSTEM_PROMPT));
+    assert!(first.contains("Run cargo test offline."));
+
+    cfg.load_agents_md = false;
+    assert_eq!(
+        AgentSession::main_system_prompt_text(&cfg),
+        DEFAULT_MAIN_SYSTEM_PROMPT
+    );
+}
+
+#[tokio::test]
+async fn repository_guidance_reaches_created_continuation_message_zero_until_disabled() {
+    #[derive(Default)]
+    struct State {
+        created_system_text: Vec<String>,
+        next_id: AtomicUsize,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let r = req.into_inner();
+            let mut st = self.0.lock().unwrap();
+            let seq = st.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+            let text = r
+                .messages
+                .first()
+                .map(continuation_message_text)
+                .unwrap_or_default();
+            st.created_system_text.push(text);
+            Ok(Response::new(cont_info(&format!("base-{seq}"), "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            Ok(Response::new(cont_info(
+                &req.into_inner().continuation_id,
+                "",
+                100,
+            )))
+        }
+
+        async fn delete_continuation(
+            &self,
+            _: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unimplemented!("session creation does not stream background prefill")
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unimplemented!("session creation does not start a turn")
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    fs::write(
+        repo.path().join("AGENTS.md"),
+        "Run cargo test --offline --locked in flare-code/.\n",
+    )
+    .unwrap();
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    let mut plain_cfg = cfg.clone();
+    plain_cfg.load_agents_md = false;
+
+    let _guided = AgentSession::connect_with_client(cfg, client.clone())
+        .await
+        .unwrap();
+    let _plain = AgentSession::connect_with_client(plain_cfg, client)
+        .await
+        .unwrap();
+
+    let created = state.lock().unwrap().created_system_text.clone();
+    assert_eq!(created.len(), 2);
+    assert!(
+        created[0].starts_with(DEFAULT_MAIN_SYSTEM_PROMPT),
+        "message 0 keeps the orchestrator contract ahead of the guidance"
+    );
+    assert!(created[0].contains("Run cargo test --offline --locked in flare-code/."));
+    assert!(
+        !created[1].contains("Run cargo test --offline --locked in flare-code/."),
+        "load_agents_md=false must leave message 0 free of repository guidance"
+    );
+    assert_eq!(created[1], DEFAULT_MAIN_SYSTEM_PROMPT);
+
+    server_task.abort();
+}
+
 #[test]
 fn redundant_read_guard_counts_parallel_batch_once_and_resets_after_fresh_progress() {
     let mut guard = WorkerProgressGuard::default();

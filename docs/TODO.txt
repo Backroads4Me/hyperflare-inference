@@ -210,6 +210,14 @@
     workspace, produced a new pin, or advanced the conversation) is specified,
     or the unbounded loops are accepted.
 
+[ ] Decide whether flare-code delivers `AGENTS.md` files located below the
+    repository root. Message 0 carries the repository root's file plus up to
+    eight ancestor directories (`flare-code/src/agents_md.rs`), so a
+    subdirectory file is unseen unless the model reads it, because the trunk
+    does not know which subdirectories a turn will touch. Close when nested
+    guidance reaches the workers that touch those subdirectories, or nested
+    loading is rejected in docs/transactional-continuations.md.
+
 [ ] Qualify multi-host `--rank` + `--prefix-cache-pool` with
     `--lossless-kv-compression cpu|gpu` (both pool-only and combined with local
     `--prefix-cache-disk`) on live multi-host GPUs; in-process CPU tests cover
