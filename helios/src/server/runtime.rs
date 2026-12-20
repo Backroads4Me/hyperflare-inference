@@ -1924,10 +1924,16 @@ impl ModelRuntime {
         } else {
             None
         };
-        let has_grammar_delivery = manifest.grammar_delivery.is_some()
-            && manifest.graphs.iter().any(|g| {
-                matches!(g.kind, GraphKind::Decode | GraphKind::Speculative) && g.grammar_delivery
-            });
+        // Report in-graph grammar delivery only when the manifest satisfies full standard async
+        // grammar coverage and—for speculative cores—covers at least one multi-token speculative
+        // or mixed graph so enabling strict grammars does not disable speculative decoding.
+        let has_grammar_delivery = async_grammar_coverage(&manifest).0
+            && (config.speculative_widths.is_empty()
+                || manifest.graphs.iter().any(|g| {
+                    matches!(g.kind, GraphKind::Speculative | GraphKind::Mixed)
+                        && g.token_capacity > 1
+                        && g.grammar_delivery
+                }));
         let worker_diffusion_catalog = diffusion_catalog.clone();
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,

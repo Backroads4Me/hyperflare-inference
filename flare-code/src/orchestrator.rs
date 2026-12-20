@@ -320,7 +320,14 @@ pub struct CompactionSummary {
 /// Parses a structured compaction JSON answer, filters `touched_files` against verified repo paths,
 /// and formats a concise handoff prompt for the fresh anchored continuation.
 pub fn format_compaction_handoff(raw: &str, touched_files: &BTreeSet<String>) -> String {
-    if let Ok(mut parsed) = serde_json::from_str::<CompactionSummary>(raw.trim()) {
+    let trimmed = raw.trim();
+    let candidate = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if let Ok(mut parsed) = serde_json::from_str::<CompactionSummary>(candidate) {
         parsed
             .touched_files
             .retain(|item| touched_files.contains(&item.path));

@@ -70,10 +70,19 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 without linking agent dependencies into `flare-cli`).
 
 - **Single-prefix pure-orchestrator trunk and direct full-context forks:**
-  Session creation declares all 8 strict tools once at token 0 (`explore`,
-  `modify`, `race`, `read`, `edit`, `write`, `shell`, `finish`). Per-turn
-  `TOOL_CHOICE_ALLOWED` subsets restrict callable tools strictly in the
-  speculative grammar without invalidating token 0:
+  Session creation declares all 8 tools once at token 0 (`explore`, `modify`,
+  `race`, `read`, `edit`, `write`, `shell`, `finish`). `flare-code` enables
+  `ToolDefinition.strict = true` (and grammar-constrained compaction) only when
+  `GetCapabilities` reports both `strict_tools == true` and
+  `speculative_grammar_delivery == true` (in-graph speculative mask generation
+  covering standard async grammar delivery and, on speculative cores,
+  multi-token speculative or mixed graphs). On cores without in-graph
+  speculative mask generation (such as multi-rank TP deployments), tools stay
+  `strict = false` so speculative decoding remains at full draft width while
+  `TOOL_CHOICE_ALLOWED` preserves token-0 KV prefix invariance and harness
+  dispatch rejects out-of-scope tool calls with explicit error messages. Per-turn
+  `TOOL_CHOICE_ALLOWED` subsets restrict callable tools without invalidating
+  token 0:
   - Main trunk (`allowed_tools = ["explore", "modify", "race"]`,
     `require_tool_call = false`): answers non-repository questions directly and
     orchestrates repository work through three fork tools (each string prompt

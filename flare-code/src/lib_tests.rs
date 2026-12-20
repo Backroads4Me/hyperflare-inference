@@ -2762,6 +2762,7 @@ async fn loop_guard_on_strict_tools_avoids_continue_final_message_on_trunk_and_w
                 max_model_len: 16_384,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 tool_parser_kind: "qwen_coder".into(),
                 ..Default::default()
             }))
@@ -3017,6 +3018,7 @@ async fn output_schema_instructs_user_delta_and_repeated_identical_tool_calls_br
                 max_model_len: 16_384,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 tool_parser_kind: "dsml".into(),
                 ..Default::default()
             }))
@@ -3224,6 +3226,7 @@ async fn lark_answer_format_defers_to_tool_free_final_turn_under_strict_tools() 
                 max_model_len: 16_384,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 tool_parser_kind: "dsml".into(),
                 ..Default::default()
             }))
@@ -3431,6 +3434,7 @@ async fn worker_blocks_redundant_rereads_and_jittered_read_cycles_while_allowing
                 max_model_len: 16_384,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 tool_parser_kind: "dsml".into(),
                 ..Default::default()
             }))
@@ -4243,4 +4247,260 @@ fn redundant_read_guard_counts_parallel_batch_once_and_resets_after_fresh_progre
             assert!(matches!(verdict, RepeatVerdict::Terminate(_)));
         }
     }
+}
+
+#[tokio::test]
+async fn disables_strict_tools_when_core_lacks_speculative_grammar_delivery_and_rejects_disallowed_tools_cleanly() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        worker_round: usize,
+        trunk_deltas: Vec<(bool, String)>,
+        worker_deltas: Vec<(bool, String)>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            // Core supports strict tool grammars in principle, but lacks in-graph speculative
+            // grammar delivery (matching TP deployments such as DeepSeek-V4.1-Flash TP4).
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-tp-dsml".into(),
+                max_model_len: 32_768,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: false,
+                tool_parser_kind: "dsml".into(),
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 80)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            if self.0.lock().unwrap().store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 80)))
+            } else {
+                Err(Status::not_found(format!("missing {id}")))
+            }
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let deleted = self
+                .0
+                .lock()
+                .unwrap()
+                .store
+                .delete(&req.into_inner().continuation_id);
+            Ok(Response::new(DeleteContinuationResponse { deleted }))
+        }
+
+        async fn append(
+            &self,
+            _req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let tools = allowed_tools(&start);
+                    let mut st = state.lock().unwrap();
+                    let parent = start.parent_continuation_id.clone();
+                    if !st.store.get(&parent) {
+                        send_session_error(&tx, "not_found", format!("missing {parent}"));
+                        continue;
+                    }
+
+                    if tools.contains(&"explore") {
+                        for m in &start.delta_messages {
+                            for p in &m.parts {
+                                if let Some(message_part::Part::ToolResult(tr)) = &p.part {
+                                    st.trunk_deltas.push((tr.is_error, tr.content.clone()));
+                                }
+                            }
+                        }
+                        let r = st.trunk_round;
+                        st.trunk_round += 1;
+                        let id = st.store.put("trunk");
+                        drop(st);
+                        match r {
+                            // Without strict grammars, the model may try `read` on the main
+                            // thread; harness must reject it cleanly and guide it into `explore`.
+                            0 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "bad-read",
+                                    "read",
+                                    json!({"path": "lib.rs", "start_line": 1, "end_line": 5})
+                                        .to_string(),
+                                )],
+                                100,
+                            ),
+                            1 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "exp-1",
+                                    "explore",
+                                    json!({"question": "Inspect lib.rs"}).to_string(),
+                                )],
+                                120,
+                            ),
+                            _ => send_text_turn(&tx, &id, "Recovered without strict grammar.", 150),
+                        }
+                    } else {
+                        for m in &start.delta_messages {
+                            for p in &m.parts {
+                                if let Some(message_part::Part::ToolResult(tr)) = &p.part {
+                                    st.worker_deltas.push((tr.is_error, tr.content.clone()));
+                                }
+                            }
+                        }
+                        let r = st.worker_round;
+                        st.worker_round += 1;
+                        let id = st.store.put("worker");
+                        drop(st);
+                        match r {
+                            // Inside `explore`, disallowed `edit` and `modify` calls must return
+                            // explicit error guidance instead of mutating or failing silently.
+                            0 => send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![
+                                    (
+                                        0,
+                                        "bad-edit",
+                                        "edit",
+                                        json!({"path": "lib.rs", "target": "1", "replacement": "2"})
+                                            .to_string(),
+                                    ),
+                                    (
+                                        1,
+                                        "bad-mod",
+                                        "modify",
+                                        json!({"task": "edit lib.rs"}).to_string(),
+                                    ),
+                                ],
+                                130,
+                            ),
+                            _ => send_finish_turn(
+                                &tx,
+                                &id,
+                                json!({"success": true, "summary": "Inspected lib.rs.", "pins": []}),
+                                140,
+                            ),
+                        }
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        trunk_round: 0,
+        worker_round: 0,
+        trunk_deltas: Vec::new(),
+        worker_deltas: Vec::new(),
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let res = session
+        .run_turn(
+            "Inspect lib.rs",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.text, "Recovered without strict grammar.");
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.store.created_requests.len(), 1);
+    assert!(
+        st.store.created_requests[0]
+            .tools
+            .iter()
+            .all(|t| !t.strict),
+        "all 8 session tools must have strict=false when speculative_grammar_delivery is false"
+    );
+    assert!(
+        st.trunk_deltas[0].0
+            && st.trunk_deltas[0]
+                .1
+                .contains("Tool `read` is not callable on the main thread"),
+        "main thread must reject disallowed read cleanly: {:?}",
+        st.trunk_deltas[0]
+    );
+    assert!(
+        st.worker_deltas
+            .iter()
+            .any(|(err, msg)| *err && msg.contains("Tool `edit` is not callable inside a read-only")),
+        "explore worker must reject edit cleanly: {:?}",
+        st.worker_deltas
+    );
+    assert!(
+        st.worker_deltas
+            .iter()
+            .any(|(err, msg)| *err && msg.contains("Tool `modify` is only callable on the main thread")),
+        "explore worker must reject modify cleanly: {:?}",
+        st.worker_deltas
+    );
+
+    server_task.abort();
 }

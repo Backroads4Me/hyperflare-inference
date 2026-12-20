@@ -52,7 +52,7 @@ use crate::{
     client::{ClientError, FlareClient, ReceiverStream, discover_server},
     grammar::{
         EXPLORE_ALLOWED_TOOLS, MAIN_ALLOWED_TOOLS, MODIFY_ALLOWED_TOOLS, allowed_tool_choice,
-        build_session_tool_definitions,
+        build_session_tool_definitions, strict_tools_enabled,
     },
     loop_guard::{LoopDetection, LoopGuard},
     orchestrator::{
@@ -514,7 +514,7 @@ impl AgentSession {
     fn supports_continue_final_message(&self) -> bool {
         // Helios rejects `continue_final_message` whenever any structured grammar (strict tools or
         // AnswerConstraint) is active, and DeepSeek's prompt encoder rejects it unconditionally.
-        !self.capabilities.strict_tools && self.capabilities.tool_parser_kind != "dsml"
+        !strict_tools_enabled(&self.capabilities) && self.capabilities.tool_parser_kind != "dsml"
     }
 
     async fn create_fresh_session(
@@ -892,7 +892,7 @@ impl AgentSession {
         });
 
         let defer_lark_answer =
-            self.capabilities.strict_tools && matches!(answer_format, AnswerFormat::Lark(_));
+            strict_tools_enabled(&self.capabilities) && matches!(answer_format, AnswerFormat::Lark(_));
         let effective_user_prompt = if defer_lark_answer {
             user_prompt.to_owned()
         } else {
@@ -1276,9 +1276,9 @@ impl AgentSession {
                                     tc.id.clone(),
                                     error_tool_card(
                                         tc,
-                                        format!("Unknown tool {other}"),
+                                        format!("Disallowed tool {other}"),
                                         format!(
-                                            "tool {other:?} is not available on the main thread; use `explore`, `modify`, or `race`"
+                                            "Tool `{other}` is not callable on the main thread; open an `explore`, `modify`, or `race` transaction first."
                                         ),
                                     ),
                                 );
@@ -2178,14 +2178,15 @@ impl AgentSession {
             "Summarize our session so far so a fresh continuation can resume without losing work.\n\n\
 [OUTPUT FORMAT] Respond ONLY with a JSON value matching this exact JSON Schema (no Markdown fences or surrounding prose):\n{schema_json}"
         );
-        let constraint = build_compaction_answer_constraint(&self.touched_files);
+        let constraint = strict_tools_enabled(&self.capabilities)
+            .then(|| build_compaction_answer_constraint(&self.touched_files));
         let outcome = self
             .stream_single_turn(
                 &self.record.continuation_id.clone(),
                 vec![text_message(Role::User, &compaction_prompt)],
                 Some(allowed_tool_choice(&[], false)),
                 false,
-                Some(constraint),
+                constraint,
                 None,
                 String::new(),
                 false,
@@ -2257,7 +2258,6 @@ impl AgentSession {
         F: FnMut(AgentEvent),
     {
         let (tx, rx) = mpsc::channel::<SessionClientEvent>(8);
-        let mut server_stream = self.client.session(ReceiverStream::new(rx)).await?;
         let start = StartTurn {
             parent_continuation_id: parent_continuation_id.to_owned(),
             delta_messages,
@@ -2278,6 +2278,7 @@ impl AgentSession {
         })
         .await
         .map_err(|_| HarnessError::StreamClosedEarly)?;
+        let mut server_stream = self.client.session(ReceiverStream::new(rx)).await?;
 
         let mut cancel_watch = cancel_rx.clone();
         let mut loop_guard = LoopGuard::new();
@@ -3150,6 +3151,61 @@ async fn run_single_worker(
                 continue;
             }
 
+            if !ctx.allowed_tools.contains(&tc.name.as_str()) {
+                let msg = match tc.name.as_str() {
+                    "explore" | "modify" | "race" => format!(
+                        "Tool `{}` is only callable on the main thread, not inside an active transaction. Call `finish(success, summary, pins)` alone to return to the main thread first.",
+                        tc.name
+                    ),
+                    "edit" | "write" if ctx.kind == ForkKind::Explore => format!(
+                        "Tool `{}` is not callable inside a read-only `explore` transaction (callable tools here: `read`, `shell`, `finish`). Call `finish(success, summary, pins)` alone to return to the main thread, where `modify` is callable.",
+                        tc.name
+                    ),
+                    other => format!(
+                        "Tool `{other}` is not callable in this transaction (callable tools: {}).",
+                        ctx.allowed_tools.join(", ")
+                    ),
+                };
+                let _ = ctx.event_tx.send(AgentEvent::WorkerToolCall {
+                    fork_id: ctx.fork_id.clone(),
+                    worker_index: ctx.worker_index,
+                    label: ctx.label.clone(),
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments_json: tc.arguments_json.clone(),
+                });
+                let card = ToolCard {
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments_json: tc.arguments_json.clone(),
+                    summary: format!("Disallowed tool {}", tc.name),
+                    content: msg.clone(),
+                    is_error: true,
+                    diff: None,
+                    spill_log_path: None,
+                    elapsed_ms: 0,
+                };
+                let _ = ctx.event_tx.send(AgentEvent::WorkerToolResult {
+                    fork_id: ctx.fork_id.clone(),
+                    worker_index: ctx.worker_index,
+                    label: ctx.label.clone(),
+                    card,
+                });
+                next_deltas.push(ConversationMessage {
+                    role: Role::Tool as i32,
+                    parts: vec![MessagePart {
+                        part: Some(message_part::Part::ToolResult(ToolResultPart {
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            content: msg,
+                            is_error: true,
+                        })),
+                    }],
+                    phase: String::new(),
+                });
+                continue;
+            }
+
             if tc.name == "read" {
                 match progress_guard
                     .check_read_before_exec(&tc.arguments_json, round_had_redundant_read)
@@ -3510,7 +3566,6 @@ async fn stream_worker_turn(
     cancel_rx: &watch::Receiver<bool>,
 ) -> Result<WorkerTurnOutcome, HarnessError> {
     let (tx, rx) = mpsc::channel::<SessionClientEvent>(8);
-    let mut server_stream = client.session(ReceiverStream::new(rx)).await?;
     let start = StartTurn {
         parent_continuation_id: parent_continuation_id.to_owned(),
         delta_messages,
@@ -3531,6 +3586,7 @@ async fn stream_worker_turn(
     })
     .await
     .map_err(|_| HarnessError::StreamClosedEarly)?;
+    let mut server_stream = client.session(ReceiverStream::new(rx)).await?;
 
     let mut cancel_watch = cancel_rx.clone();
     let mut loop_guard = LoopGuard::new();

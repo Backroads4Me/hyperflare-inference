@@ -248,10 +248,16 @@ fn static_finish_schema() -> Value {
     ])
 }
 
+/// Returns true only when the connected core supports both strict tool grammars and in-graph
+/// speculative grammar delivery, so enabling strict schemas never disables speculative decoding.
+pub fn strict_tools_enabled(capabilities: &CapabilitiesResponse) -> bool {
+    capabilities.strict_tools && capabilities.speculative_grammar_delivery
+}
+
 /// Builds the complete immutable 8-tool catalog declared once on session creation.
 /// Per-turn `TOOL_CHOICE_ALLOWED` allowlists select which subset is callable on each turn.
 pub fn build_session_tool_definitions(capabilities: &CapabilitiesResponse) -> Vec<ToolDefinition> {
-    let strict = capabilities.strict_tools;
+    let strict = strict_tools_enabled(capabilities);
     vec![
         ToolDefinition {
             name: "explore".into(),
@@ -389,19 +395,29 @@ pub fn build_compaction_answer_constraint(touched_files: &BTreeSet<String>) -> A
 mod tests {
     use super::*;
 
-    fn caps(strict_tools: bool) -> CapabilitiesResponse {
+    fn caps(strict_tools: bool, speculative_grammar_delivery: bool) -> CapabilitiesResponse {
         CapabilitiesResponse {
             model_id: "test-model".into(),
             strict_tools,
+            speculative_grammar_delivery,
             ..Default::default()
         }
     }
 
     #[test]
     fn session_tool_catalog_is_strict_admissible_and_invariant() {
-        let c = caps(true);
+        let c = caps(true, true);
         let tools0 = build_session_tool_definitions(&c);
         let tools1 = build_session_tool_definitions(&c);
+
+        // Strict tool grammars must stay disabled whenever the core lacks in-graph speculative
+        // mask generation, preserving speculative decoding on cores such as TP deployments.
+        assert!(strict_tools_enabled(&caps(true, true)));
+        assert!(!strict_tools_enabled(&caps(true, false)));
+        assert!(!strict_tools_enabled(&caps(false, true)));
+        assert!(!strict_tools_enabled(&caps(false, false)));
+        let non_spec_tools = build_session_tool_definitions(&caps(true, false));
+        assert!(non_spec_tools.iter().all(|t| !t.strict));
 
         let names: Vec<&str> = tools0.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
