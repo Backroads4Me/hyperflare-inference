@@ -6485,7 +6485,8 @@ mod tests {
         fs::create_dir(&records).unwrap();
         fs::write(records.join(&file_name), b"decoy").unwrap();
 
-        let metadata = Header::read_metadata(extent.reader().unwrap()).unwrap();
+        let block = crate::disk::read_direct_header_block(&extent).unwrap();
+        let metadata = Header::read_metadata(&block[..]).unwrap();
         assert_eq!(Header::decode(&metadata).unwrap(), header);
         extent.retire();
         drop(extent);

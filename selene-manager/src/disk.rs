@@ -521,6 +521,14 @@ const MAX_PROBE_ATTEMPTS: usize = 16;
 #[repr(C, align(4096))]
 struct DirectBlock([u8; 4096]);
 
+#[cfg(test)]
+pub(crate) fn read_direct_header_block(extent: &DiskExtent) -> Result<[u8; 4096]> {
+    let mut reader = extent.reader()?;
+    let mut block = Box::new(DirectBlock([0; 4096]));
+    reader.read_exact(&mut block.0)?;
+    Ok(block.0)
+}
+
 fn is_direct_unsupported(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
 }
@@ -1093,7 +1101,8 @@ mod tests {
             }
         };
         assert_eq!(second.len(), 1);
-        let meta = Header::read_metadata(extent.reader().unwrap()).unwrap();
+        let block = read_direct_header_block(&extent).unwrap();
+        let meta = Header::read_metadata(&block[..]).unwrap();
         assert_eq!(Header::decode(&meta).unwrap(), header);
         drop(second);
         drop(recovered);

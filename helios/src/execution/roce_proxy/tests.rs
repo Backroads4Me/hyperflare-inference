@@ -1430,6 +1430,30 @@ fn pause_drain_reset_resume_supports_multiple_rollovers_across_mesh_ring_and_cha
                     &format!("rollover twoshot mode={ring_mode:?} cycle={cycle} rank={r}"),
                 );
             }
+            for dst in 0..4 {
+                for src in 0..4 {
+                    if src == dst {
+                        continue;
+                    }
+                    for phase in 0..2usize {
+                        for c in 0..chunks as usize {
+                            let flag_off = cluster.layout.pipe_flag_off
+                                + ((((phase * 4 + src) * ROCE_MAX_CHUNKS + c) * cluster.n_rail)
+                                    as u64)
+                                    * ROCE_FLAG_STRIDE;
+                            for k in 0..cluster.n_rail {
+                                cluster.wait_u32(
+                                    cluster.flag_word(dst, flag_off + k as u64 * ROCE_FLAG_STRIDE),
+                                    seq,
+                                    &format!(
+                                        "rollover twoshot flag mode={ring_mode:?} cycle={cycle} dst={dst} src={src} phase={phase} chunk={c} rail={k}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
 
             // Op 3: KIND_VARLEN (exercises varlen_flag_off zeroing across rollovers)
             let seq = 3u32;
@@ -1702,6 +1726,41 @@ fn credit_transitions_on_four_rank_open_chain_pause_and_roll_over_without_deadlo
                     seq,
                     &format!("chain credit cycle={cycle} rank={r} seq={seq} kind={kind}"),
                 );
+            }
+            // Wait for every destination rank to observe all incoming chunk flags before
+            // starting the next op or pausing the chain, matching GPU kernel synchronization
+            // prior to pause_and_drain so no multi-hop relay packet is still unforwarded at
+            // an intermediate hop when downstream ranks stop.
+            for dst in 0..4 {
+                for src in 0..4 {
+                    if src == dst {
+                        continue;
+                    }
+                    for phase in 0..2usize {
+                        let active = (phase == 0
+                            && (kind == KIND_REDUCE_SCATTER || kind == KIND_TWOSHOT))
+                            || (phase == 1
+                                && (kind == KIND_GATHER_SHARDS || kind == KIND_TWOSHOT));
+                        if !active {
+                            continue;
+                        }
+                        for c in 0..chunks as usize {
+                            let flag_off = cluster.layout.pipe_flag_off
+                                + ((((phase * 4 + src) * ROCE_MAX_CHUNKS + c) * cluster.n_rail)
+                                    as u64)
+                                    * ROCE_FLAG_STRIDE;
+                            for k in 0..cluster.n_rail {
+                                cluster.wait_u32(
+                                    cluster.flag_word(dst, flag_off + k as u64 * ROCE_FLAG_STRIDE),
+                                    seq,
+                                    &format!(
+                                        "chain credit flag cycle={cycle} seq={seq} kind={kind} dst={dst} src={src} phase={phase} chunk={c} rail={k}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 
