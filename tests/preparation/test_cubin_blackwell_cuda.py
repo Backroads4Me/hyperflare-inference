@@ -256,6 +256,7 @@ def _prepare_and_verify_nvcc_case(root: Path, lineinfo_flag: str) -> None:
                     "expected_output": str(expected_path),
                     "require_bounded_stack": True,
                     "require_mercury": True,
+                    "require_pruned_mercury": True,
                     "max_single_module_bytes": len(stripped_cubin),
                     "forbidden_substring": "dead_kernel",
                     "dump_first_module": str(pruned_dump_path),
@@ -305,7 +306,7 @@ def _direct_cu_module_load_and_execute(root: Path) -> None:
 
         # Confirm dead_kernel was stripped from the loaded module (CUDA_ERROR_NOT_FOUND = 500).
         dead_fn = C.c_void_p()
-        get_fn = cuda.library.cuModuleGetFunction
+        get_fn = cuda.lib.cuModuleGetFunction
         get_fn.restype = C.c_int
         status = get_fn(C.byref(dead_fn), module, b"dead_kernel")
         assert status == 500, f"expected CUDA_ERROR_NOT_FOUND (500) for dead_kernel, got {status}"
@@ -427,6 +428,7 @@ def _prepare_cublaslt_core(root: Path) -> None:
                     "expected_output": str(expected_path),
                     "require_bounded_stack": False,
                     "require_mercury": True,
+                    "require_pruned_mercury": True,
                     "max_single_module_bytes": None,
                     "forbidden_substring": None,
                     "dump_first_module": None,

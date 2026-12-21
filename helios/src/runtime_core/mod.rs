@@ -87,6 +87,10 @@ use std::path::Path;
 mod selection;
 mod sleep;
 mod stack_limit;
+pub use stack_limit::{
+    SHT_CUDA_GLOBAL, SHT_CUDA_LOCAL, SHT_CUDA_RESERVED_SHARED, SHT_CUDA_SHARED, SHT_NOBITS,
+    is_cubin_nobits_kind,
+};
 mod serving;
 #[cfg(test)]
 mod shared_memory_tests;

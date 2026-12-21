@@ -6,6 +6,10 @@
 //! ELF transformations that preserve CUDA section and symbol indices.
 
 use super::{ExportResult, invalid};
+use helios_core::runtime_core::{
+    SHT_CUDA_GLOBAL, SHT_CUDA_LOCAL, SHT_CUDA_RESERVED_SHARED, SHT_CUDA_SHARED, SHT_NOBITS,
+    is_cubin_nobits_kind as is_nobits_kind,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 const EM_CUDA: u64 = 190;
@@ -19,16 +23,11 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
 const SHT_NOTE: u32 = 7;
-const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
 const SHT_CUDA_INFO: u32 = 0x7000_0000;
 const SHT_CUDA_CALLGRAPH: u32 = 0x7000_0001;
 const SHT_CUDA_PROTOTYPE: u32 = 0x7000_0002;
-const SHT_CUDA_GLOBAL: u32 = 0x7000_0007;
 const SHT_CUDA_GLOBAL_INIT: u32 = 0x7000_0008;
-const SHT_CUDA_LOCAL: u32 = 0x7000_0009;
-const SHT_CUDA_SHARED: u32 = 0x7000_000a;
-const SHT_CUDA_RESERVED_SHARED: u32 = 0x7000_0015;
 const SHT_CUDA_CAPMERC_TEXT: u32 = 0x7000_0016;
 const SHT_CUDA_MERC_CONSTANT_USER: u32 = 0x7000_007c;
 const SHT_CUDA_MERC_CONSTANT_PIC: u32 = 0x7000_007d;
@@ -48,17 +47,6 @@ const SHF_CUDA_MERCURY: u64 = 0x1000_0000;
 const SHN_LORESERVE: u16 = 0xff00;
 const SHN_XINDEX: u16 = 0xffff;
 const MAX_SECTION_ALIGN: u64 = 65536;
-
-fn is_nobits_kind(kind: u32) -> bool {
-    matches!(
-        kind,
-        SHT_NOBITS
-            | SHT_CUDA_GLOBAL
-            | SHT_CUDA_LOCAL
-            | SHT_CUDA_SHARED
-            | SHT_CUDA_RESERVED_SHARED
-    )
-}
 
 #[derive(Clone, Debug)]
 struct Section {
@@ -1688,12 +1676,12 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
     let mut merc_symtab_idx = None;
     for (si, s) in elf.sections.iter().enumerate().skip(1) {
         let name = elf.string(elf.names, s.name)?;
+        let align = s.align.max(1) as usize;
+        if !align.is_power_of_two() || s.offset % align != 0 {
+            return Err(invalid("pruned cubin section violates alignment"));
+        }
         if !is_nobits_kind(s.kind) {
             elf.contents(si)?;
-            let align = s.align.max(1) as usize;
-            if s.offset % align != 0 {
-                return Err(invalid("pruned cubin section violates alignment"));
-            }
         } else if s.offset > image.len() {
             return Err(invalid("pruned cubin NOBITS section offset exceeds image"));
         }
@@ -2993,6 +2981,18 @@ mod tests {
         let past_eof = (bad_nobits_off.len() + 64) as u64;
         put(&mut bad_nobits_off, shoff + live_shared * 64 + 24, past_eof, 8);
         assert!(validate_pruned_cubin(&bad_nobits_off).is_err());
+
+        // Corrupt a NOBITS section sh_offset to violate its alignment while staying in bounds.
+        assert!(elf.sections[live_shared].align > 1);
+        let mut misaligned_nobits = pruned.clone();
+        let misaligned = (elf.sections[live_shared].offset + 1) as u64;
+        put(
+            &mut misaligned_nobits,
+            shoff + live_shared * 64 + 24,
+            misaligned,
+            8,
+        );
+        assert!(validate_pruned_cubin(&misaligned_nobits).is_err());
     }
 
     #[test]

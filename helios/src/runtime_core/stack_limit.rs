@@ -247,16 +247,17 @@ pub(super) struct KernelStackNeed {
 pub(super) type StackNeeds = HashMap<String, Option<KernelStackNeed>>;
 
 const SHT_SYMTAB: u32 = 2;
-const SHT_NOBITS: u32 = 8;
+pub const SHT_NOBITS: u32 = 8;
 const SHT_CUDA_INFO: u32 = 0x7000_0000;
 const SHT_CUDA_CALLGRAPH: u32 = 0x7000_0001;
 const SHT_CUDA_PROTOTYPE: u32 = 0x7000_0002;
-const SHT_CUDA_GLOBAL: u32 = 0x7000_0007;
-const SHT_CUDA_LOCAL: u32 = 0x7000_0009;
-const SHT_CUDA_SHARED: u32 = 0x7000_000a;
-const SHT_CUDA_RESERVED_SHARED: u32 = 0x7000_0015;
+pub const SHT_CUDA_GLOBAL: u32 = 0x7000_0007;
+pub const SHT_CUDA_LOCAL: u32 = 0x7000_0009;
+pub const SHT_CUDA_SHARED: u32 = 0x7000_000a;
+pub const SHT_CUDA_RESERVED_SHARED: u32 = 0x7000_0015;
 
-fn is_nobits_kind(kind: u32) -> bool {
+/// Returns true for ELF and CUDA/Mercury section types that occupy zero file bytes.
+pub const fn is_cubin_nobits_kind(kind: u32) -> bool {
     matches!(
         kind,
         SHT_NOBITS
@@ -410,7 +411,7 @@ fn sections(image: &[u8]) -> Result<Vec<Section<'_>>, String> {
         let link = u32_at(image, header + 40)?;
         // NOBITS sections (standard SHT_NOBITS and CUDA/Mercury zero-file-byte section kinds)
         // occupy no file bytes; only their size matters.
-        let data = if is_nobits_kind(kind) {
+        let data = if is_cubin_nobits_kind(kind) {
             &image[0..0]
         } else {
             let start = usize::try_from(offset).map_err(|_| "cubin section offset overflows")?;
@@ -3347,6 +3348,8 @@ extern "C" __global__ void calls_printf_then_trap(int *out, int x) {
             expected_output: PathBuf,
             require_bounded_stack: bool,
             require_mercury: bool,
+            #[serde(default)]
+            require_pruned_mercury: bool,
             max_single_module_bytes: Option<usize>,
             forbidden_substring: Option<String>,
             dump_first_module: Option<PathBuf>,
@@ -3363,7 +3366,8 @@ extern "C" __global__ void calls_printf_then_trap(int *out, int x) {
         // loading the core onto the GPU.
         let authorized = test_support::authorize(&spec.core);
         let mut saw_mercury = false;
-        let mut module_sizes = Vec::new();
+        let mut saw_pruned_mercury = false;
+        let mut module_summaries = Vec::new();
         let mut first_dumped = false;
         if let AuthorizedKind::Payload(payload) = &authorized.kind {
             let source = payload.source();
@@ -3372,9 +3376,53 @@ extern "C" __global__ void calls_printf_then_trap(int *out, int x) {
                     let mut reader = Files::resource_reader(source, rank, &module.file).unwrap();
                     let mut cubin = Vec::new();
                     reader.read_to_end(&mut cubin).unwrap();
-                    module_sizes.push((module.name.clone(), cubin.len()));
-                    if cubin.windows(b".nv.merc.symtab".len()).any(|w| w == b".nv.merc.symtab") {
+                    let secs = sections(&cubin).unwrap();
+                    let is_mercury = secs.iter().any(|s| s.name == b".nv.merc.symtab");
+                    let text_sections = secs
+                        .iter()
+                        .filter(|s| s.name.starts_with(b".text."))
+                        .count();
+                    let merc_text_sections = secs
+                        .iter()
+                        .filter(|s| {
+                            s.name.starts_with(b".nv.capmerc.text.")
+                                || s.name.starts_with(b".nv.merc.text.")
+                        })
+                        .count();
+                    let count_zeroed_syms = |data: &[u8]| {
+                        data.chunks_exact(24)
+                            .skip(1)
+                            .filter(|entry| *entry == [0u8; 24])
+                            .count()
+                    };
+                    let zeroed_std_syms: usize = secs
+                        .iter()
+                        .filter(|s| s.kind == SHT_SYMTAB)
+                        .map(|s| count_zeroed_syms(s.data))
+                        .sum();
+                    let zeroed_merc_syms: usize = secs
+                        .iter()
+                        .filter(|s| s.name == b".nv.merc.symtab")
+                        .map(|s| count_zeroed_syms(s.data))
+                        .sum();
+                    module_summaries.push((
+                        module.name.clone(),
+                        cubin.len(),
+                        is_mercury,
+                        text_sections,
+                        merc_text_sections,
+                        zeroed_std_syms,
+                        zeroed_merc_syms,
+                    ));
+                    if is_mercury {
                         saw_mercury = true;
+                        if text_sections > 0
+                            && text_sections == merc_text_sections
+                            && zeroed_std_syms > 0
+                            && zeroed_merc_syms > 0
+                        {
+                            saw_pruned_mercury = true;
+                        }
                     }
                     if let Some(ref forbidden) = spec.forbidden_substring {
                         assert!(
@@ -3404,13 +3452,19 @@ extern "C" __global__ void calls_printf_then_trap(int *out, int x) {
             }
         }
         assert!(
-            !module_sizes.is_empty(),
+            !module_summaries.is_empty(),
             "expected at least one exported module cubin"
         );
         if spec.require_mercury {
             assert!(
                 saw_mercury,
-                "expected at least one exported Blackwell Mercury cubin (.nv.merc.symtab); modules={module_sizes:?}"
+                "expected at least one exported Blackwell Mercury cubin (.nv.merc.symtab); modules={module_summaries:?}"
+            );
+        }
+        if spec.require_pruned_mercury {
+            assert!(
+                saw_pruned_mercury,
+                "expected at least one pruned Blackwell Mercury cubin (matching .text.* / Mercury text sections and zeroed dead symbols in both .symtab and .nv.merc.symtab); modules={module_summaries:?}"
             );
         }
 
@@ -3476,7 +3530,7 @@ extern "C" __global__ void calls_printf_then_trap(int *out, int x) {
         );
         assert_eq!(actual, expected, "replayed GPU output did not match expected");
         eprintln!(
-            "helios blackwell load+replay OK: modules={module_sizes:?} stack={:?}",
+            "helios blackwell load+replay OK: modules={module_summaries:?} stack={:?}",
             owner.kernel_stack
         );
     }
