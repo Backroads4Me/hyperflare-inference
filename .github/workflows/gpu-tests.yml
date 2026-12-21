@@ -106,7 +106,7 @@ jobs:
           sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y \
             build-essential cmake ninja-build nasm pkg-config protobuf-compiler libssl-dev liburing-dev \
-            cuda-minimal-build-13-2 cuda-nvrtc-dev-13-2 cuda-driver-dev-13-2 libcublas-dev-13-2 libcurand-dev-13-2
+            cuda-minimal-build-13-2 cuda-cuobjdump-13-2 cuda-nvdisasm-13-2 cuda-nvrtc-dev-13-2 cuda-driver-dev-13-2 libcublas-dev-13-2 libcurand-dev-13-2
           echo "CUDA_HOME=/usr/local/cuda-13.2" >> "$GITHUB_ENV"
           echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
           /usr/local/cuda-13.2/bin/nvcc --version
@@ -140,6 +140,12 @@ jobs:
             runtime_core::cache_memory::tests::cuda_sentinel_row_with_exact_granule_stride_maps_without_tail \
             runtime_core::memory::tests::cuda_memory_limits_account_for_context_and_allocations \
             runtime_core::stack_limit::tests::real_nvcc_and_nvlink_cubins_verify_bounded_and_reject_recursive_kernels
+          LIBDIR="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+          PYO3_PYTHON="${GITHUB_WORKSPACE}/.venv/bin/python" \
+          LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            cargo test --locked --release --manifest-path heliopause/Cargo.toml --lib -- \
+              --ignored --exact --test-threads=1 --nocapture \
+              export::cubin::tests::real_blackwell_mercury_cubins_prune_and_validate
       - name: Run Python 1-GPU CUDA tests
         env:
           CUDA_VISIBLE_DEVICES: "0"
@@ -226,7 +232,7 @@ jobs:
           sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y \
             build-essential cmake ninja-build nasm pkg-config protobuf-compiler libssl-dev liburing-dev \
-            cuda-minimal-build-13-2 cuda-nvrtc-dev-13-2 cuda-driver-dev-13-2 libcublas-dev-13-2 libcurand-dev-13-2
+            cuda-minimal-build-13-2 cuda-cuobjdump-13-2 cuda-nvdisasm-13-2 cuda-nvrtc-dev-13-2 cuda-driver-dev-13-2 libcublas-dev-13-2 libcurand-dev-13-2
           echo "CUDA_HOME=/usr/local/cuda-13.2" >> "$GITHUB_ENV"
           echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
           /usr/local/cuda-13.2/bin/nvcc --version

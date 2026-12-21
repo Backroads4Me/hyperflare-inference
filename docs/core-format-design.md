@@ -264,7 +264,8 @@ conversion.
 
 Export preserves referenced kernel and surviving global symbols in cubins,
 strips debug sections and assertion paths, prunes unreferenced kernel
-sections and companion metadata from standard ELF64 cubins, and deduplicates
+sections and companion metadata from standard ELF64 and Blackwell Mercury
+cubins, and deduplicates
 stateless discovered modules (no module-level state sections or global/constant
 object symbols, matching parameter sizes and sticky function attributes) both
 before and after stripping/pruning. Every executable

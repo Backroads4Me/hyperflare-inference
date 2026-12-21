@@ -167,3 +167,15 @@ pub fn inspect_graph(path: &Path, name: &str) -> Result<()> {
     }
     records.finish()
 }
+
+/// Expose Helios's cubin static stack analyzer for cross-crate export-to-load tests.
+pub fn kernel_stack_needs(
+    image: &[u8],
+) -> std::result::Result<std::collections::HashMap<String, Option<u64>>, String> {
+    super::stack_limit::kernel_stack_needs(image).map(|needs| {
+        needs
+            .into_iter()
+            .map(|(name, need)| (name, need.map(|n| n.bytes)))
+            .collect()
+    })
+}

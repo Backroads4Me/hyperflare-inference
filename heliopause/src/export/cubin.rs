@@ -396,9 +396,6 @@ fn reloc_stride_and_mercury(kind: u32) -> Option<(usize, bool)> {
 }
 
 fn is_supported_mercury_section(section: &Section, name: &[u8]) -> bool {
-    if is_debug_section(name) {
-        return true;
-    }
     match section.kind {
         SHT_CUDA_COMPAT => name == b".nv.compat",
         SHT_CUDA_MERC_SYMTAB => name == b".nv.merc.symtab",
@@ -784,7 +781,10 @@ fn parse_prunable_layout<'a>(
         if s.kind == SHT_CUDA_PROTOTYPE || name == b".nv.prototype" {
             return Ok(None);
         }
-        if is_mercury_section(s, name) && !is_supported_mercury_section(s, name) {
+        if !is_debug_section(name)
+            && is_mercury_section(s, name)
+            && !is_supported_mercury_section(s, name)
+        {
             return Ok(None);
         }
         sec_names.push(name);
@@ -898,7 +898,7 @@ fn parse_prunable_layout<'a>(
                     || (matches!(
                         s.kind,
                         SHT_CUDA_MERC_INFO | SHT_CUDA_MERC_REL | SHT_CUDA_MERC_RELA
-                    ) && s.link + 1 == ms
+                    ) && s.link.checked_add(1) == Some(ms)
                         && elf.sections[s.link].kind == SHT_CUDA_RESERVED_SHARED);
                 if !valid_link {
                     return Ok(None);
@@ -1050,53 +1050,51 @@ fn compute_reachable_text(
     }
 
     // Transitive closure over per-function relocations, callgraphs, and EIATTR_EXTERNS (0x0f).
-    loop {
-        let mut added = false;
-        let mut new_secs = Vec::new();
-        for &text_si in &keep_text {
-            if let Some(callees) = call_edges.get(&text_si) {
-                new_secs.extend(callees.iter().copied());
+    let mut worklist: Vec<usize> = keep_text.iter().copied().collect();
+    while let Some(text_si) = worklist.pop() {
+        let mut enqueue = |shx: usize| {
+            if keep_text.insert(shx) {
+                worklist.push(shx);
             }
-            if let Some(targets) = reloc_edges.get(&text_si) {
-                new_secs.extend(targets.iter().copied());
+        };
+        if let Some(callees) = call_edges.get(&text_si) {
+            for &shx in callees {
+                enqueue(shx);
             }
-            if let Some(info_secs) = info_for_text.get(&text_si) {
-                for &(info_si, is_merc) in info_secs {
-                    let sym_table = if is_merc { merc_syms } else { syms };
-                    let Some(records) = parse_eiattr_records(elf.contents(info_si)?) else {
-                        return Ok(None);
-                    };
-                    for rec in records {
-                        if rec.fmt == 4 && rec.attr == 0x0f {
-                            let payload = &rec.raw[4..];
-                            if payload.len() % 4 != 0 {
-                                return Ok(None);
-                            }
-                            for chunk in payload.chunks_exact(4) {
-                                let ext_sym = u32::from_le_bytes([
-                                    chunk[0], chunk[1], chunk[2], chunk[3],
-                                ]) as usize;
-                                if let Some(shx) = callee_text_section(
-                                    sym_table,
-                                    sec_names,
-                                    merc_text_to_std_text,
-                                    ext_sym,
-                                ) {
-                                    new_secs.push(shx);
-                                }
+        }
+        if let Some(targets) = reloc_edges.get(&text_si) {
+            for &shx in targets {
+                enqueue(shx);
+            }
+        }
+        if let Some(info_secs) = info_for_text.get(&text_si) {
+            for &(info_si, is_merc) in info_secs {
+                let sym_table = if is_merc { merc_syms } else { syms };
+                let Some(records) = parse_eiattr_records(elf.contents(info_si)?) else {
+                    return Ok(None);
+                };
+                for rec in records {
+                    if rec.fmt == 4 && rec.attr == 0x0f {
+                        let payload = &rec.raw[4..];
+                        if payload.len() % 4 != 0 {
+                            return Ok(None);
+                        }
+                        for chunk in payload.chunks_exact(4) {
+                            let ext_sym = u32::from_le_bytes([
+                                chunk[0], chunk[1], chunk[2], chunk[3],
+                            ]) as usize;
+                            if let Some(shx) = callee_text_section(
+                                sym_table,
+                                sec_names,
+                                merc_text_to_std_text,
+                                ext_sym,
+                            ) {
+                                enqueue(shx);
                             }
                         }
                     }
                 }
             }
-        }
-        for shx in new_secs {
-            if keep_text.insert(shx) {
-                added = true;
-            }
-        }
-        if !added {
-            break;
         }
     }
 
@@ -1349,7 +1347,8 @@ fn emit_pruned_cubin(
         let s = &elf.sections[old_si];
         let align = group_align[old_si];
         if is_nobits_kind(s.kind) {
-            new_offsets[old_si] = out.len().next_multiple_of(align);
+            pad_to(out, align);
+            new_offsets[old_si] = out.len();
             new_sizes[old_si] = s.size;
             return Ok(());
         }
@@ -1434,8 +1433,10 @@ fn emit_pruned_cubin(
             .map(|&si| elf.sections[si].align.max(1) as usize)
             .max()
             .unwrap_or(1);
-        let nobits_off = out.len().next_multiple_of(nobits_align);
-        let mut mem_cur = out.len();
+        let Some(nobits_off) = out.len().checked_next_multiple_of(nobits_align) else {
+            return Ok(None);
+        };
+        let mut mem_cur = nobits_off;
         for &old_si in &rw_alloc {
             let s = &elf.sections[old_si];
             if is_nobits_kind(s.kind) {
@@ -1444,7 +1445,13 @@ fn emit_pruned_cubin(
                 // rw_filesz (never advancing past e_shoff/EOF) while accumulating rw_memsz.
                 new_offsets[old_si] = nobits_off;
                 new_sizes[old_si] = s.size;
-                mem_cur = mem_cur.next_multiple_of(align) + s.size;
+                let Some(aligned) = mem_cur.checked_next_multiple_of(align) else {
+                    return Ok(None);
+                };
+                let Some(next) = aligned.checked_add(s.size) else {
+                    return Ok(None);
+                };
+                mem_cur = next;
             }
         }
         rw_memsz = mem_cur - rw_start;
@@ -1481,7 +1488,8 @@ fn emit_pruned_cubin(
                 s.kind,
                 SHT_CUDA_MERC_INFO | SHT_CUDA_MERC_REL | SHT_CUDA_MERC_RELA
             ) && merc_symtab_idx.is_some_and(|ms| {
-                s.link + 1 == ms && elf.sections[s.link].kind == SHT_CUDA_RESERVED_SHARED
+                s.link.checked_add(1) == Some(ms)
+                    && elf.sections[s.link].kind == SHT_CUDA_RESERVED_SHARED
             }) {
                 let Some(mapped) = old_to_new_sec[merc_symtab_idx.unwrap()] else {
                     return Ok(None);
@@ -1665,7 +1673,12 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
         let e_flags = number(image, 48, 4)? as u32;
         let note_idx = ((e_flags >> 24) & 0xff) as usize;
         if note_idx != 0
-            && (note_idx >= elf.sections.len() || elf.sections[note_idx].kind != SHT_NOTE)
+            && (note_idx >= elf.sections.len()
+                || elf.sections[note_idx].kind != SHT_NOTE
+                || !matches!(
+                    elf.string(elf.names, elf.sections[note_idx].name)?,
+                    b".note.nv.cuinfo" | b".note.nv.cuver"
+                ))
         {
             return Err(invalid("pruned cubin ABI-8 e_flags note index is invalid"));
         }
@@ -2882,6 +2895,47 @@ mod tests {
             strip_and_prune(&unrecognized_info, &keep).unwrap(),
             strip_debug(&unrecognized_info).unwrap()
         );
+
+        // Verify supported vs rejected Mercury (kind, name) allowlist arms including
+        // SHT_CUDA_LOCAL, SHT_PROGBITS, and SHT_NOBITS Mercury variants.
+        let sec = |kind: u32| Section {
+            name: 0,
+            kind,
+            flags: SHF_CUDA_MERCURY,
+            addr: 0,
+            offset: 0,
+            size: 0,
+            link: 0,
+            info: 0,
+            align: 1,
+            stride: 0,
+        };
+        for (kind, name) in [
+            (SHT_CUDA_LOCAL, b".nv.merc.nv.local.live_kernel".as_slice()),
+            (SHT_PROGBITS, b".nv.merc.text.live_kernel"),
+            (SHT_PROGBITS, b".nv.merc.nv.constant0.live_kernel"),
+            (SHT_PROGBITS, b".nv.merc.nv.global.init"),
+            (SHT_NOBITS, b".nv.merc.nv.global"),
+            (SHT_NOBITS, b".nv.merc.nv.shared.live_kernel"),
+            (SHT_NOBITS, b".nv.merc.nv.local.live_kernel"),
+        ] {
+            assert!(
+                is_supported_mercury_section(&sec(kind), name),
+                "expected ({kind:#x}, {}) to be supported",
+                String::from_utf8_lossy(name)
+            );
+        }
+        for (kind, name) in [
+            (SHT_CUDA_LOCAL, b".nv.merc.nv.shared.live_kernel".as_slice()),
+            (SHT_PROGBITS, b".nv.merc.unknown"),
+            (SHT_NOBITS, b".nv.merc.unknown"),
+        ] {
+            assert!(
+                !is_supported_mercury_section(&sec(kind), name),
+                "expected ({kind:#x}, {}) to be rejected",
+                String::from_utf8_lossy(name)
+            );
+        }
     }
 
     #[test]
@@ -2921,10 +2975,16 @@ mod tests {
         put(&mut bad_merc_cg, elf.sections[merc_cg].offset + 8 + 4, 3, 4);
         assert!(validate_pruned_cubin(&bad_merc_cg).is_err());
 
-        // Corrupt ABI-8 e_flags[31:24] to point at a non-NOTE section.
+        // Corrupt ABI-8 e_flags[31:24] to point at a non-NOTE section, and at a NOTE section
+        // whose name is neither .note.nv.cuinfo nor .note.nv.cuver.
         let mut bad_note_flags = pruned.clone();
         put(&mut bad_note_flags, 48, (1u64 << 24) | 0x0000_7802, 4);
         assert!(validate_pruned_cubin(&bad_note_flags).is_err());
+
+        let tkinfo = find_sec(b".note.nv.tkinfo");
+        let mut wrong_note_flags = pruned.clone();
+        put(&mut wrong_note_flags, 48, ((tkinfo as u64) << 24) | 0x0000_7802, 4);
+        assert!(validate_pruned_cubin(&wrong_note_flags).is_err());
 
         // Corrupt a NOBITS section sh_offset past EOF.
         let live_shared = find_sec(b".nv.shared.live_kernel");
@@ -3011,7 +3071,88 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires nvcc with Blackwell (sm_120/sm_121) support on PATH"]
+    fn pruning_pads_aligned_mercury_nobits_before_shoff_and_passes_helios_stack_limit() {
+        let keep = BTreeSet::from(["live_kernel"]);
+        for align in [128u64, 4096u64] {
+            let mut img = mercury_multi_kernel_cubin(MercuryReachabilityMode::MercCallgraph);
+            let shoff = number(&img, 40, 8).unwrap() as usize;
+            // Set .nv.merc.nv.shared.reserved.0 (sec 38, SHT_CUDA_RESERVED_SHARED) to a size
+            // exceeding the pruned tail headers and high alignment (128 B / 4096 B).
+            put(&mut img, shoff + 38 * 64 + 32, 8192, 8);
+            put(&mut img, shoff + 38 * 64 + 48, align, 8);
+
+            let pruned = strip_and_prune(&img, &keep).unwrap();
+            validate_pruned_cubin(&pruned).unwrap();
+            let elf = Elf::parse(&pruned).unwrap();
+            let pruned_shoff = number(&pruned, 40, 8).unwrap() as usize;
+            let reserved = elf
+                .sections
+                .iter()
+                .find(|s| {
+                    elf.string(elf.names, s.name).unwrap() == b".nv.merc.nv.shared.reserved.0"
+                })
+                .unwrap();
+            assert_eq!(reserved.size, 8192);
+            assert_eq!(reserved.offset % (align as usize), 0);
+            assert!(
+                reserved.offset <= pruned_shoff,
+                "align={align}: NOBITS offset {} exceeded e_shoff {pruned_shoff}",
+                reserved.offset
+            );
+            assert!(
+                reserved.offset + reserved.size > pruned.len(),
+                "test precondition: CUDA-NOBITS offset + size must exceed pruned image length"
+            );
+            helios_core::runtime_core::test_support::kernel_stack_needs(&pruned).unwrap();
+        }
+    }
+
+    #[test]
+    fn pruning_sizes_rw_memsz_from_aligned_nobits_offset_and_bails_on_overflow() {
+        let keep = BTreeSet::from(["live_kernel"]);
+        // Shrink .nv.global.init (19) and its alias .nv.merc.nv.global.init (37) to 4 bytes,
+        // and configure two surviving RW NOBITS sections: A (align=4, size=32) followed by
+        // B (align=64, size=4). Both share nobits_off = rw_start + 64, so rw_memsz must cover
+        // A's [64, 96) and B's aligned extent [128, 132).
+        let mut img = mercury_multi_kernel_cubin(MercuryReachabilityMode::MercCallgraph);
+        let shoff = number(&img, 40, 8).unwrap() as usize;
+        put(&mut img, shoff + 19 * 64 + 32, 4, 8);
+        put(&mut img, shoff + 37 * 64 + 32, 4, 8);
+        put(&mut img, shoff + 20 * 64 + 32, 32, 8);
+        put(&mut img, shoff + 20 * 64 + 48, 4, 8);
+        put(&mut img, shoff + 21 * 64 + 32, 4, 8);
+        put(&mut img, shoff + 21 * 64 + 44, 0, 4);
+        put(&mut img, shoff + 21 * 64 + 48, 64, 8);
+
+        let pruned = strip_and_prune(&img, &keep).unwrap();
+        let elf = Elf::parse(&pruned).unwrap();
+        let phoff = number(&pruned, 32, 8).unwrap() as usize;
+        let rw_p = phoff + 3 * 56;
+        let rw_off = number(&pruned, rw_p + 8, 8).unwrap() as usize;
+        let rw_filesz = number(&pruned, rw_p + 32, 8).unwrap() as usize;
+        let rw_memsz = number(&pruned, rw_p + 40, 8).unwrap() as usize;
+        assert_eq!(rw_filesz, 4);
+        assert_eq!(rw_memsz, 132);
+        for name in [b".nv.shared.live_kernel".as_slice(), b".nv.shared.dead_kernel"] {
+            let sec = elf
+                .sections
+                .iter()
+                .find(|s| elf.string(elf.names, s.name).unwrap() == name)
+                .unwrap();
+            assert_eq!(sec.offset, rw_off + 64);
+            assert!(sec.offset - rw_off + sec.size <= rw_memsz);
+        }
+
+        // Huge malformed RW NOBITS size must bail cleanly to strip_debug without overflow panic.
+        put(&mut img, shoff + 20 * 64 + 32, u64::MAX, 8);
+        assert_eq!(
+            strip_and_prune(&img, &keep).unwrap(),
+            strip_debug(&img).unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires nvcc with Blackwell (sm_103/sm_110/sm_120/sm_121) support on PATH"]
     fn real_blackwell_mercury_cubins_prune_and_validate() {
         use std::process::Command;
 
@@ -3021,20 +3162,23 @@ mod tests {
             &cu,
             r#"
 __device__ float shared_lut[16] = {1.0f, 2.0f, 3.0f, 4.0f};
+__device__ float bss_scratch[1024];
 __constant__ float const_lut[8] = {0.5f, 1.5f, 2.5f, 3.5f};
 
 __noinline__ __device__ float helper_fn(float x, int idx) {
-    return x * shared_lut[idx & 15] + const_lut[idx & 7];
+    return x * shared_lut[idx & 15] + const_lut[idx & 7] + bss_scratch[idx & 1023];
 }
 
 extern "C" __global__ void live_kernel(const float* in, float* out, int n) {
-    __shared__ float smem[64];
+    __shared__ float smem[2048];
+    volatile float live_local[16];
     int tid = threadIdx.x;
     int gid = blockIdx.x * blockDim.x + tid;
-    if (tid < 64) smem[tid] = (gid < n) ? in[gid] : 0.0f;
+    if (tid < 2048) smem[tid] = (gid < n) ? in[gid] : 0.0f;
     __syncthreads();
     if (gid < n) {
-        out[gid] = helper_fn(smem[tid & 63], gid);
+        for (int i = 0; i < 16; ++i) live_local[i] = smem[(tid + i) & 2047];
+        out[gid] = helper_fn(live_local[tid & 15], gid);
     }
 }
 
@@ -3163,6 +3307,19 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
                     disasm.status.success(),
                     "{arch} ({tag}): nvdisasm failed: {}",
                     String::from_utf8_lossy(&disasm.stderr)
+                );
+                let stack_needs =
+                    helios_core::runtime_core::test_support::kernel_stack_needs(&pruned)
+                        .unwrap_or_else(|err| {
+                            panic!("{arch} ({tag}): Helios stack_limit rejected pruned cubin: {err}")
+                        });
+                assert!(
+                    stack_needs.get("live_kernel").copied().flatten().is_some(),
+                    "{arch} ({tag}): expected bounded stack need for live_kernel, got {stack_needs:?}"
+                );
+                assert!(
+                    !stack_needs.contains_key("dead_kernel"),
+                    "{arch} ({tag}): dead_kernel remained in stack_limit analysis"
                 );
                 println!(
                     "{arch} ({tag}): raw={} B -> stripped={} B -> pruned={} B ({:.1}% vs stripped)",
