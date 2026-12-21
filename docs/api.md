@@ -1111,11 +1111,17 @@ questions over a string/object/array `state`, returning `model`, `answers`
 (confidence via [Jev formulas](https://docs.typesafe.ai/confidence), first-option
 tie break, singleton confidence 1; uncalibrated), and `usage: {input_tokens,
 output_tokens}` (HTTP 422 `detail` on schema errors; 400 on malformed JSON or
-unsupported cores). Questions run sequentially after a shared state message
-(reusing prefix) with thinking disabled where supported, an `Answer:` cue, and
-verified single-token labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via
-one-token `logprob_token_ids` (requires explicit-ID logprob inputs). PNG/JPEG
-image assets require `TypeSafe-Danger-Zone-Images: true`, a vision core, and
+unsupported cores). Decision scoring requires explicit-ID generation logprobs:
+a core whose manifest declares `logprob_token_ids` (non-zero
+`logprob_token_id_capacity`). Standard exported text cores include
+`logprob_token_ids` by default. `--prompt-logprobs` is not required; it only
+adds prompt-scoring graphs and buffers. Cores without `logprob_token_ids` return
+HTTP 400.
+Questions run sequentially after a shared state message (reusing prefix) with
+thinking disabled where supported, an `Answer:` cue, and verified single-token
+labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token
+`logprob_token_ids`. PNG/JPEG image assets require
+`TypeSafe-Danger-Zone-Images: true`, a vision core, and
 base64 or uncompressed `multipart/form-data` (`request` JSON part first,
 uniquely named image parts each referenced once; `part` takes precedence over
 `data_base64`; unused assets are rejected; compressed multipart returns
@@ -1134,7 +1140,11 @@ generated read tokens (`input_tokens_details.cached_tokens`,
 `output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction
 text spelling control tokens tokenizes as ordinary text, and every label is
 verified against the rendered prompt suffix to encode as one additional
-non-special token.
+non-special token. Decision scoring requires the same explicit-ID generation
+logprob capability as `POST /v1/systemone`: a core whose manifest declares
+`logprob_token_ids` (non-zero `logprob_token_id_capacity`), which standard
+exported text cores include by default. `--prompt-logprobs` is not required,
+and cores without `logprob_token_ids` return HTTP 400.
 
 ## Transactional continuations (HTTP/2 gRPC)
 
