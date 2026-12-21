@@ -87,7 +87,7 @@ pub enum Command {
     /// Run the interactive coding agent against a Flare server.
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Code {
-        /// Arguments forwarded directly to the `flare-code` executable.
+        /// Arguments passed directly to the built-in `flare-code` CLI.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARG")]
         args: Vec<std::ffi::OsString>,
     },

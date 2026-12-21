@@ -77,6 +77,8 @@ pub struct StoredMessage {
     pub tool_name: Option<String>,
     #[serde(default)]
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_urls: Vec<String>,
 }
 
 /// Persistent client session record stored outside the workspace under XDG data storage.
@@ -86,6 +88,12 @@ pub struct SessionRecord {
     pub continuation_id: String,
     pub git_tree_oid: Option<String>,
     pub model_id: String,
+    /// SHA-256 fingerprint of message 0 (system prompt) and the static session tool catalog used
+    /// when `continuation_id` was created. When absent or mismatched on resume/rewind, the
+    /// continuation is rebuilt from `transcript_fallback` so tool schemas and system instructions
+    /// stay in sync across client upgrades and capability changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_fingerprint: Option<String>,
     pub created_unix_ms: u64,
     pub updated_unix_ms: u64,
     pub title: String,
@@ -575,6 +583,7 @@ mod tests {
             continuation_id: "cont-1".into(),
             git_tree_oid: Some("a".repeat(40)),
             model_id: "model-a".into(),
+            prefix_fingerprint: None,
             created_unix_ms: 1000,
             updated_unix_ms: 1000,
             title: "First task".into(),
@@ -586,6 +595,7 @@ mod tests {
                 tool_call_id: None,
                 tool_name: None,
                 is_error: false,
+                image_urls: Vec::new(),
             }],
             checkpoints: vec![TurnCheckpoint {
                 turn_index: 0,
@@ -601,6 +611,7 @@ mod tests {
             continuation_id: "cont-2".into(),
             git_tree_oid: None,
             model_id: "model-a".into(),
+            prefix_fingerprint: None,
             created_unix_ms: 2000,
             updated_unix_ms: 2500,
             title: "Second task".into(),

@@ -10,16 +10,13 @@ publish = false
 name = "flare_code"
 path = "src/lib.rs"
 
-[[bin]]
-name = "flare-code"
-path = "src/main.rs"
-
 [dependencies]
 tokio = { version = "1.53", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal", "io-util"] }
 tonic = { version = "0.14", default-features = false, features = ["channel", "router", "codegen"] }
 tonic-prost = "0.14"
 prost = "0.14"
-ureq = "3"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 regex = "1"
 ignore = "0.4"
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }

@@ -284,11 +284,7 @@ fn build_systemone_prompt(action: &SafetyAction) -> (Value, &'static str, &'stat
 
 fn post_systemone_noul(url: &str, api_key: Option<&str>, payload: &Value) -> Result<f64, String> {
     let bytes = serde_json::to_vec(payload).map_err(|err| err.to_string())?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(SCREEN_HTTP_TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent = crate::client::build_http_agent(SCREEN_HTTP_TIMEOUT);
     let mut request = agent
         .post(url)
         .header("Content-Type", "application/json")

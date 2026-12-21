@@ -2,8 +2,9 @@
 //! mDNS/DNS-SD advertisement for HTTP serving endpoints and Orbit agents.
 //!
 //! A serving process registers one `_ai-gateway._tcp.local.` instance while its HTTP listener is
-//! bound to a non-loopback address, unless advertisement is disabled, following the DNS-SD profile
-//! of `draft-su-ai-gateway-discovery-00`. A resident Orbit agent (`flare agent`) registers one
+//! active (including loopback-only advertisement on the loopback interface for same-machine
+//! discovery), unless advertisement is disabled, following the DNS-SD profile of
+//! `draft-su-ai-gateway-discovery-00`. A resident Orbit agent (`flare agent`) registers one
 //! `_flare-agent._tcp.local.` instance on non-loopback addresses unless `--no-mdns` is set, and
 //! `flare orbit discover` / `flare orbit pair` browse that service type. `docs/api.md` specifies
 //! both profiles.
@@ -91,7 +92,7 @@ pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<Str
 pub enum Scope {
     /// Every address of the selected families on a non-loopback interface.
     Interfaces { ipv4: bool, ipv6: bool },
-    /// One non-loopback address, on the interface that holds it.
+    /// One address (including loopback for same-machine discovery), on the interface that holds it.
     Address(IpAddr),
 }
 
@@ -112,11 +113,14 @@ impl Scope {
     }
 }
 
-/// The scope for a listener bound to `bind`; a loopback listener is not advertised.
-/// `ipv6_wildcard_accepts_ipv4` states whether a `::` listener also accepts IPv4 connections.
+/// The scope for a listener bound to `bind`.
+///
+/// Wildcard listeners (`0.0.0.0`, `::`) advertise on non-loopback interfaces; specific binds —
+/// including loopback (`127.0.0.1`, `::1`) for same-machine discovery — advertise strictly on the
+/// interface owning that bound address. `ipv6_wildcard_accepts_ipv4` states whether a `::`
+/// listener also accepts IPv4 connections.
 pub fn scope(bind: IpAddr, ipv6_wildcard_accepts_ipv4: bool) -> Option<Scope> {
     match bind.to_canonical() {
-        bind if bind.is_loopback() => None,
         IpAddr::V4(bind) if bind.is_unspecified() => Some(Scope::Interfaces {
             ipv4: true,
             ipv6: false,
@@ -168,7 +172,8 @@ impl Advertisement {
         })
     }
 
-    /// Advertises `endpoint`, or returns `None` when its address is a loopback address.
+    /// Advertises `endpoint`, or returns `None` when its address has no publishable scope (such as
+    /// link-local IPv6).
     pub fn register(endpoint: &Endpoint) -> Result<Option<Self>, String> {
         let Some(scope) = scope(endpoint.address.ip(), ipv6_wildcard_accepts_ipv4()) else {
             return Ok(None);
@@ -463,6 +468,9 @@ pub struct AgentAdvertisement {
 fn build_agent_service_info(
     endpoint: &AgentEndpoint,
 ) -> Result<Option<(Scope, ServiceInfo)>, String> {
+    if endpoint.address.ip().to_canonical().is_loopback() {
+        return Ok(None);
+    }
     let Some(scope) = scope(endpoint.address.ip(), ipv6_wildcard_accepts_ipv4()) else {
         return Ok(None);
     };
@@ -670,14 +678,41 @@ mod tests {
     }
 
     #[test]
-    fn loopback_binds_are_not_advertised() {
-        for bind in ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"] {
-            let bind: IpAddr = bind.parse().unwrap();
-            assert_eq!(scope(bind, true), None, "{bind}");
-            assert_eq!(scope(bind, false), None, "{bind}");
+    fn loopback_binds_advertise_strictly_on_loopback() {
+        for (raw, canonical) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("127.8.9.10", "127.8.9.10"),
+            ("::1", "::1"),
+            ("::ffff:127.0.0.1", "127.0.0.1"),
+        ] {
+            let bind: IpAddr = raw.parse().unwrap();
+            let expected: IpAddr = canonical.parse().unwrap();
+            let sc = scope(bind, true).expect("loopback scope");
+            assert_eq!(sc, Scope::Address(expected), "{raw}");
+            assert_eq!(scope(bind, false), Some(Scope::Address(expected)), "{raw}");
+            assert!(sc.publishes(expected));
+            assert!(!sc.publishes(LAN_V4));
+            assert!(!sc.publishes(LAN_V6));
         }
-        let registered = Advertisement::register(&endpoint("127.0.0.1:8000".parse().unwrap()));
-        assert!(registered.unwrap().is_none());
+
+        // End-to-end loopback registration + same-machine browse on `127.0.0.1`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep = started(&listener);
+        let adv = Advertisement::register(&ep)
+            .expect("loopback advertisement register")
+            .expect("loopback advertisement must be active");
+        let browser = ServiceDaemon::new().unwrap();
+        let events = browser.browse(SERVICE_TYPE).unwrap();
+        let found = resolved(&events, &adv.fullname);
+        assert_eq!(found.port, ep.address.port());
+        assert!(
+            found
+                .addresses
+                .iter()
+                .all(|a| a.to_ip_addr() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        drop(adv);
+        let _ = browser.shutdown();
     }
 
     #[test]

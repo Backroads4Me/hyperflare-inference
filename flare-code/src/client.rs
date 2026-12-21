@@ -37,8 +37,11 @@ pub const AI_GATEWAY_SERVICE_TYPE: &str = "_ai-gateway._tcp.local.";
 pub const DEFAULT_LOOPBACK_URL: &str = "http://127.0.0.1:8000";
 
 const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+/// Default mDNS browse window when discovering all advertised `_ai-gateway._tcp.local.` servers.
+pub const DEFAULT_MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1200);
 const MDNS_BROWSE_TIMEOUT: Duration = Duration::from_millis(1500);
 const MDNS_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+const CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const WAKE_HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -137,6 +140,7 @@ pub struct DiscoveredService {
     pub port: u16,
     pub protocols: Vec<String>,
     pub product: String,
+    pub server_id: String,
     pub tls: bool,
     pub path: String,
 }
@@ -145,6 +149,7 @@ impl DiscoveredService {
     fn from_resolved(service: &ResolvedService) -> Self {
         let mut protocols = Vec::new();
         let mut product = String::new();
+        let mut server_id = String::new();
         let mut tls = false;
         let mut path = "/".to_owned();
         for prop in service.txt_properties.iter() {
@@ -158,6 +163,7 @@ impl DiscoveredService {
                         .collect();
                 }
                 "product" => product = prop.val_str().trim().to_ascii_lowercase(),
+                "id" => server_id = prop.val_str().trim().to_owned(),
                 "tls" => tls = prop.val_str().trim() == "1",
                 "path" => {
                     let raw = prop.val_str().trim();
@@ -179,9 +185,19 @@ impl DiscoveredService {
             port: service.port,
             protocols,
             product,
+            server_id,
             tls,
             path,
         }
+    }
+
+    /// Friendly instance label stripped of the `._ai-gateway._tcp.local.` service suffix.
+    pub fn instance_name(&self) -> String {
+        let suffix = format!(".{AI_GATEWAY_SERVICE_TYPE}");
+        self.fullname
+            .strip_suffix(&suffix)
+            .unwrap_or(self.fullname.trim_end_matches('.'))
+            .to_owned()
     }
 
     pub fn supports_continuations_grpc(&self) -> bool {
@@ -275,6 +291,234 @@ pub fn normalize_base_url(raw: &str) -> Result<String, ClientError> {
     Ok(with_scheme)
 }
 
+/// Discovered Flare server endpoint enriched with live `GetCapabilities` metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredServer {
+    pub name: String,
+    pub url: String,
+    pub model_id: String,
+    pub server_id: String,
+    pub product: String,
+    pub supports_continuations_grpc: bool,
+    pub supports_vision: bool,
+    pub strict_tools_active: bool,
+    pub max_model_len: u64,
+    pub is_local: bool,
+    pub reachable: bool,
+}
+
+/// Outcome of resolving which discovered Flare server to connect to at startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupServerSelection {
+    /// Unambiguous selection (matched saved `(server, model)` or only one reachable server).
+    Selected(DiscoveredServer),
+    /// Multiple reachable Flare servers found and the saved `(server, model)` did not match any.
+    Multiple(Vec<DiscoveredServer>),
+    /// No reachable Flare servers found on localhost or mDNS.
+    NoneFound,
+}
+
+/// Selects a startup server from `servers` using the user's saved `(server, model)` preference.
+///
+/// When both a saved server (`last_url` or `last_name`) and `last_model` are present, any
+/// reachable discovered server matching that server and loaded model is automatically selected.
+/// Otherwise a single reachable server auto-selects, while multiple candidates return
+/// [`StartupServerSelection::Multiple`] for interactive selection.
+pub fn select_startup_server(
+    servers: &[DiscoveredServer],
+    last_url: Option<&str>,
+    last_name: Option<&str>,
+    last_model: Option<&str>,
+) -> StartupServerSelection {
+    let reachable: Vec<DiscoveredServer> =
+        servers.iter().filter(|s| s.reachable).cloned().collect();
+    let pool = if reachable.is_empty() {
+        servers.to_vec()
+    } else {
+        reachable
+    };
+    if pool.is_empty() {
+        return StartupServerSelection::NoneFound;
+    }
+
+    let want_model = last_model.map(str::trim).filter(|s| !s.is_empty());
+    let want_url = last_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/'));
+    let want_name = last_name.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(model) = want_model
+        && (want_url.is_some() || want_name.is_some())
+        && let Some(matched) = pool.iter().find(|srv| {
+            srv.model_id == model
+                && (want_url.is_some_and(|u| srv.url.trim_end_matches('/') == u)
+                    || want_name.is_some_and(|n| srv.name.eq_ignore_ascii_case(n)))
+        })
+    {
+        return StartupServerSelection::Selected(matched.clone());
+    }
+
+    if pool.len() == 1 {
+        return StartupServerSelection::Selected(pool.into_iter().next().unwrap());
+    }
+
+    StartupServerSelection::Multiple(pool)
+}
+
+fn local_hostname_label() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    #[cfg(not(target_os = "linux"))]
+    let raw = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let short = trimmed.split('.').next().unwrap_or(trimmed).trim();
+    (!short.is_empty()).then(|| short.to_ascii_lowercase())
+}
+
+fn deduplicate_local_and_mdns(
+    mut servers: Vec<DiscoveredServer>,
+    local_host: Option<&str>,
+) -> Vec<DiscoveredServer> {
+    if let Some(local_idx) = servers
+        .iter()
+        .position(|s| s.is_local && s.url == DEFAULT_LOOPBACK_URL)
+    {
+        let local_model = servers[local_idx].model_id.clone();
+        let host_prefix = local_host.map(|h| format!("{h}:8000"));
+        let dup_mdns_idx = servers.iter().enumerate().find_map(|(idx, s)| {
+            if idx == local_idx || s.is_local {
+                return None;
+            }
+            let same_model = !local_model.is_empty() && s.model_id == local_model;
+            let same_host_port = host_prefix
+                .as_deref()
+                .is_some_and(|p| s.name.to_ascii_lowercase().starts_with(p));
+            (same_model && same_host_port).then_some(idx)
+        });
+        if let Some(mdns_idx) = dup_mdns_idx {
+            // Keep the mDNS advertisement (friendly host name + LAN URL) and mark it local so
+            // the same `flare run --host 0.0.0.0` process never appears twice.
+            servers[mdns_idx].is_local = true;
+            servers.remove(local_idx);
+        }
+    }
+
+    servers.sort_by(|a, b| {
+        b.supports_continuations_grpc
+            .cmp(&a.supports_continuations_grpc)
+            .then_with(|| b.reachable.cmp(&a.reachable))
+            .then_with(|| (b.product == "flare").cmp(&(a.product == "flare")))
+            .then_with(|| b.is_local.cmp(&a.is_local))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.url.cmp(&b.url))
+    });
+    servers
+}
+
+async fn probe_server_capabilities(
+    mut candidate: DiscoveredServer,
+    api_key: Option<String>,
+) -> DiscoveredServer {
+    let probe_url = candidate.url.clone();
+    let res = tokio::time::timeout(CAPABILITY_PROBE_TIMEOUT, async move {
+        let client = FlareClient::connect(probe_url, api_key).await?;
+        client.get_capabilities().await
+    })
+    .await;
+    if let Ok(Ok(caps)) = res {
+        candidate.reachable = true;
+        candidate.supports_continuations_grpc = true;
+        candidate.model_id = caps.model_id;
+        candidate.supports_vision = caps.supports_vision;
+        candidate.strict_tools_active = caps.strict_tools && caps.speculative_grammar_delivery;
+        candidate.max_model_len = u64::from(caps.max_model_len);
+    }
+    candidate
+}
+
+/// Discovers all reachable Flare servers on the local network (`_ai-gateway._tcp.local.` mDNS)
+/// and on `http://127.0.0.1:8000`, probing `GetCapabilities` concurrently for each endpoint.
+pub async fn discover_servers(
+    api_key: Option<&str>,
+    mdns_timeout: Duration,
+) -> Vec<DiscoveredServer> {
+    let mdns_task = tokio::task::spawn_blocking(move || {
+        browse_all_mdns_gateways(mdns_timeout).unwrap_or_default()
+    });
+    let local_task = tokio::task::spawn_blocking(|| {
+        probe_health_sync(DEFAULT_LOOPBACK_URL, LOCAL_PROBE_TIMEOUT).is_ok()
+    });
+
+    let (mdns_res, local_res) = tokio::join!(mdns_task, local_task);
+    let mdns_services = mdns_res.unwrap_or_default();
+    let local_alive = local_res.unwrap_or(false);
+
+    let mut raw_candidates: Vec<DiscoveredServer> = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+
+    for svc in mdns_services {
+        let Some(url) = svc.to_url() else {
+            continue;
+        };
+        if !seen_urls.insert(url.clone()) {
+            continue;
+        }
+        raw_candidates.push(DiscoveredServer {
+            name: svc.instance_name(),
+            url,
+            model_id: String::new(),
+            server_id: svc.server_id.clone(),
+            product: svc.product.clone(),
+            supports_continuations_grpc: svc.supports_continuations_grpc(),
+            supports_vision: false,
+            strict_tools_active: false,
+            max_model_len: 0,
+            is_local: false,
+            reachable: false,
+        });
+    }
+
+    if local_alive && seen_urls.insert(DEFAULT_LOOPBACK_URL.to_owned()) {
+        raw_candidates.push(DiscoveredServer {
+            name: "localhost:8000".into(),
+            url: DEFAULT_LOOPBACK_URL.to_owned(),
+            model_id: String::new(),
+            server_id: String::new(),
+            product: "flare".into(),
+            supports_continuations_grpc: true,
+            supports_vision: false,
+            strict_tools_active: false,
+            max_model_len: 0,
+            is_local: true,
+            reachable: false,
+        });
+    }
+
+    let key = api_key.map(str::to_owned);
+    let mut handles = Vec::with_capacity(raw_candidates.len());
+    for cand in raw_candidates {
+        let k = key.clone();
+        handles.push(tokio::spawn(async move {
+            probe_server_capabilities(cand, k).await
+        }));
+    }
+    let mut probed = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Ok(srv) = handle.await {
+            probed.push(srv);
+        }
+    }
+
+    let host = local_hostname_label();
+    deduplicate_local_and_mdns(probed, host.as_deref())
+}
+
 /// Resolves the target Flare server URL.
 ///
 /// When `explicit_url` is provided, it is normalized and returned directly. Otherwise this probes
@@ -296,12 +540,20 @@ pub fn discover_server(explicit_url: Option<&str>) -> Result<String, ClientError
     )))
 }
 
-fn probe_health_sync(base_url: &str, timeout: Duration) -> Result<HealthStatus, ClientError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+/// Constructs a `ureq::Agent` with `ring` installed as the process default `rustls`
+/// `CryptoProvider`, sharing `flare`'s TLS stack without pulling in `aws-lc-sys`.
+pub(crate) fn build_http_agent(timeout: Duration) -> ureq::Agent {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .build()
-        .into();
+        .into()
+}
+
+fn probe_health_sync(base_url: &str, timeout: Duration) -> Result<HealthStatus, ClientError> {
+    let agent = build_http_agent(timeout);
     let url = format!("{base_url}/health");
     let mut response = agent.get(&url).call().map_err(|err| ClientError::Http {
         url: url.clone(),
@@ -329,6 +581,17 @@ fn probe_health_sync(base_url: &str, timeout: Duration) -> Result<HealthStatus, 
 }
 
 fn browse_mdns_gateways(timeout: Duration) -> Result<Vec<DiscoveredService>, ClientError> {
+    browse_mdns_gateways_inner(timeout, true)
+}
+
+fn browse_all_mdns_gateways(timeout: Duration) -> Result<Vec<DiscoveredService>, ClientError> {
+    browse_mdns_gateways_inner(timeout, false)
+}
+
+fn browse_mdns_gateways_inner(
+    timeout: Duration,
+    stop_on_first_preferred: bool,
+) -> Result<Vec<DiscoveredService>, ClientError> {
     let daemon = ServiceDaemon::new().map_err(|err| ClientError::Discovery(err.to_string()))?;
     let receiver = daemon
         .browse(AI_GATEWAY_SERVICE_TYPE)
@@ -346,7 +609,7 @@ fn browse_mdns_gateways(timeout: Duration) -> Result<Vec<DiscoveredService>, Cli
                     && svc.preferred_ip().is_some_and(|ip| ip.is_ipv4());
                 services.retain(|existing| existing.fullname != svc.fullname);
                 services.push(svc);
-                if found_preferred {
+                if stop_on_first_preferred && found_preferred {
                     break;
                 }
             }
@@ -607,11 +870,7 @@ impl FlareClient {
         timeout: Duration,
     ) -> Result<String, ClientError> {
         tokio::task::spawn_blocking(move || {
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .timeout_global(Some(timeout))
-                .http_status_as_error(false)
-                .build()
-                .into();
+            let agent = build_http_agent(timeout);
             let mut request = agent.get(&url).header("Accept", "application/json");
             if let Some(key) = api_key {
                 request = request.header("Authorization", &format!("Bearer {key}"));
@@ -656,11 +915,7 @@ impl FlareClient {
             message: err.to_string(),
         })?;
         tokio::task::spawn_blocking(move || {
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .timeout_global(Some(timeout))
-                .http_status_as_error(false)
-                .build()
-                .into();
+            let agent = build_http_agent(timeout);
             let mut request = agent
                 .post(&url)
                 .header("Content-Type", "application/json")
@@ -713,6 +968,7 @@ mod tests {
             port: 8000,
             protocols: vec!["chat-completions".into()],
             product: "flare".into(),
+            server_id: String::new(),
             tls: false,
             path: "/".into(),
         };
@@ -722,6 +978,7 @@ mod tests {
             port: 8001,
             protocols: vec!["chat-completions".into(), "continuations-grpc".into()],
             product: "flare".into(),
+            server_id: String::new(),
             tls: false,
             path: "/".into(),
         };
@@ -734,6 +991,7 @@ mod tests {
             port: 8002,
             protocols: vec!["continuations-grpc".into()],
             product: "flare".into(),
+            server_id: String::new(),
             tls: false,
             path: "/".into(),
         };
@@ -745,6 +1003,90 @@ mod tests {
         assert_eq!(
             select_discovered_endpoint(&[generic_v4, grpc_v6, grpc_dual]).as_deref(),
             Some("http://192.168.1.30:8002")
+        );
+    }
+
+    #[test]
+    fn startup_server_selection_honors_sticky_server_and_model_and_deduplicates_local() {
+        let s1 = DiscoveredServer {
+            name: "pulsar:8000".into(),
+            url: "http://192.168.1.10:8000".into(),
+            model_id: "deepseek-v4".into(),
+            server_id: "aaa".into(),
+            product: "flare".into(),
+            supports_continuations_grpc: true,
+            supports_vision: true,
+            strict_tools_active: true,
+            max_model_len: 1_048_576,
+            is_local: false,
+            reachable: true,
+        };
+        let s2 = DiscoveredServer {
+            name: "orion:8000".into(),
+            url: "http://192.168.1.20:8000".into(),
+            model_id: "qwen-coder".into(),
+            server_id: "bbb".into(),
+            product: "flare".into(),
+            supports_continuations_grpc: true,
+            supports_vision: false,
+            strict_tools_active: true,
+            max_model_len: 262_144,
+            is_local: false,
+            reachable: true,
+        };
+        let local_dup = DiscoveredServer {
+            name: "localhost:8000".into(),
+            url: DEFAULT_LOOPBACK_URL.into(),
+            model_id: "deepseek-v4".into(),
+            server_id: String::new(),
+            product: "flare".into(),
+            supports_continuations_grpc: true,
+            supports_vision: true,
+            strict_tools_active: true,
+            max_model_len: 1_048_576,
+            is_local: true,
+            reachable: true,
+        };
+
+        // Same-host mDNS advertisement merges with localhost:8000 when model matches.
+        let deduped = deduplicate_local_and_mdns(
+            vec![s1.clone(), s2.clone(), local_dup],
+            Some("pulsar"),
+        );
+        assert_eq!(deduped.len(), 2);
+        assert!(deduped.iter().any(|s| s.name == "pulsar:8000" && s.is_local));
+        assert!(!deduped.iter().any(|s| s.name == "localhost:8000"));
+
+        // Exact sticky `(server, model)` match auto-selects even when multiple servers exist.
+        assert_eq!(
+            select_startup_server(
+                &deduped,
+                Some("http://192.168.1.20:8000"),
+                Some("orion:8000"),
+                Some("qwen-coder"),
+            ),
+            StartupServerSelection::Selected(s2.clone())
+        );
+
+        // If the saved server now runs a DIFFERENT model, fall back to Multiple so user chooses.
+        assert!(matches!(
+            select_startup_server(
+                &deduped,
+                Some("http://192.168.1.20:8000"),
+                Some("orion:8000"),
+                Some("old-model"),
+            ),
+            StartupServerSelection::Multiple(list) if list.len() == 2
+        ));
+
+        // Single server auto-selects without prompting.
+        assert_eq!(
+            select_startup_server(std::slice::from_ref(&s2), None, None, None),
+            StartupServerSelection::Selected(s2)
+        );
+        assert_eq!(
+            select_startup_server(&[], None, None, None),
+            StartupServerSelection::NoneFound
         );
     }
 

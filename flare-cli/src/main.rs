@@ -86,7 +86,20 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         return Ok(std::process::ExitCode::SUCCESS);
     }
     if let cli::Command::Code { args } = &parsed.command {
-        return delegate_code(parsed.config.as_deref(), args);
+        #[cfg(target_os = "linux")]
+        {
+            return Ok(flare_code::cli::run_for_flare_cli(
+                parsed.config.as_deref(),
+                args,
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = args;
+            return Err(
+                "`flare code` requires Linux with unprivileged user namespaces (overlayfs)".into(),
+            );
+        }
     }
     let home = environment::home_directory()?;
     let config_path = parsed
@@ -1256,61 +1269,6 @@ unsafe extern "system" fn stop_console(event: u32) -> i32 {
     }
 }
 
-fn resolve_code_executable(current_exe: Option<&std::path::Path>) -> std::path::PathBuf {
-    let binary = format!("flare-code{}", std::env::consts::EXE_SUFFIX);
-    if let Some(dir) = current_exe.and_then(std::path::Path::parent) {
-        let sibling = dir.join(&binary);
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    std::path::PathBuf::from(binary)
-}
-
-fn delegate_code(
-    config: Option<&std::path::Path>,
-    args: &[std::ffi::OsString],
-) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
-    let current = std::env::current_exe().ok();
-    let executable = resolve_code_executable(current.as_deref());
-    let mut command = std::process::Command::new(&executable);
-    if let Some(path) = config {
-        command.arg("--config").arg(path);
-    }
-    command.args(args);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let error = command.exec();
-        if error.kind() == std::io::ErrorKind::NotFound {
-            return Err(format!(
-                "could not find `flare-code` executable ({}): build or install `flare-code` next to `flare` or on PATH",
-                executable.display()
-            )
-            .into());
-        }
-        Err(format!("failed to execute `{}`: {error}", executable.display()).into())
-    }
-    #[cfg(not(unix))]
-    {
-        let status = command.status().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                format!(
-                    "could not find `flare-code` executable ({}): build or install `flare-code` next to `flare` or on PATH",
-                    executable.display()
-                )
-            } else {
-                format!("failed to execute `{}`: {error}", executable.display())
-            }
-        })?;
-        match status.code() {
-            Some(0) => Ok(std::process::ExitCode::SUCCESS),
-            Some(code) => std::process::exit(code),
-            None => Ok(std::process::ExitCode::FAILURE),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1814,30 +1772,5 @@ mod tests {
             nvlink_pairs: Vec::new(),
         };
         assert!(super::resolve_core_gpus(Some(&too_few), Some(cand), None, 2).is_err());
-    }
-
-    #[test]
-    fn resolve_code_executable_prefers_sibling_then_falls_back_to_path() {
-        let dir = std::env::temp_dir().join(format!(
-            "flare-cli-code-resolve-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let fake_flare = dir.join(format!("flare{}", std::env::consts::EXE_SUFFIX));
-        let binary_name = format!("flare-code{}", std::env::consts::EXE_SUFFIX);
-
-        // Without a sibling binary, fall back to PATH lookup.
-        assert_eq!(
-            super::resolve_code_executable(Some(&fake_flare)),
-            std::path::PathBuf::from(&binary_name)
-        );
-
-        // With a sibling binary present, prefer it over PATH.
-        let sibling = dir.join(&binary_name);
-        std::fs::write(&sibling, b"").unwrap();
-        assert_eq!(super::resolve_code_executable(Some(&fake_flare)), sibling);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

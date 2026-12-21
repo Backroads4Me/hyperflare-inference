@@ -16,7 +16,7 @@ pub use crate::grammar::{
     build_worker_return_schema,
 };
 use crate::{
-    tools::{CodePin, HydratedPin},
+    tools::{CodePin, HydratedImagePin, HydratedPin, ImagePin, format_binary_size},
     workspace::{MergeConflict, WorkspaceDiff},
 };
 
@@ -58,9 +58,11 @@ pub struct WorkerReturn {
     pub summary: String,
     #[serde(default)]
     pub pins: Vec<CodePin>,
+    #[serde(default)]
+    pub image_pins: Vec<ImagePin>,
 }
 
-/// Complete outcome of executing one `explore(question)` call or `/probe <question>` command.
+/// Complete outcome of executing one `explore(question)` call or `/btw <question>` command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExploreResult {
     pub question: String,
@@ -68,6 +70,10 @@ pub struct ExploreResult {
     pub summary: String,
     pub pins: Vec<HydratedPin>,
     pub dropped_pins: usize,
+    #[serde(default)]
+    pub image_pins: Vec<HydratedImagePin>,
+    #[serde(default)]
+    pub dropped_image_pins: usize,
     pub deleted_continuations: usize,
     pub formatted: String,
 }
@@ -87,11 +93,13 @@ pub fn parse_explore_args(arguments_json: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-/// Parses `{"task": "..."}` arguments for `modify`.
-pub fn parse_modify_args(arguments_json: &str) -> Result<String, String> {
+/// Parses `{"task": "...", "persist_all": true | false | null}` arguments for `modify`.
+pub fn parse_modify_args(arguments_json: &str) -> Result<(String, bool), String> {
     #[derive(Deserialize)]
     struct ModifyArgs {
         task: String,
+        #[serde(default)]
+        persist_all: Option<bool>,
     }
     let parsed: ModifyArgs = serde_json::from_str(arguments_json)
         .map_err(|err| format!("invalid modify arguments: {err}"))?;
@@ -99,7 +107,7 @@ pub fn parse_modify_args(arguments_json: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("modify task must not be empty".into());
     }
-    Ok(trimmed.to_owned())
+    Ok((trimmed.to_owned(), parsed.persist_all.unwrap_or(false)))
 }
 
 /// Parses `{"task": "...", "attempts": <integer >= 1> | null}` arguments for `race`.
@@ -172,11 +180,76 @@ pub fn parse_worker_return_json(raw: &str) -> Option<WorkerReturn> {
                 .collect()
         })
         .unwrap_or_default();
+    let image_pins = val
+        .get("image_pins")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let path = obj.get("path")?.as_str()?.trim().to_owned();
+                    let note = obj
+                        .get("note")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if path.is_empty() {
+                        return None;
+                    }
+                    Some(ImagePin { path, note })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Some(WorkerReturn {
         success,
         summary,
         pins,
+        image_pins,
     })
+}
+
+/// Formats disk-verified [`HydratedImagePin`] entries as a companion index for the attached
+/// multimodal image parts returned in the parent tool result.
+pub fn format_image_pins_block(image_pins: &[HydratedImagePin], dropped: usize) -> String {
+    if image_pins.is_empty() && dropped == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    if !image_pins.is_empty() {
+        out.push_str("\n\nImage pins (attached visually in order from disk):");
+        for (idx, pin) in image_pins.iter().enumerate() {
+            let dims = match (pin.width, pin.height) {
+                (Some(w), Some(h)) => format!("{w}x{h}, "),
+                _ => String::new(),
+            };
+            let size = format_binary_size(pin.byte_len as u64);
+            if pin.note.is_empty() {
+                out.push_str(&format!(
+                    "\n[image {}] {} ({}, {dims}{size})",
+                    idx + 1,
+                    pin.path,
+                    pin.mime_type
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\n[image {}] {} ({}, {dims}{size}) — {}",
+                    idx + 1,
+                    pin.path,
+                    pin.mime_type,
+                    pin.note
+                ));
+            }
+        }
+    }
+    if dropped > 0 {
+        out.push_str(&format!(
+            "\n[dropped {dropped} invalid/out-of-repo/oversized image pin reference(s)]"
+        ));
+    }
+    out
 }
 
 /// Formats disk-verified [`HydratedPin`] entries into exact numbered `L<n>:` blocks.
@@ -214,11 +287,25 @@ pub fn format_explore_output(
     pins: &[HydratedPin],
     dropped_pins: usize,
 ) -> String {
+    format_explore_output_with_images(success, summary, pins, dropped_pins, &[], 0)
+}
+
+/// Formats one `explore` worker outcome returned to the main trunk, including companion metadata
+/// for any disk-hydrated visual `image_pins`.
+pub fn format_explore_output_with_images(
+    success: bool,
+    summary: &str,
+    pins: &[HydratedPin],
+    dropped_pins: usize,
+    image_pins: &[HydratedImagePin],
+    dropped_image_pins: usize,
+) -> String {
     let mut out = format!(
         "success: {success}\nSummary: {}",
         summary.trim()
     );
     out.push_str(&format_pins_block(pins, dropped_pins));
+    out.push_str(&format_image_pins_block(image_pins, dropped_image_pins));
     out
 }
 
@@ -369,7 +456,19 @@ mod tests {
         );
         assert_eq!(
             parse_modify_args(r#"{"task":"Fix parser"}"#).unwrap(),
-            "Fix parser"
+            ("Fix parser".to_owned(), false)
+        );
+        assert_eq!(
+            parse_modify_args(r#"{"task":"Fix parser","persist_all":null}"#).unwrap(),
+            ("Fix parser".to_owned(), false)
+        );
+        assert_eq!(
+            parse_modify_args(r#"{"task":"Fix parser","persist_all":false}"#).unwrap(),
+            ("Fix parser".to_owned(), false)
+        );
+        assert_eq!(
+            parse_modify_args(r#"{"task":"Init git repo","persist_all":true}"#).unwrap(),
+            ("Init git repo".to_owned(), true)
         );
         assert_eq!(
             parse_race_args(r#"{"task":"Fix race","attempts":null}"#).unwrap(),

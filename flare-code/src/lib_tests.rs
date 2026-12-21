@@ -597,6 +597,7 @@ async fn parallel_modify_3way_merges_writes_conflict_markers_auto_pins_and_disca
                 max_model_len: 16_384,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 ..Default::default()
             }))
         }
@@ -854,6 +855,7 @@ async fn race_or_join_cancels_siblings_on_first_success_and_all_fail_preserves_r
                 max_model_len: 16_384,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 ..Default::default()
             }))
         }
@@ -1308,17 +1310,13 @@ async fn loop_guard_steer_rewind_fork_and_compaction_work_end_to_end() {
                         // report 900 prompt tokens (>= 85% of 1000) to trigger compaction!
                         send_text_turn(&tx, &cont_id, "Recovered cleanly.", 900);
                     } else if delta.contains("Summarize our session so far") {
-                        // Compaction synthesis turn uses TOOL_CHOICE_ALLOWED with empty
-                        // allowed_tools and embeds the exact JSON schema in the user delta.
+                        // Without strict grammars, compaction omits TOOL_CHOICE_ALLOWED and embeds
+                        // the exact JSON schema in the user delta.
                         assert!(
                             delta.contains("[OUTPUT FORMAT]") && delta.contains("touched_files"),
                             "compaction prompt must carry the exact JSON schema: {delta:?}"
                         );
-                        assert_eq!(
-                            start.tool_choice.as_ref().unwrap().mode,
-                            ToolChoiceMode::ToolChoiceAllowed as i32
-                        );
-                        assert!(start.tool_choice.as_ref().unwrap().allowed_tools.is_empty());
+                        assert!(start.tool_choice.is_none());
                         send_text_turn(
                             &tx,
                             &cont_id,
@@ -1395,10 +1393,11 @@ async fn loop_guard_steer_rewind_fork_and_compaction_work_end_to_end() {
     }
 
     // 2. Turn 2 mid-stream steer.
-    let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+    let steer = SteerChannel::new();
+    let steer_bg = steer.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(40)).await;
-        let _ = steer_tx.send("Use BTreeMap".into());
+        steer_bg.push("Use BTreeMap".into());
     });
     let mut ev2 = Vec::new();
     let r2 = session
@@ -1406,7 +1405,7 @@ async fn loop_guard_steer_rewind_fork_and_compaction_work_end_to_end() {
             "Steer me mid-turn",
             AnswerFormat::None,
             cancel_rx,
-            Some(steer_rx),
+            Some(steer),
             |ev| ev2.push(ev),
             &AutoAllowApproval,
         )
@@ -1815,6 +1814,7 @@ async fn cancelled_turn_cleans_up_ephemeral_continuations_and_preserves_next_tur
                 max_model_len: 16_384,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 ..Default::default()
             }))
         }
@@ -2064,6 +2064,7 @@ async fn evicted_trunk_continuation_recovers_automatically_on_next_turn_and_prob
                 max_model_len: 16_384,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 ..Default::default()
             }))
         }
@@ -2296,6 +2297,7 @@ async fn cancelled_turn_after_modify_keeps_rewind_checkpoint_and_rewinds_files()
                 max_model_len: 16_384,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 ..Default::default()
             }))
         }
@@ -2521,6 +2523,7 @@ async fn multi_round_trunk_eagerly_deletes_superseded_trunk_continuations() {
                 max_model_len: 16_384,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 ..Default::default()
             }))
         }
@@ -2707,7 +2710,7 @@ fn fork_activation_deltas_unambiguously_identify_active_call_without_relying_on_
             other => panic!("expected ToolResult, got {other:?}"),
         })
         .collect();
-    assert!(texts[0].contains("SKIP"));
+    assert!(texts[0].contains("PARALLEL SIBLING"));
     assert!(texts[0].contains("call 1 of 3"));
     assert!(texts[0].contains("call 2 of 3"));
     assert!(texts[0].contains("FEATURE B: transactions"));
@@ -2716,7 +2719,7 @@ fn fork_activation_deltas_unambiguously_identify_active_call_without_relying_on_
     assert!(texts[1].contains("FEATURE B: transactions"));
     assert!(!texts[1].contains("FEATURE C"));
 
-    assert!(texts[2].contains("SKIP"));
+    assert!(texts[2].contains("PARALLEL SIBLING"));
     assert!(texts[2].contains("call 3 of 3"));
     assert!(texts[2].contains("call 2 of 3"));
     assert!(texts[2].contains("FEATURE B: transactions"));
@@ -3734,6 +3737,7 @@ async fn explore_guard_blocks_readonly_writes_and_consecutive_noop_shells_with_e
                 max_model_len: 32_768,
                 max_concurrency: 4,
                 strict_tools: true,
+                speculative_grammar_delivery: true,
                 ..Default::default()
             }))
         }
@@ -4257,6 +4261,7 @@ async fn disables_strict_tools_when_core_lacks_speculative_grammar_delivery_and_
         worker_round: usize,
         trunk_deltas: Vec<(bool, String)>,
         worker_deltas: Vec<(bool, String)>,
+        observed_tool_choices: Vec<Option<ToolChoice>>,
     }
     struct MockSvc(Arc<Mutex<State>>);
 
@@ -4335,15 +4340,21 @@ async fn disables_strict_tools_when_core_lacks_speculative_grammar_delivery_and_
                     let Some(session_client_event::Event::Start(start)) = msg.event else {
                         continue;
                     };
-                    let tools = allowed_tools(&start);
                     let mut st = state.lock().unwrap();
+                    st.observed_tool_choices.push(start.tool_choice.clone());
                     let parent = start.parent_continuation_id.clone();
                     if !st.store.get(&parent) {
                         send_session_error(&tx, "not_found", format!("missing {parent}"));
                         continue;
                     }
 
-                    if tools.contains(&"explore") {
+                    // Without strict grammars, StartTurn must omit TOOL_CHOICE_ALLOWED (so the
+                    // server does not abort on out-of-scope tool calls before the harness can
+                    // return a recoverable error tool result). Identify worker turns from the
+                    // activation delta or worker parent prefix.
+                    let is_worker = active_fork_call_id(&start).is_some()
+                        || parent.starts_with("worker-");
+                    if !is_worker {
                         for m in &start.delta_messages {
                             for p in &m.parts {
                                 if let Some(message_part::Part::ToolResult(tr)) = &p.part {
@@ -4396,21 +4407,27 @@ async fn disables_strict_tools_when_core_lacks_speculative_grammar_delivery_and_
                         let id = st.store.put("worker");
                         drop(st);
                         match r {
-                            // Inside `explore`, disallowed `edit` and `modify` calls must return
-                            // explicit error guidance instead of mutating or failing silently.
+                            // Inside `explore`, disallowed `explore`, `edit`, and `modify` calls
+                            // must return explicit error guidance instead of crashing the stream.
                             0 => send_tool_call_turn(
                                 &tx,
                                 &id,
                                 vec![
                                     (
                                         0,
+                                        "bad-explore",
+                                        "explore",
+                                        json!({"question": "nested explore"}).to_string(),
+                                    ),
+                                    (
+                                        1,
                                         "bad-edit",
                                         "edit",
                                         json!({"path": "lib.rs", "target": "1", "replacement": "2"})
                                             .to_string(),
                                     ),
                                     (
-                                        1,
+                                        2,
                                         "bad-mod",
                                         "modify",
                                         json!({"task": "edit lib.rs"}).to_string(),
@@ -4442,6 +4459,1091 @@ async fn disables_strict_tools_when_core_lacks_speculative_grammar_delivery_and_
         worker_round: 0,
         trunk_deltas: Vec::new(),
         worker_deltas: Vec::new(),
+        observed_tool_choices: Vec::new(),
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let mut events = Vec::new();
+    let res = session
+        .run_turn(
+            "Inspect lib.rs",
+            AnswerFormat::None,
+            cancel_rx,
+            |ev| events.push(ev),
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.text, "Recovered without strict grammar.");
+    assert!(
+        !events.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::ToolCall { name, .. } if name == "read"
+        ) || matches!(
+            ev,
+            AgentEvent::ToolResult { card } if card.name == "read"
+        ) || matches!(
+            ev,
+            AgentEvent::WorkerToolCall { .. } | AgentEvent::WorkerToolResult { .. }
+        )),
+        "out-of-scope tool rejections must stay silent in TUI events: {events:?}"
+    );
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.store.created_requests.len(), 1);
+    assert!(
+        st.store.created_requests[0]
+            .tools
+            .iter()
+            .all(|t| !t.strict),
+        "all 8 session tools must have strict=false when speculative_grammar_delivery is false"
+    );
+    assert!(
+        st.trunk_deltas[0].0
+            && st.trunk_deltas[0]
+                .1
+                .contains("Tool `read` is not callable on the main thread"),
+        "main thread must reject disallowed read cleanly: {:?}",
+        st.trunk_deltas[0]
+    );
+    assert!(
+        st.observed_tool_choices.iter().all(Option::is_none),
+        "when speculative_grammar_delivery is false, StartTurn must omit TOOL_CHOICE_ALLOWED so Helios does not abort on out-of-scope tool calls: {:?}",
+        st.observed_tool_choices
+    );
+    assert!(
+        st.worker_deltas
+            .iter()
+            .any(|(err, msg)| *err && msg.contains("Tool `explore` is only callable on the main thread")),
+        "explore worker must reject nested explore cleanly: {:?}",
+        st.worker_deltas
+    );
+    assert!(
+        st.worker_deltas
+            .iter()
+            .any(|(err, msg)| *err && msg.contains("Tool `edit` is not callable inside a read-only")),
+        "explore worker must reject edit cleanly: {:?}",
+        st.worker_deltas
+    );
+    assert!(
+        st.worker_deltas
+            .iter()
+            .any(|(err, msg)| *err && msg.contains("Tool `modify` is only callable on the main thread")),
+        "explore worker must reject modify cleanly: {:?}",
+        st.worker_deltas
+    );
+
+    server_task.abort();
+}
+
+#[test]
+fn steer_channel_tracks_pending_recall_and_multi_consumer_cursors() {
+    let ch = SteerChannel::new();
+    let id1 = ch.push("First steer".into());
+    let id2 = ch.push("Second steer".into());
+    assert_eq!(id1, 1);
+    assert_eq!(id2, 2);
+    assert_eq!(ch.pending_undelivered().len(), 2);
+
+    // Popping last undelivered removes id2 while leaving id1 pending.
+    assert_eq!(ch.pop_last_undelivered().as_deref(), Some("Second steer"));
+    assert_eq!(ch.pending_undelivered().len(), 1);
+
+    // Worker 0 and Worker 1 both see id1 via independent cursors; once any worker takes it,
+    // id1 is no longer pending or recallable.
+    let mut w0 = 0u64;
+    let mut w1 = 0u64;
+    let mut trunk = 0u64;
+    assert_eq!(ch.take_for_worker(&mut w0), vec![(1, "First steer".into())]);
+    assert!(ch.pending_undelivered().is_empty());
+    assert_eq!(ch.pop_last_undelivered(), None);
+    assert_eq!(ch.take_for_worker(&mut w1), vec![(1, "First steer".into())]);
+
+    // A second steer added after workers finish is seen by the trunk with delivered_to_workers=false.
+    let id3 = ch.push("Late steer".into());
+    assert_eq!(id3, 3);
+    let trunk_items = ch.take_for_trunk(&mut trunk);
+    assert_eq!(trunk_items.len(), 2);
+    assert_eq!(trunk_items[0].text, "First steer");
+    assert!(trunk_items[0].delivered_to_workers);
+    assert_eq!(trunk_items[1].text, "Late steer");
+    assert!(!trunk_items[1].delivered_to_workers);
+    assert!(ch.pending_undelivered().is_empty());
+}
+
+#[tokio::test]
+async fn parallel_fanout_steer_broadcasts_to_all_workers_and_informs_trunk_on_return() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        worker_steered_deltas: Vec<String>,
+        trunk_return_deltas: Vec<(i32, String)>,
+        held_workers: usize,
+    }
+
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _req: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 8,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 60)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if st.store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 60)))
+            } else {
+                Err(Status::not_found("missing"))
+            }
+        }
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let mut st = self.0.lock().unwrap();
+            let deleted = st.store.delete(&req.into_inner().continuation_id);
+            Ok(Response::new(DeleteContinuationResponse { deleted }))
+        }
+        async fn append(
+            &self,
+            _req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(16);
+
+            tokio::spawn(async move {
+                let first = match inbound.message().await {
+                    Ok(Some(ev)) => ev,
+                    _ => return,
+                };
+                let Some(session_client_event::Event::Start(start)) = first.event else {
+                    return;
+                };
+                let is_worker = allowed_tools(&start).contains(&"finish");
+
+                let delta_texts: Vec<(i32, String)> = start
+                    .delta_messages
+                    .iter()
+                    .map(|m| {
+                        let s = m
+                            .parts
+                            .iter()
+                            .filter_map(|p| match p.part.as_ref()? {
+                                message_part::Part::Text(t) => Some(t.clone()),
+                                message_part::Part::ToolResult(tr) => Some(tr.content.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (m.role, s)
+                    })
+                    .collect();
+                let combined: String = delta_texts
+                    .iter()
+                    .map(|(_, s)| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                if is_worker {
+                    if !combined.contains("Focus on error paths only") {
+                        // Hold all 4 workers open on their initial turn until the steer cancels them.
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.held_workers += 1;
+                        }
+                        let _ = tx.try_send(Ok(SessionServerEvent {
+                            sequence: 1,
+                            event: Some(session_server_event::Event::Started(TurnStarted {
+                                turn_id: "worker-hold".into(),
+                                prompt_tokens: 100,
+                                reused_tokens: 80,
+                                speculative_grammar_active: true,
+                                parent_prefix_tokens: 80,
+                            })),
+                        }));
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    } else {
+                        let cont_id = {
+                            let mut st = state.lock().unwrap();
+                            st.worker_steered_deltas.push(combined);
+                            st.store.put("worker")
+                        };
+                        send_finish_turn(
+                            &tx,
+                            &cont_id,
+                            json!({
+                                "success": true,
+                                "summary": "Audited error paths per steer.",
+                                "pins": []
+                            }),
+                            120,
+                        );
+                    }
+                } else {
+                    let (round, cont_id) = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.trunk_round;
+                        st.trunk_round += 1;
+                        if r == 1 {
+                            st.trunk_return_deltas = delta_texts;
+                        }
+                        let c = st.store.put("trunk");
+                        (r, c)
+                    };
+                    if round == 0 {
+                        let calls = (1..=4u32)
+                            .map(|i| {
+                                (
+                                    i - 1,
+                                    format!("exp-{i}"),
+                                    "explore".to_owned(),
+                                    json!({
+                                        "question": format!("Inspect module {i}")
+                                    })
+                                    .to_string(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let borrowed: Vec<(u32, &str, &str, String)> = calls
+                            .iter()
+                            .map(|(idx, id, name, args)| {
+                                (*idx, id.as_str(), name.as_str(), args.clone())
+                            })
+                            .collect();
+                        send_tool_call_turn(&tx, &cont_id, borrowed, 100);
+                    } else {
+                        send_text_turn(&tx, &cont_id, "Verified all 4 error-path reports.", 180);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        trunk_round: 0,
+        worker_steered_deltas: Vec::new(),
+        trunk_return_deltas: Vec::new(),
+        held_workers: 0,
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let steer = SteerChannel::new();
+    let steer_bg = steer.clone();
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        // Wait until all 4 parallel workers are actively streaming, then send one steer.
+        for _ in 0..200 {
+            if state_bg.lock().unwrap().held_workers == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        steer_bg.push("Focus on error paths only".into());
+    });
+
+    let mut events = Vec::new();
+    let res = session
+        .run_turn_steerable(
+            "Inspect all 4 modules",
+            AnswerFormat::None,
+            cancel_rx,
+            Some(steer),
+            |ev| events.push(ev),
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.text, "Verified all 4 error-path reports.");
+
+    let worker_steered_events: Vec<(u32, u64)> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::WorkerSteered {
+                worker_index,
+                steer_id,
+                message,
+                ..
+            } if message == "Focus on error paths only" => Some((*worker_index, *steer_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        worker_steered_events.len(),
+        4,
+        "all 4 parallel workers must receive the steer: {worker_steered_events:?}"
+    );
+    assert!(
+        worker_steered_events.iter().all(|(_, sid)| *sid == 1),
+        "all 4 WorkerSteered events must share steer_id=1"
+    );
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.worker_steered_deltas.len(), 4);
+    assert!(
+        st.worker_steered_deltas
+            .iter()
+            .all(|d| d.contains("[USER STEER]") && d.contains("Focus on error paths only")),
+        "every worker must receive the [USER STEER] guidance"
+    );
+    assert!(
+        st.trunk_return_deltas.iter().any(|(role, text)| {
+            *role == Role::User as i32
+                && text.contains("Mid-transaction user steer")
+                && text.contains("may or may not have fully addressed")
+                && text.contains("Focus on error paths only")
+        }),
+        "trunk must be informed of the mid-transaction worker steer on return: {:?}",
+        st.trunk_return_deltas
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn worker_tool_batch_skips_unstarted_calls_on_steer_and_preserves_overlay_until_finish() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        worker_round: usize,
+        worker_round1_deltas: Vec<(i32, String)>,
+        trunk_return_deltas: Vec<(i32, String)>,
+    }
+
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _req: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 60)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if st.store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 60)))
+            } else {
+                Err(Status::not_found("missing"))
+            }
+        }
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let mut st = self.0.lock().unwrap();
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: st.store.delete(&req.into_inner().continuation_id),
+            }))
+        }
+        async fn append(
+            &self,
+            _req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(16);
+
+            tokio::spawn(async move {
+                let first = match inbound.message().await {
+                    Ok(Some(ev)) => ev,
+                    _ => return,
+                };
+                let Some(session_client_event::Event::Start(start)) = first.event else {
+                    return;
+                };
+                let is_worker = allowed_tools(&start).contains(&"finish");
+
+                let delta_texts: Vec<(i32, String)> = start
+                    .delta_messages
+                    .iter()
+                    .map(|m| {
+                        let s = m
+                            .parts
+                            .iter()
+                            .filter_map(|p| match p.part.as_ref()? {
+                                message_part::Part::Text(t) => Some(t.clone()),
+                                message_part::Part::ToolResult(tr) => Some(tr.content.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (m.role, s)
+                    })
+                    .collect();
+
+                if is_worker {
+                    let (wround, cont_id) = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.worker_round;
+                        st.worker_round += 1;
+                        if r == 1 {
+                            st.worker_round1_deltas = delta_texts;
+                        }
+                        let c = st.store.put("worker");
+                        (r, c)
+                    };
+                    if wround == 0 {
+                        // First tool runs ~120ms so steer arrives mid-execution; second tool must be skipped.
+                        send_tool_call_turn(
+                            &tx,
+                            &cont_id,
+                            vec![
+                                (
+                                    0,
+                                    "w-sh",
+                                    "shell",
+                                    json!({ "command": "sleep 0.12 && echo ok" }).to_string(),
+                                ),
+                                (
+                                    1,
+                                    "w-skip",
+                                    "write",
+                                    json!({
+                                        "path": "should_be_skipped.txt",
+                                        "content": "stale\n"
+                                    })
+                                    .to_string(),
+                                ),
+                            ],
+                            110,
+                        );
+                    } else if wround == 1 {
+                        send_tool_call_turn(
+                            &tx,
+                            &cont_id,
+                            vec![(
+                                0,
+                                "w-steered",
+                                "write",
+                                json!({
+                                    "path": "steered_target.txt",
+                                    "content": "updated per steer\n"
+                                })
+                                .to_string(),
+                            )],
+                            130,
+                        );
+                    } else {
+                        send_finish_turn(
+                            &tx,
+                            &cont_id,
+                            json!({
+                                "success": true,
+                                "summary": "Wrote steered_target.txt instead.",
+                                "pins": []
+                            }),
+                            140,
+                        );
+                    }
+                } else {
+                    let (tround, cont_id) = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.trunk_round;
+                        st.trunk_round += 1;
+                        if r == 1 {
+                            st.trunk_return_deltas = delta_texts;
+                        }
+                        let c = st.store.put("trunk");
+                        (r, c)
+                    };
+                    if tround == 0 {
+                        send_tool_call_turn(
+                            &tx,
+                            &cont_id,
+                            vec![(
+                                0,
+                                "m-1",
+                                "modify",
+                                json!({ "task": "Create output file" }).to_string(),
+                            )],
+                            90,
+                        );
+                    } else {
+                        send_text_turn(&tx, &cont_id, "Done with steered_target.txt.", 160);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        trunk_round: 0,
+        worker_round: 0,
+        worker_round1_deltas: Vec::new(),
+        trunk_return_deltas: Vec::new(),
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let steer = SteerChannel::new();
+    let steer_bg = steer.clone();
+
+    let res = session
+        .run_turn_steerable(
+            "Create output file",
+            AnswerFormat::None,
+            cancel_rx,
+            Some(steer),
+            move |ev| {
+                if matches!(ev, AgentEvent::WorkerToolCall { ref name, .. } if name == "shell") {
+                    let s = steer_bg.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        s.push("Write steered_target.txt instead".into());
+                    });
+                }
+            },
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.text, "Done with steered_target.txt.");
+    assert!(
+        !repo.path().join("should_be_skipped.txt").exists(),
+        "second unstarted tool call in batch must be skipped when steer arrives during first tool"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("steered_target.txt")).unwrap(),
+        "updated per steer\n"
+    );
+
+    let st = state.lock().unwrap();
+    assert!(
+        st.worker_round1_deltas
+            .iter()
+            .any(|(role, t)| *role == Role::Tool as i32 && t.contains("Skipped because the user sent mid-transaction steering")),
+        "worker must receive synthetic skip result for unstarted batch tool: {:?}",
+        st.worker_round1_deltas
+    );
+    assert!(
+        st.worker_round1_deltas
+            .iter()
+            .any(|(role, t)| *role == Role::User as i32 && t.contains("Write steered_target.txt instead")),
+        "worker must receive the user steer right after the tool boundary: {:?}",
+        st.worker_round1_deltas
+    );
+    assert!(
+        st.trunk_return_deltas
+            .iter()
+            .any(|(role, t)| *role == Role::User as i32 && t.contains("Mid-transaction user steer") && t.contains("Write steered_target.txt instead")),
+        "trunk must be informed of the mid-transaction steer when modify returns: {:?}",
+        st.trunk_return_deltas
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn esc_cancel_atomically_discards_parallel_modify_overlays_even_if_sibling_succeeded() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        fast_worker_finished: bool,
+        slow_worker_held: bool,
+    }
+
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _req: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 60)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if st.store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 60)))
+            } else {
+                Err(Status::not_found("missing"))
+            }
+        }
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let mut st = self.0.lock().unwrap();
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: st.store.delete(&req.into_inner().continuation_id),
+            }))
+        }
+        async fn append(
+            &self,
+            _req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(16);
+
+            tokio::spawn(async move {
+                let first = match inbound.message().await {
+                    Ok(Some(ev)) => ev,
+                    _ => return,
+                };
+                let Some(session_client_event::Event::Start(start)) = first.event else {
+                    return;
+                };
+                let is_worker = allowed_tools(&start).contains(&"finish");
+                let combined: String = start
+                    .delta_messages
+                    .iter()
+                    .flat_map(|m| m.parts.iter())
+                    .filter_map(|p| match p.part.as_ref()? {
+                        message_part::Part::Text(t) => Some(t.as_str()),
+                        message_part::Part::ToolResult(tr) => Some(tr.content.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                if is_worker {
+                    if combined.contains("HANDLE ONLY THIS ASSIGNMENT: fast task") {
+                        let cont_id = {
+                            let mut st = state.lock().unwrap();
+                            st.store.put("worker-fast")
+                        };
+                        send_tool_call_turn(
+                            &tx,
+                            &cont_id,
+                            vec![(
+                                0,
+                                "w-fast",
+                                "write",
+                                json!({
+                                    "path": "fast_sibling.txt",
+                                    "content": "must not commit on Esc\n"
+                                })
+                                .to_string(),
+                            )],
+                            100,
+                        );
+                    } else if combined.contains("Wrote fast_sibling.txt") {
+                        let cont_id = {
+                            let mut st = state.lock().unwrap();
+                            st.fast_worker_finished = true;
+                            st.store.put("worker-fast")
+                        };
+                        send_finish_turn(
+                            &tx,
+                            &cont_id,
+                            json!({
+                                "success": true,
+                                "summary": "Fast sibling wrote file.",
+                                "pins": []
+                            }),
+                            110,
+                        );
+                    } else {
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.slow_worker_held = true;
+                        }
+                        let _ = tx.try_send(Ok(SessionServerEvent {
+                            sequence: 1,
+                            event: Some(session_server_event::Event::Started(TurnStarted {
+                                turn_id: "slow-hold".into(),
+                                prompt_tokens: 100,
+                                reused_tokens: 80,
+                                speculative_grammar_active: true,
+                                parent_prefix_tokens: 80,
+                            })),
+                        }));
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                } else {
+                    let cont_id = {
+                        let mut st = state.lock().unwrap();
+                        st.trunk_round += 1;
+                        st.store.put("trunk")
+                    };
+                    send_tool_call_turn(
+                        &tx,
+                        &cont_id,
+                        vec![
+                            (
+                                0,
+                                "m-fast",
+                                "modify",
+                                json!({ "task": "fast task" }).to_string(),
+                            ),
+                            (
+                                1,
+                                "m-slow",
+                                "modify",
+                                json!({ "task": "slow task" }).to_string(),
+                            ),
+                        ],
+                        90,
+                    );
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        trunk_round: 0,
+        fast_worker_finished: false,
+        slow_worker_held: false,
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        for _ in 0..200 {
+            let ready = {
+                let st = state_bg.lock().unwrap();
+                st.fast_worker_finished && st.slow_worker_held
+            };
+            if ready {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = cancel_tx.send(true);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    let res = session
+        .run_turn_steerable(
+            "Run two parallel edits",
+            AnswerFormat::None,
+            cancel_rx,
+            Some(SteerChannel::new()),
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    assert!(res.cancelled, "turn must report cancelled on Esc");
+    assert!(
+        !repo.path().join("fast_sibling.txt").exists(),
+        "atomic Esc rollback must discard uncommitted CoW overlays even for siblings that finished before cancel"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn premature_zero_tool_finish_reprompts_worker_until_it_inspects_workspace() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        worker_round: usize,
+        reprompt_seen: bool,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _req: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: false,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 60)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if st.store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 60)))
+            } else {
+                Err(Status::not_found("missing"))
+            }
+        }
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let mut st = self.0.lock().unwrap();
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: st.store.delete(&req.into_inner().continuation_id),
+            }))
+        }
+        async fn append(
+            &self,
+            _req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                let first = match inbound.message().await {
+                    Ok(Some(ev)) => ev,
+                    _ => return,
+                };
+                let Some(session_client_event::Event::Start(start)) = first.event else {
+                    return;
+                };
+                let is_worker = active_fork_call_id(&start).is_some()
+                    || start.parent_continuation_id.starts_with("worker-");
+                let delta = extract_delta_text(&start);
+
+                if is_worker {
+                    let (wround, id) = {
+                        let mut st = state.lock().unwrap();
+                        if delta.contains("You are NOW INSIDE the freshly opened read-only transaction")
+                        {
+                            st.reprompt_seen = true;
+                        }
+                        let r = st.worker_round;
+                        st.worker_round += 1;
+                        (r, st.store.put("worker"))
+                    };
+                    match wround {
+                        // Round 0: worker mistakenly tries to close immediately with 0 tools.
+                        0 => send_finish_turn(
+                            &tx,
+                            &id,
+                            json!({
+                                "success": false,
+                                "summary": "Closing the dangling read-only transaction with no findings.",
+                                "pins": []
+                            }),
+                            110,
+                        ),
+                        // Round 1: after reprompt, worker actually reads lib.rs.
+                        1 => send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "r-1",
+                                "read",
+                                json!({"path": "lib.rs", "start_line": 1, "end_line": 5})
+                                    .to_string(),
+                            )],
+                            130,
+                        ),
+                        // Round 2: worker finishes with real findings.
+                        _ => send_finish_turn(
+                            &tx,
+                            &id,
+                            json!({
+                                "success": true,
+                                "summary": "Read lib.rs and confirmed its contents.",
+                                "pins": []
+                            }),
+                            150,
+                        ),
+                    }
+                } else {
+                    let (tround, id) = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.trunk_round;
+                        st.trunk_round += 1;
+                        (r, st.store.put("trunk"))
+                    };
+                    if tround == 0 {
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "exp-1",
+                                "explore",
+                                json!({"question": "Inspect lib.rs"}).to_string(),
+                            )],
+                            90,
+                        );
+                    } else {
+                        send_text_turn(&tx, &id, "Inspected lib.rs after worker reprompt.", 170);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        trunk_round: 0,
+        worker_round: 0,
+        reprompt_seen: false,
     }));
     let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
 
@@ -4468,39 +5570,1342 @@ async fn disables_strict_tools_when_core_lacks_speculative_grammar_delivery_and_
         .await
         .unwrap();
 
-    assert_eq!(res.text, "Recovered without strict grammar.");
+    assert_eq!(res.text, "Inspected lib.rs after worker reprompt.");
+    let st = state.lock().unwrap();
+    assert!(st.reprompt_seen, "worker must be reprompted on premature zero-tool finish");
+    assert_eq!(st.worker_round, 3, "worker must run reprompted read before finishing");
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn steer_after_single_shell_append_avoids_exact_prefix_bpe_boundary_violation() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        worker_round: usize,
+        append_count: usize,
+        steered_on_append_exact: Option<bool>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _req: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 60)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if st.store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 60)))
+            } else {
+                Err(Status::not_found("missing"))
+            }
+        }
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let mut st = self.0.lock().unwrap();
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: st.store.delete(&req.into_inner().continuation_id),
+            }))
+        }
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut stream = req.into_inner();
+            while let Some(Ok(_)) = stream.next().await {}
+            let id = {
+                let mut st = self.0.lock().unwrap();
+                st.append_count += 1;
+                st.store.put("append")
+            };
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info(&id, "", 140)),
+                prompt_tokens: 140,
+                reused_tokens: 120,
+                elapsed_ms: 5,
+            }))
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                let first = match inbound.message().await {
+                    Ok(Some(ev)) => ev,
+                    _ => return,
+                };
+                let Some(session_client_event::Event::Start(start)) = first.event else {
+                    return;
+                };
+                let is_worker = allowed_tools(&start).contains(&"finish");
+                let delta = extract_delta_text(&start);
+
+                if is_worker {
+                    // Simulate DeepSeek V4.1's `</tool_result>` + `\n\n` BPE merge: appending a
+                    // non-empty User delta onto an `Append` continuation with
+                    // `require_exact_prefix = true` must fail with `failed_precondition`.
+                    if start.parent_continuation_id.starts_with("append-")
+                        && !start.delta_messages.is_empty()
+                    {
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.steered_on_append_exact = Some(start.require_exact_prefix);
+                        }
+                        if start.require_exact_prefix {
+                            send_session_error(
+                                &tx,
+                                "failed_precondition",
+                                "exact continuation prefix violated: matched 139 of 140 required parent tokens".into(),
+                            );
+                            return;
+                        }
+                    }
+
+                    let (wround, id) = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.worker_round;
+                        st.worker_round += 1;
+                        (r, st.store.put("worker"))
+                    };
+                    if wround == 0 {
+                        // Single shell command triggers Append RPC.
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "sh-1",
+                                "shell",
+                                json!({"command": "echo hi"}).to_string(),
+                            )],
+                            110,
+                        );
+                    } else if !delta.contains("Change direction after shell") {
+                        // Hold open on the post-Append turn so the steer arrives mid-stream while
+                        // `current_cont_id` is `append-*`.
+                        let _ = tx.try_send(Ok(SessionServerEvent {
+                            sequence: 1,
+                            event: Some(session_server_event::Event::Started(TurnStarted {
+                                turn_id: "post-append-hold".into(),
+                                prompt_tokens: 140,
+                                reused_tokens: 140,
+                                speculative_grammar_active: true,
+                                parent_prefix_tokens: 140,
+                            })),
+                        }));
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    } else {
+                        send_finish_turn(
+                            &tx,
+                            &id,
+                            json!({
+                                "success": true,
+                                "summary": "Applied steer cleanly after Append.",
+                                "pins": []
+                            }),
+                            160,
+                        );
+                    }
+                } else {
+                    let (tround, id) = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.trunk_round;
+                        st.trunk_round += 1;
+                        (r, st.store.put("trunk"))
+                    };
+                    if tround == 0 {
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "exp-append",
+                                "explore",
+                                json!({"question": "Run shell check"}).to_string(),
+                            )],
+                            90,
+                        );
+                    } else {
+                        send_text_turn(&tx, &id, "Post-append steer succeeded.", 180);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        trunk_round: 0,
+        worker_round: 0,
+        append_count: 0,
+        steered_on_append_exact: None,
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let steer = SteerChannel::new();
+    let steer_bg = steer.clone();
+
+    let res = session
+        .run_turn_steerable(
+            "Run shell check",
+            AnswerFormat::None,
+            cancel_rx,
+            Some(steer),
+            move |ev| {
+                if matches!(ev, AgentEvent::WorkerToolResult { ref card, .. } if card.name == "shell")
+                {
+                    let s = steer_bg.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        s.push("Change direction after shell".into());
+                    });
+                }
+            },
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.text, "Post-append steer succeeded.");
+    let st = state.lock().unwrap();
+    assert_eq!(st.append_count, 1);
+    assert_eq!(
+        st.steered_on_append_exact,
+        Some(false),
+        "steering on top of an Append continuation must relax require_exact_prefix"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn concurrent_btw_forks_from_active_worker_trunk_continuation_and_pins_until_done() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        modify_round: usize,
+        modify_parent: Option<String>,
+        btw_start: Option<StartTurn>,
+        deleted_ids: Vec<String>,
+        trunk_r0_id: Option<String>,
+        trunk_r0_live_when_trunk_finished: Option<bool>,
+    }
+    struct MockSvc {
+        state: Arc<Mutex<State>>,
+        modify_entered: Arc<tokio::sync::Notify>,
+        release_modify: Arc<tokio::sync::Notify>,
+        btw_entered: Arc<tokio::sync::Notify>,
+        release_btw: Arc<tokio::sync::Notify>,
+    }
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-dsml".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                tool_parser_kind: "dsml".into(),
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.state.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 60)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.state.lock().unwrap();
+            if st.store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 60)))
+            } else {
+                Err(Status::not_found("missing"))
+            }
+        }
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.state.lock().unwrap();
+            let deleted = st.store.delete(&id);
+            if deleted {
+                st.deleted_ids.push(id);
+            }
+            Ok(Response::new(DeleteContinuationResponse { deleted }))
+        }
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.state.clone();
+            let modify_entered = self.modify_entered.clone();
+            let release_modify = self.release_modify.clone();
+            let btw_entered = self.btw_entered.clone();
+            let release_btw = self.release_btw.clone();
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                let first = match inbound.message().await {
+                    Ok(Some(ev)) => ev,
+                    _ => return,
+                };
+                let Some(session_client_event::Event::Start(start)) = first.event else {
+                    return;
+                };
+                let tools = allowed_tools(&start);
+                let delta = extract_delta_text(&start);
+
+                if tools.contains(&"edit") {
+                    // Active `modify` worker: hold open on round 0 so `/btw` runs concurrently off
+                    // the exact same trunk continuation, then execute one `read` before `finish`
+                    // so the premature-finish guard passes cleanly.
+                    let mround = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.modify_round;
+                        st.modify_round += 1;
+                        if r == 0 {
+                            st.modify_parent = Some(start.parent_continuation_id.clone());
+                        }
+                        r
+                    };
+                    if mround == 0 {
+                        modify_entered.notify_one();
+                        release_modify.notified().await;
+                        let id = state.lock().unwrap().store.put("mod");
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "rd-mod",
+                                "read",
+                                json!({"path": "lib.rs", "start_line": 1, "end_line": 5}).to_string(),
+                            )],
+                            115,
+                        );
+                    } else {
+                        let id = state.lock().unwrap().store.put("mod");
+                        send_finish_turn(
+                            &tx,
+                            &id,
+                            json!({
+                                "success": true,
+                                "summary": "Inspected lib.rs; no edits needed.",
+                                "pins": []
+                            }),
+                            130,
+                        );
+                    }
+                } else if delta.contains("[SIDE QUESTION (/btw)") {
+                    // Concurrent `/btw` worker: record its exact StartTurn and stay open until the
+                    // main turn completes and attempts to retire `trunk_r0`.
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.btw_start = Some(start.clone());
+                    }
+                    btw_entered.notify_one();
+                    release_btw.notified().await;
+                    let id = state.lock().unwrap().store.put("btw");
+                    send_finish_turn(
+                        &tx,
+                        &id,
+                        json!({
+                            "success": true,
+                            "summary": "lib.rs exports add().",
+                            "pins": [
+                                {"path": "lib.rs", "start_line": 1, "end_line": 1, "note": "add function"}
+                            ]
+                        }),
+                        135,
+                    );
+                } else {
+                    let (tround, id) = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.trunk_round;
+                        st.trunk_round += 1;
+                        let id = st.store.put("trunk");
+                        if r == 0 {
+                            st.trunk_r0_id = Some(id.clone());
+                        }
+                        (r, id)
+                    };
+                    if tround == 0 {
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "mod-1",
+                                "modify",
+                                json!({"task": "Inspect lib.rs"}).to_string(),
+                            )],
+                            100,
+                        );
+                    } else {
+                        send_text_turn(&tx, &id, "Main turn finished.", 160);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        trunk_round: 0,
+        modify_round: 0,
+        modify_parent: None,
+        btw_start: None,
+        deleted_ids: Vec::new(),
+        trunk_r0_id: None,
+        trunk_r0_live_when_trunk_finished: None,
+    }));
+    let modify_entered = Arc::new(tokio::sync::Notify::new());
+    let release_modify = Arc::new(tokio::sync::Notify::new());
+    let btw_entered = Arc::new(tokio::sync::Notify::new());
+    let release_btw = Arc::new(tokio::sync::Notify::new());
+
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc {
+        state: state.clone(),
+        modify_entered: modify_entered.clone(),
+        release_modify: release_modify.clone(),
+        btw_entered: btw_entered.clone(),
+        release_btw: release_btw.clone(),
+    })
+    .await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let btw_handle = session.btw_handle();
+    let (_main_cancel_tx, main_cancel_rx) = watch::channel(false);
+    let (_btw_cancel_tx, btw_cancel_rx) = watch::channel(false);
+
+    let main_task = tokio::spawn(async move {
+        let res = session
+            .run_turn(
+                "Run modify task",
+                AnswerFormat::None,
+                main_cancel_rx,
+                |_| {},
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap();
+        (session, res)
+    });
+
+    // Wait until the active `modify` worker has forked from trunk round 0.
+    modify_entered.notified().await;
+
+    // Launch `/btw` concurrently while the `modify` worker is still running.
+    let btw_task = tokio::spawn(async move {
+        btw_handle
+            .run_btw(
+                "What does lib.rs export?",
+                btw_cancel_rx,
+                None,
+                |_| {},
+                &AutoAllowApproval,
+            )
+            .await
+            .unwrap()
+    });
+    btw_entered.notified().await;
+
+    // Now let the `modify` worker and main turn finish while `/btw` is STILL pinned on `trunk_r0`.
+    release_modify.notify_one();
+    let (session, main_res) = main_task.await.unwrap();
+    assert_eq!(main_res.text, "Main turn finished.");
+
+    // Verify `trunk_r0` is STILL alive (pin prevented premature ephemeral deletion).
+    {
+        let mut st = state.lock().unwrap();
+        let trunk_r0 = st.trunk_r0_id.clone().unwrap();
+        st.trunk_r0_live_when_trunk_finished = Some(st.store.get(&trunk_r0));
+    }
+
+    // Release `/btw` and verify it completes with hydrated pins and triggers deferred deletion.
+    release_btw.notify_one();
+    let btw_res = btw_task.await.unwrap();
+    assert!(btw_res.success);
+    assert_eq!(btw_res.summary, "lib.rs exports add().");
+    assert_eq!(btw_res.pins.len(), 1);
+    assert!(btw_res.pins[0].snippet.contains("L1:"));
 
     let st = state.lock().unwrap();
-    assert_eq!(st.store.created_requests.len(), 1);
+    let trunk_r0 = st.trunk_r0_id.as_ref().unwrap();
+    assert_eq!(
+        st.modify_parent.as_deref(),
+        Some(trunk_r0.as_str()),
+        "modify worker must fork from trunk round 0"
+    );
+    let btw_start = st.btw_start.as_ref().expect("/btw must have started");
+    assert_eq!(
+        btw_start.parent_continuation_id, *trunk_r0,
+        "/btw must fork from the exact same trunk continuation as the active worker, not the worker"
+    );
     assert!(
-        st.store.created_requests[0]
+        btw_start.require_exact_prefix,
+        "concurrent mid-turn /btw must preserve exact KV prefix sharing off trunk"
+    );
+    assert_eq!(
+        btw_start.delta_messages[0].role,
+        Role::Tool as i32,
+        "concurrent /btw must close the active turn's pending tool call before the side question"
+    );
+    assert_eq!(
+        btw_start.delta_messages[1].role,
+        Role::User as i32,
+        "side question must follow the closed tool call as Role::User"
+    );
+    assert_eq!(
+        st.trunk_r0_live_when_trunk_finished,
+        Some(true),
+        "ephemeral trunk continuation must stay pinned while /btw is running"
+    );
+    assert!(
+        st.deleted_ids.contains(trunk_r0),
+        "deferred delete must clean up ephemeral trunk continuation once /btw finishes: {:?}",
+        st.deleted_ids
+    );
+    // Main session transcript must not contain the `/btw` question or answer.
+    let transcript_blob: String = session
+        .session_record()
+        .transcript_fallback
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !transcript_blob.contains("What does lib.rs export?")
+            && !transcript_blob.contains("lib.rs exports add()"),
+        "/btw must not mutate main session transcript: {transcript_blob:?}"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn vision_worker_views_image_and_expands_image_pins_to_main_thread() {
+    fn tiny_png(w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out
+    }
+
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        explore_round: usize,
+        modify_round: usize,
+        worker_saw_explore_images: Vec<String>,
+        worker_saw_modify_overlay_images: Vec<String>,
+        trunk_saw_explore_pin_images: Vec<String>,
+        trunk_saw_modify_pin_images: Vec<String>,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    fn extract_tool_images(start: &StartTurn) -> Vec<String> {
+        let mut out = Vec::new();
+        for msg in &start.delta_messages {
+            for part in &msg.parts {
+                if let Some(message_part::Part::ToolResult(tr)) = &part.part {
+                    out.extend(tr.image_urls.iter().cloned());
+                }
+            }
+        }
+        out
+    }
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-vlm".into(),
+                max_model_len: 32_768,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                tool_parser_kind: "dsml".into(),
+                supports_vision: true,
+                max_image_bytes: 4 * 1024 * 1024,
+                max_images_per_prompt: 16,
+                ..Default::default()
+            }))
+        }
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 80)))
+        }
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if st.store.get(&id) {
+                Ok(Response::new(cont_info(&id, "", 80)))
+            } else {
+                Err(Status::not_found("missing"))
+            }
+        }
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let mut st = self.0.lock().unwrap();
+            Ok(Response::new(DeleteContinuationResponse {
+                deleted: st.store.delete(&req.into_inner().continuation_id),
+            }))
+        }
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut stream = req.into_inner();
+            while let Some(Ok(_)) = stream.next().await {}
+            let id = self.0.lock().unwrap().store.put("append");
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info(&id, "", 120)),
+                prompt_tokens: 120,
+                reused_tokens: 100,
+                elapsed_ms: 4,
+            }))
+        }
+        type SessionStream = ServerStream;
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                let first = match inbound.message().await {
+                    Ok(Some(ev)) => ev,
+                    _ => return,
+                };
+                let Some(session_client_event::Event::Start(start)) = first.event else {
+                    return;
+                };
+                let tools = allowed_tools(&start);
+                let imgs = extract_tool_images(&start);
+
+                if tools.contains(&"edit") {
+                    assert!(
+                        tools.contains(&"view_image"),
+                        "modify allowlist on vision core must include view_image: {tools:?}"
+                    );
+                    let (mround, id) = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.modify_round;
+                        st.modify_round += 1;
+                        if r == 2 {
+                            st.worker_saw_modify_overlay_images = imgs;
+                        }
+                        (r, st.store.put("mod"))
+                    };
+                    if mround == 0 {
+                        // Generate a fresh PNG inside the worker's isolated overlay via python/shell.
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "sh-gen",
+                                "shell",
+                                json!({
+                                    "command": "python3 -c \"import struct; open('after.png','wb').write(b'\\x89PNG\\r\\n\\x1a\\n' + struct.pack('>I4sII5BI', 13, b'IHDR', 7, 9, 8, 2, 0, 0, 0, 0))\""
+                                })
+                                .to_string(),
+                            )],
+                            110,
+                        );
+                    } else if mround == 1 {
+                        // Inspect the newly generated PNG inside the overlay before finishing.
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "vi-mod",
+                                "view_image",
+                                json!({"path": "after.png"}).to_string(),
+                            )],
+                            130,
+                        );
+                    } else {
+                        send_finish_turn(
+                            &tx,
+                            &id,
+                            json!({
+                                "success": true,
+                                "summary": "Generated after.png and verified visually.",
+                                "pins": [],
+                                "image_pins": [
+                                    {"path": "after.png", "note": "updated render"}
+                                ]
+                            }),
+                            150,
+                        );
+                    }
+                } else if tools.contains(&"finish") {
+                    assert!(
+                        tools.contains(&"view_image"),
+                        "explore allowlist on vision core must include view_image: {tools:?}"
+                    );
+                    let (eround, id) = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.explore_round;
+                        st.explore_round += 1;
+                        if r == 1 {
+                            st.worker_saw_explore_images = imgs;
+                        }
+                        (r, st.store.put("exp"))
+                    };
+                    if eround == 0 {
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "vi-exp",
+                                "view_image",
+                                json!({"path": "before.png"}).to_string(),
+                            )],
+                            100,
+                        );
+                    } else {
+                        send_finish_turn(
+                            &tx,
+                            &id,
+                            json!({
+                                "success": true,
+                                "summary": "before.png shows misaligned header.",
+                                "pins": [],
+                                "image_pins": [
+                                    {"path": "before.png", "note": "header overlap"}
+                                ]
+                            }),
+                            125,
+                        );
+                    }
+                } else {
+                    assert!(
+                        !tools.contains(&"view_image"),
+                        "main trunk stays pure orchestrator without raw view_image: {tools:?}"
+                    );
+                    let (tround, id) = {
+                        let mut st = state.lock().unwrap();
+                        let r = st.trunk_round;
+                        st.trunk_round += 1;
+                        if r == 1 {
+                            st.trunk_saw_explore_pin_images = imgs;
+                        } else if r == 2 {
+                            st.trunk_saw_modify_pin_images = imgs;
+                        }
+                        (r, st.store.put("trunk"))
+                    };
+                    if tround == 0 {
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "call-exp",
+                                "explore",
+                                json!({"question": "Inspect before.png"}).to_string(),
+                            )],
+                            90,
+                        );
+                    } else if tround == 1 {
+                        send_tool_call_turn(
+                            &tx,
+                            &id,
+                            vec![(
+                                0,
+                                "call-mod",
+                                "modify",
+                                json!({"task": "Render updated after.png"}).to_string(),
+                            )],
+                            140,
+                        );
+                    } else {
+                        send_text_turn(&tx, &id, "Inspected both before.png and after.png.", 200);
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    fs::write(repo.path().join("before.png"), tiny_png(5, 6)).unwrap();
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(64),
+        trunk_round: 0,
+        explore_round: 0,
+        modify_round: 0,
+        worker_saw_explore_images: Vec::new(),
+        worker_saw_modify_overlay_images: Vec::new(),
+        trunk_saw_explore_pin_images: Vec::new(),
+        trunk_saw_modify_pin_images: Vec::new(),
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let res = session
+        .run_turn(
+            "Check before.png and render after.png",
+            AnswerFormat::None,
+            cancel_rx,
+            |_| {},
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.text, "Inspected both before.png and after.png.");
+    assert!(repo.path().join("after.png").exists(), "modify must commit after.png");
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.worker_saw_explore_images.len(), 1);
+    assert!(st.worker_saw_explore_images[0].starts_with("data:image/png;base64,"));
+    assert_eq!(st.trunk_saw_explore_pin_images, st.worker_saw_explore_images);
+
+    assert_eq!(st.worker_saw_modify_overlay_images.len(), 1);
+    assert!(st.worker_saw_modify_overlay_images[0].starts_with("data:image/png;base64,"));
+    assert_eq!(
+        st.trunk_saw_modify_pin_images,
+        st.worker_saw_modify_overlay_images,
+        "after.png hydrated from disk post-merge must match what modify viewed in overlay"
+    );
+
+    // Persisted session transcript must retain hydrated image_urls for clean continuation rebuilds.
+    let stored_tool_images: usize = session
+        .session_record()
+        .transcript_fallback
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.image_urls.len())
+        .sum();
+    assert_eq!(stored_tool_images, 2);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn modify_persist_all_rejects_parallel_batch_and_persists_single_worktree_as_is() {
+    struct State {
+        store: BoundedMockStore,
+        trunk_round: usize,
+        worker_calls: usize,
+        saw_parallel_rejection: bool,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("root");
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.get(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.delete(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+        }
+
+        async fn append(
+            &self,
+            req: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            let mut stream = req.into_inner();
+            while let Some(Ok(_)) = stream.next().await {}
+            let mut st = self.0.lock().unwrap();
+            let id = st.store.put("app");
+            Ok(Response::new(AppendResponse {
+                continuation: Some(cont_info(&id, "", 130)),
+                prompt_tokens: 130,
+                reused_tokens: 120,
+                elapsed_ms: 1,
+            }))
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            req: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            let mut inbound = req.into_inner();
+            let state = self.0.clone();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = inbound.next().await {
+                    let Some(session_client_event::Event::Start(start)) = msg.event else {
+                        continue;
+                    };
+                    let tools = allowed_tools(&start);
+                    let delta = extract_delta_text(&start);
+                    let parent = start.parent_continuation_id.clone();
+
+                    let mut st = state.lock().unwrap();
+                    if !st.store.get(&parent) {
+                        send_session_error(&tx, "not_found", "missing parent".to_owned());
+                        continue;
+                    }
+
+                    if tools.contains(&"modify") {
+                        let round = st.trunk_round;
+                        st.trunk_round += 1;
+                        if round == 0 {
+                            // Invalid batch: 2 modify calls where one asks for persist_all=true.
+                            let id = st.store.put("t-invalid");
+                            drop(st);
+                            send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![
+                                    (
+                                        0,
+                                        "m-bad-1",
+                                        "modify",
+                                        json!({"task": "Build bundle", "persist_all": true})
+                                            .to_string(),
+                                    ),
+                                    (
+                                        1,
+                                        "m-bad-2",
+                                        "modify",
+                                        json!({"task": "Edit lib.rs", "persist_all": false})
+                                            .to_string(),
+                                    ),
+                                ],
+                                120,
+                            );
+                        } else if round == 1 {
+                            assert!(
+                                delta.contains("persist_all: true")
+                                    && delta.contains("cannot be combined"),
+                                "expected parallel persist_all rejection in trunk delta: {delta}"
+                            );
+                            st.saw_parallel_rejection = true;
+                            // Valid single modify with persist_all=true.
+                            let id = st.store.put("t-single");
+                            drop(st);
+                            send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "m-ok",
+                                    "modify",
+                                    json!({"task": "Build dist bundle", "persist_all": true})
+                                        .to_string(),
+                                )],
+                                140,
+                            );
+                        } else {
+                            assert!(
+                                delta.contains("Applied full CoW worktree as-is (persist_all=true)"),
+                                "expected persist_all confirmation in trunk delta: {delta}"
+                            );
+                            let id = st.store.put("t-done");
+                            drop(st);
+                            send_text_turn(&tx, &id, "Built dist/bundle.js with persist_all.", 160);
+                        }
+                    } else {
+                        let step = st.worker_calls;
+                        st.worker_calls += 1;
+                        let id = st.store.put("w");
+                        drop(st);
+                        if step == 0 {
+                            send_tool_call_turn(
+                                &tx,
+                                &id,
+                                vec![(
+                                    0,
+                                    "sh-1",
+                                    "shell",
+                                    json!({
+                                        "command": "mkdir -p dist && echo 'built' > dist/bundle.js",
+                                        "cwd": ".",
+                                        "timeout_seconds": 15
+                                    })
+                                    .to_string(),
+                                )],
+                                150,
+                            );
+                        } else {
+                            send_finish_turn(
+                                &tx,
+                                &id,
+                                json!({
+                                    "success": true,
+                                    "summary": "Built dist/bundle.js",
+                                    "pins": []
+                                }),
+                                155,
+                            );
+                        }
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    fs::write(repo.path().join(".gitignore"), "dist/\n").unwrap();
+
+    let state = Arc::new(Mutex::new(State {
+        store: BoundedMockStore::new(32),
+        trunk_round: 0,
+        worker_calls: 0,
+        saw_parallel_rejection: false,
+    }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.allow_unsafe = true;
+
+    let mut session = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap()
+        .with_workspace_backend(Arc::from(
+            default_workspace_backend(repo.path()).expect("workspace backend"),
+        ));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+    let mut saw_fork_started = 0usize;
+    let res = session
+        .run_turn(
+            "Build bundle",
+            AnswerFormat::None,
+            cancel_rx,
+            |ev| {
+                if matches!(ev, AgentEvent::ForkStarted { .. }) {
+                    saw_fork_started += 1;
+                }
+            },
+            &AutoAllowApproval,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.text, "Built dist/bundle.js with persist_all.");
+    assert_eq!(
+        saw_fork_started, 1,
+        "rejected parallel persist_all batch must not spawn any worker forks"
+    );
+    assert!(state.lock().unwrap().saw_parallel_rejection);
+    assert_eq!(
+        fs::read_to_string(repo.path().join("dist/bundle.js")).unwrap(),
+        "built\n"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn resume_rebuilds_live_continuation_when_prefix_fingerprint_is_missing_or_stale() {
+    struct State {
+        store: BoundedMockStore,
+    }
+    struct MockSvc(Arc<Mutex<State>>);
+
+    #[tonic::async_trait]
+    impl ContinuationService for MockSvc {
+        async fn get_capabilities(
+            &self,
+            _: Request<GetCapabilitiesRequest>,
+        ) -> Result<Response<CapabilitiesResponse>, Status> {
+            Ok(Response::new(CapabilitiesResponse {
+                model_id: "mock-model".into(),
+                max_model_len: 16_384,
+                max_concurrency: 4,
+                strict_tools: true,
+                speculative_grammar_delivery: true,
+                ..Default::default()
+            }))
+        }
+
+        async fn create_continuation(
+            &self,
+            req: Request<CreateContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let mut st = self.0.lock().unwrap();
+            st.store.created_requests.push(req.into_inner());
+            let id = st.store.put("rebuilt");
+            Ok(Response::new(cont_info(&id, "", 120)))
+        }
+
+        async fn get_continuation(
+            &self,
+            req: Request<GetContinuationRequest>,
+        ) -> Result<Response<ContinuationInfo>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.get(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(cont_info(&id, "", 100)))
+        }
+
+        async fn delete_continuation(
+            &self,
+            req: Request<DeleteContinuationRequest>,
+        ) -> Result<Response<DeleteContinuationResponse>, Status> {
+            let id = req.into_inner().continuation_id;
+            let mut st = self.0.lock().unwrap();
+            if !st.store.delete(&id) {
+                return Err(Status::not_found(format!("continuation {id:?} not found")));
+            }
+            Ok(Response::new(DeleteContinuationResponse { deleted: true }))
+        }
+
+        async fn append(
+            &self,
+            _: Request<Streaming<AppendRequest>>,
+        ) -> Result<Response<AppendResponse>, Status> {
+            unreachable!()
+        }
+
+        type SessionStream = ServerStream;
+
+        async fn session(
+            &self,
+            _: Request<Streaming<SessionClientEvent>>,
+        ) -> Result<Response<Self::SessionStream>, Status> {
+            unreachable!()
+        }
+    }
+
+    let repo = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    // Pre-seed a LIVE continuation on the server representing a pre-upgrade session with no
+    // `prefix_fingerprint` saved on disk.
+    let mut mock_store = BoundedMockStore::new(16);
+    let legacy_cont_id = mock_store.put("legacy-live");
+    let store = SessionStore::with_base_dir(store_dir.path().to_path_buf(), repo.path());
+    store
+        .save_session(&SessionRecord {
+            session_id: "s-legacy".into(),
+            continuation_id: legacy_cont_id.clone(),
+            git_tree_oid: None,
+            model_id: "mock-model".into(),
+            prefix_fingerprint: None,
+            created_unix_ms: 1000,
+            updated_unix_ms: 1000,
+            title: "Legacy session".into(),
+            transcript_fallback: vec![StoredMessage {
+                role: "user".into(),
+                text: "Old turn".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                is_error: false,
+                image_urls: Vec::new(),
+            }],
+            checkpoints: Vec::new(),
+        })
+        .unwrap();
+
+    let state = Arc::new(Mutex::new(State { store: mock_store }));
+    let (_addr, client, server_task) = spawn_mock_service(MockSvc(state.clone())).await;
+
+    let mut cfg = HarnessConfig::new(repo.path().to_path_buf());
+    cfg.session_store_dir = Some(store_dir.path().to_path_buf());
+    cfg.resume_session_id = Some("s-legacy".into());
+    cfg.allow_unsafe = true;
+
+    let session = AgentSession::connect_with_client(cfg.clone(), client.clone())
+        .await
+        .unwrap();
+    assert_ne!(
+        session.session_record().continuation_id,
+        legacy_cont_id,
+        "resuming a session with a missing/stale prefix_fingerprint must rebuild instead of reusing a stale server continuation"
+    );
+    assert!(session.session_record().prefix_fingerprint.is_some());
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.store.created_requests.len(), 1);
+        let modify_tool = st.store.created_requests[0]
             .tools
             .iter()
-            .all(|t| !t.strict),
-        "all 8 session tools must have strict=false when speculative_grammar_delivery is false"
-    );
-    assert!(
-        st.trunk_deltas[0].0
-            && st.trunk_deltas[0]
-                .1
-                .contains("Tool `read` is not callable on the main thread"),
-        "main thread must reject disallowed read cleanly: {:?}",
-        st.trunk_deltas[0]
-    );
-    assert!(
-        st.worker_deltas
-            .iter()
-            .any(|(err, msg)| *err && msg.contains("Tool `edit` is not callable inside a read-only")),
-        "explore worker must reject edit cleanly: {:?}",
-        st.worker_deltas
-    );
-    assert!(
-        st.worker_deltas
-            .iter()
-            .any(|(err, msg)| *err && msg.contains("Tool `modify` is only callable on the main thread")),
-        "explore worker must reject modify cleanly: {:?}",
-        st.worker_deltas
-    );
+            .find(|t| t.name == "modify")
+            .expect("modify tool in rebuilt continuation");
+        assert!(
+            modify_tool.parameters_json.contains("\"persist_all\""),
+            "rebuilt continuation must carry the current modify schema"
+        );
+        assert!(
+            st.store.deleted_ids.contains(&legacy_cont_id),
+            "stale server continuation should be deleted best-effort after rebuild"
+        );
+    }
+
+    // Resuming a second time with the matching fingerprint must reuse the live continuation with
+    // zero extra CreateContinuation calls.
+    let second_id = session.session_record().continuation_id.clone();
+    let resumed_again = AgentSession::connect_with_client(cfg, client)
+        .await
+        .unwrap();
+    assert_eq!(resumed_again.session_record().continuation_id, second_id);
+    assert_eq!(state.lock().unwrap().store.created_requests.len(), 1);
 
     server_task.abort();
 }

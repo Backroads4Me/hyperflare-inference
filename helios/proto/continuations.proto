@@ -52,6 +52,9 @@ message CapabilitiesResponse {
   uint32 prefill_chunk_size = 12;
   bool is_sleeping = 13;
   uint32 sleep_level = 14;
+  bool supports_vision = 15;
+  uint64 max_image_bytes = 16;
+  uint32 max_images_per_prompt = 17;
 }
 
 enum Role {
@@ -74,6 +77,8 @@ message ToolResultPart {
   string name = 2;
   string content = 3;
   bool is_error = 4;
+  // Optional multimodal image inputs (data URLs) returned alongside the tool text.
+  repeated string image_urls = 5;
 }
 
 message MessagePart {
@@ -82,6 +87,7 @@ message MessagePart {
     string reasoning = 2;
     ToolCallPart tool_call = 3;
     ToolResultPart tool_result = 4;
+    string image_url = 5;
   }
 }
 

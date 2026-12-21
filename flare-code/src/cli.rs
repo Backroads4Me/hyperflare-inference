@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Command-line entrypoint for interactive `flare-code` TUI and headless `flare-code exec`.
+//! Command-line entrypoint for interactive `flare code` TUI and headless `flare code exec`.
 
 use std::{
+    ffi::OsString,
     fs,
     io::{self, Write},
     net::IpAddr,
@@ -17,13 +18,19 @@ use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 use tokio::sync::watch;
 
-use flare_code::{
-    AgentSession, AnswerFormat, AutoAllowApproval, AutoDenyApproval, HarnessConfig, tui,
+use crate::{
+    AgentSession, AnswerFormat, AutoAllowApproval, AutoDenyApproval, HarnessConfig,
+    client::{
+        AI_GATEWAY_SERVICE_TYPE, DEFAULT_LOOPBACK_URL, DEFAULT_MDNS_DISCOVERY_TIMEOUT,
+        StartupServerSelection, discover_servers, select_startup_server,
+    },
+    theme::TuiPreferences,
+    tui,
 };
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "flare-code",
+    name = "flare code",
     version,
     about = "Native Rust coding agent for Flare ContinuationService servers"
 )]
@@ -166,7 +173,7 @@ async fn run_exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
             Ok(text) => AnswerFormat::JsonSchema(text),
             Err(err) => {
                 eprintln!(
-                    "flare-code: failed to read --output-schema {}: {err}",
+                    "flare code: failed to read --output-schema {}: {err}",
                     schema_path.display()
                 );
                 return ExitCode::from(2);
@@ -177,7 +184,7 @@ async fn run_exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
             Ok(text) => AnswerFormat::Lark(text),
             Err(err) => {
                 eprintln!(
-                    "flare-code: failed to read --output-lark {}: {err}",
+                    "flare code: failed to read --output-lark {}: {err}",
                     lark_path.display()
                 );
                 return ExitCode::from(2);
@@ -190,7 +197,7 @@ async fn run_exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
     let config = match build_harness_config(cli, args.resume.clone()) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("flare-code: {err}");
+            eprintln!("flare code: {err}");
             return ExitCode::from(1);
         }
     };
@@ -198,7 +205,7 @@ async fn run_exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
     let mut session = match AgentSession::connect(config).await {
         Ok(session) => session,
         Err(err) => {
-            eprintln!("flare-code: {err}");
+            eprintln!("flare code: {err}");
             return ExitCode::from(1);
         }
     };
@@ -211,7 +218,7 @@ async fn run_exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
     });
 
     let emit_json = args.json;
-    let approval: &dyn flare_code::ApprovalHandler = if cli.allow_unsafe {
+    let approval: &dyn crate::ApprovalHandler = if cli.allow_unsafe {
         &AutoAllowApproval
     } else {
         &AutoDenyApproval
@@ -243,11 +250,11 @@ async fn run_exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
                 let _ = stdout.flush();
             }
             if result.cancelled {
-                eprintln!("flare-code: turn cancelled");
+                eprintln!("flare code: turn cancelled");
                 ExitCode::from(130)
             } else if result.denied_unsafe_action {
                 eprintln!(
-                    "flare-code: unsafe action denied (pass --allow-unsafe to allow automatically)"
+                    "flare code: unsafe action denied (pass --allow-unsafe to allow automatically)"
                 );
                 ExitCode::from(1)
             } else {
@@ -255,43 +262,147 @@ async fn run_exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
             }
         }
         Err(err) => {
-            eprintln!("flare-code: {err}");
+            eprintln!("flare code: {err}");
             ExitCode::from(1)
         }
     }
 }
 
 async fn run_interactive(cli: &Cli) -> ExitCode {
-    let config = match build_harness_config(cli, None) {
+    let mut config = match build_harness_config(cli, None) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("flare-code: {err}");
+            eprintln!("flare code: {err}");
             return ExitCode::from(1);
         }
     };
+    // Saved interactive TUI preferences fill defaults while explicit CLI flags win.
+    let mut prefs = TuiPreferences::load_default();
+    if !cli.allow_unsafe && prefs.auto_approve_all {
+        config.allow_unsafe = true;
+    }
+    if !cli.no_agents_md && !prefs.load_agents_md {
+        config.load_agents_md = false;
+    }
+    config.compaction_threshold = prefs.clamped_compaction_threshold();
+
+    let explicit_server = config
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let mut discovered_name: Option<String> = None;
+
+    if !explicit_server {
+        let discovered =
+            discover_servers(config.api_key.as_deref(), DEFAULT_MDNS_DISCOVERY_TIMEOUT).await;
+        match select_startup_server(
+            &discovered,
+            prefs.last_server_url.as_deref(),
+            prefs.last_server_name.as_deref(),
+            prefs.last_server_model.as_deref(),
+        ) {
+            StartupServerSelection::Selected(srv) => {
+                config.server_url = Some(srv.url);
+                discovered_name = Some(srv.name);
+            }
+            StartupServerSelection::Multiple(servers) => {
+                match tui::run_startup_server_picker(
+                    servers,
+                    prefs.palette(),
+                    config.api_key.clone(),
+                )
+                .await
+                {
+                    Ok(Some(chosen)) => {
+                        config.server_url = Some(chosen.url);
+                        discovered_name = Some(chosen.name);
+                    }
+                    Ok(None) => return ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("flare code: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            StartupServerSelection::NoneFound => {
+                eprintln!(
+                    "flare code: {DEFAULT_LOOPBACK_URL}/health was unreachable and no {AI_GATEWAY_SERVICE_TYPE} services were found; pass --url <URL>"
+                );
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     let session = match AgentSession::connect(config).await {
         Ok(session) => session,
         Err(err) => {
-            eprintln!("flare-code: {err}");
+            eprintln!("flare code: {err}");
             return ExitCode::from(1);
         }
     };
+
+    // Remember the connected `(server, model)` when selected via discovery so future runs
+    // reconnect straight to it as long as that server is still advertising the same model.
+    if !explicit_server {
+        prefs.last_server_url = Some(session.client().base_url().to_owned());
+        prefs.last_server_name = discovered_name;
+        prefs.last_server_model = Some(session.capabilities().model_id.clone());
+        let _ = prefs.save_default();
+    }
+
     match tui::run_tui(session, cli.prompt.clone()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("flare-code: {err}");
+            eprintln!("flare code: {err}");
             ExitCode::from(1)
         }
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match &cli.command {
-        Some(Commands::Exec(args)) => run_exec(&cli, args).await,
-        None => run_interactive(&cli).await,
+/// Builds the full `argv` passed to `flare code`, prepending `"flare code"` and forwarding any
+/// top-level `flare --config <PATH>` option.
+pub fn build_subcommand_argv(config: Option<&Path>, args: &[OsString]) -> Vec<OsString> {
+    let mut argv = Vec::with_capacity(args.len() + 3);
+    argv.push(OsString::from("flare code"));
+    if let Some(path) = config {
+        argv.push(OsString::from("--config"));
+        argv.push(path.as_os_str().to_owned());
     }
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+/// Executes `flare code` in-process from an explicit `flare` top-level `--config` path and
+/// trailing subcommand arguments.
+pub fn run_for_flare_cli(config: Option<&Path>, args: &[OsString]) -> ExitCode {
+    let argv = build_subcommand_argv(config, args);
+    run_from_args(argv)
+}
+
+/// Parses CLI arguments and runs the interactive TUI or `exec` subcommand on a Tokio runtime.
+pub fn run_from_args<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = Cli::parse_from(args);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("flare code: failed to start async runtime: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    runtime.block_on(async move {
+        match &cli.command {
+            Some(Commands::Exec(args)) => run_exec(&cli, args).await,
+            None => run_interactive(&cli).await,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -301,7 +412,7 @@ mod tests {
     #[test]
     fn clap_accepts_global_config_flag_and_exec_subcommand() {
         let tui_cli = Cli::try_parse_from([
-            "flare-code",
+            "flare code",
             "--config",
             "/tmp/flare.toml",
             "--url",
@@ -316,7 +427,7 @@ mod tests {
         assert_eq!(tui_cli.prompt.as_deref(), Some("Inspect lib.rs"));
 
         let exec_cli = Cli::try_parse_from([
-            "flare-code",
+            "flare code",
             "--config",
             "/tmp/flare.toml",
             "exec",
@@ -334,6 +445,23 @@ mod tests {
                 assert!(args.json);
                 assert_eq!(args.output_schema.as_deref(), Some(Path::new("schema.json")));
                 assert_eq!(args.prompt, "Fix tests");
+            }
+            other => panic!("expected Exec subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_subcommand_argv_prepends_config_and_preserves_trailing_args() {
+        let argv = build_subcommand_argv(
+            Some(Path::new("/tmp/flare.toml")),
+            &[OsString::from("exec"), OsString::from("--json"), OsString::from("hello")],
+        );
+        let parsed = Cli::try_parse_from(&argv).expect("parse forwarded flare code argv");
+        assert_eq!(parsed.config.as_deref(), Some(Path::new("/tmp/flare.toml")));
+        match parsed.command {
+            Some(Commands::Exec(args)) => {
+                assert!(args.json);
+                assert_eq!(args.prompt, "hello");
             }
             other => panic!("expected Exec subcommand, got {other:?}"),
         }
@@ -365,13 +493,13 @@ limit = "24 GiB"
     #[test]
     fn no_agents_md_flag_disables_repository_guidance_loading() {
         let default_cli =
-            Cli::try_parse_from(["flare-code", "--repo", "/tmp/repo", "Inspect lib.rs"])
+            Cli::try_parse_from(["flare code", "--repo", "/tmp/repo", "Inspect lib.rs"])
                 .expect("parse default args");
         let default_cfg = build_harness_config(&default_cli, None).unwrap();
         assert!(default_cfg.load_agents_md);
 
         let opt_out_cli = Cli::try_parse_from([
-            "flare-code",
+            "flare code",
             "--repo",
             "/tmp/repo",
             "--no-agents-md",

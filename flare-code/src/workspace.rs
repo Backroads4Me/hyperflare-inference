@@ -100,6 +100,12 @@ pub struct MergeOutcome {
     pub diff: WorkspaceDiff,
     pub conflicts: Vec<MergeConflict>,
     pub modified_paths: Vec<String>,
+    /// True when a single winning worker's `.git/` mutations (e.g. `git init`, `git commit`)
+    /// were promoted cleanly into `repo_root/.git/`.
+    pub git_promoted: bool,
+    /// Non-empty when parallel workers mutated `.git/` and those mutations were intentionally
+    /// skipped so one worker's git index cannot overwrite another worker's merged files.
+    pub git_discarded_warning: Option<String>,
 }
 
 /// Which workspace isolation implementation created a [`BranchWorkspace`].
@@ -173,6 +179,15 @@ impl BranchWorkspace {
         &self.repo_root
     }
 
+    /// Per-worker overlay write layer (`upperdir`) holding files created or modified inside this
+    /// isolated workspace (including gitignored outputs such as temporary test screenshots).
+    pub fn upper_dir(&self) -> &Path {
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            BranchStorage::Overlayfs { upper_dir, .. } => upper_dir,
+        }
+    }
+
     /// Builds a read-write [`ToolExecutor`] bound strictly to this worker's isolated overlay.
     pub fn tool_executor(&self, session_log_dir: PathBuf) -> ToolExecutor {
         self.build_tool_executor(session_log_dir, false)
@@ -223,19 +238,20 @@ impl BranchWorkspace {
         Ok(build_workspace_diff(&changes))
     }
 
-    /// Promotes every non-ignored change from this single workspace back into `repo_root`
-    /// atomically (leaving `.git/` and ignored build artifacts untouched).
+    /// Promotes eligible non-ignored file creations, modifications, and deletions from this
+    /// workspace into `repo_root`, preserving Unix file permissions on written files.
     pub fn promote_to_repo(&self) -> Result<WorkspaceDiff, WorkspaceError> {
         let changes = self.collect_changes()?;
-        let diff = build_workspace_diff(&changes);
-        for change in changes {
+        let upper = self.upper_dir();
+        for change in &changes {
             let dest = self.repo_root.join(&change.rel_path);
-            match change.after {
+            match &change.after {
                 Some(bytes) => {
                     if let Some(parent) = dest.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    atomic_write_bytes(&dest, &bytes)?;
+                    let mode = unix_file_mode(&upper.join(&change.rel_path));
+                    atomic_write_bytes_with_mode(&dest, bytes, mode)?;
                 }
                 None => {
                     if dest.exists() {
@@ -244,7 +260,7 @@ impl BranchWorkspace {
                 }
             }
         }
-        Ok(diff)
+        Ok(build_workspace_diff(&changes))
     }
 
     fn collect_changes(&self) -> Result<Vec<RawFileChange>, WorkspaceError> {
@@ -269,38 +285,71 @@ impl Drop for BranchWorkspace {
     }
 }
 
-/// 3-way merges one or more successful isolated worker workspaces into `repo_root` against their
+/// Merges one or more successful isolated worker workspaces into `repo_root` against their
 /// shared pre-fork base state.
 ///
-/// - Disjoint file changes and non-overlapping same-file hunks merge cleanly and apply atomically.
-/// - Overlapping same-file edits write standard `<<<<<<< <label_a>` / `=======` / `>>>>>>> <label_b>`
-///   conflict markers directly into the target file on disk and report exact 1-indexed line spans
-///   in [`MergeOutcome::conflicts`].
-/// - Modify-vs-delete clashes keep the modified version on disk and record a conflict.
+/// - When `persist_all` is `true`, requires exactly one workspace and applies its entire accepted
+///   CoW worktree as-is (`.git/`, gitignored outputs, symlinks, empty directories, deletions, and
+///   Unix file modes) while keeping [`MergeOutcome::diff`] filtered to non-ignored files. Passing
+///   `persist_all = true` with multiple workspaces returns [`WorkspaceError::Command`].
+/// - When `persist_all` is `false`, promotes or 3-way merges eligible non-ignored files only
+///   (discarding gitignored files, `.git/`, and build caches):
+///   - Disjoint file changes and non-overlapping same-file hunks merge cleanly and apply atomically.
+///   - Overlapping same-file edits write standard `<<<<<<< <label_a>` / `=======` / `>>>>>>> <label_b>`
+///     conflict markers directly into the target file on disk and report exact 1-indexed line spans
+///     in [`MergeOutcome::conflicts`].
+///   - Modify-vs-delete clashes keep the modified version on disk and record a conflict.
 pub fn merge_workspaces_into_repo(
     repo_root: &Path,
     workspaces: &[(String, &BranchWorkspace)],
+    persist_all: bool,
 ) -> Result<MergeOutcome, WorkspaceError> {
     if workspaces.is_empty() {
         return Ok(MergeOutcome::default());
     }
 
+    if persist_all {
+        if workspaces.len() > 1 {
+            return Err(WorkspaceError::Command(
+                "persist_all=true requires a single modify worker and cannot be combined with parallel modify calls"
+                    .into(),
+            ));
+        }
+        let ws = workspaces[0].1;
+        let changes = ws.collect_changes()?;
+        let modified_paths: Vec<String> = changes.iter().map(|c| c.rel_path.clone()).collect();
+        let diff = build_workspace_diff(&changes);
+        let git_promoted = apply_accepted_overlay(repo_root, ws.upper_dir())?;
+        return Ok(MergeOutcome {
+            diff,
+            conflicts: Vec::new(),
+            modified_paths,
+            git_promoted,
+            git_discarded_warning: None,
+        });
+    }
+
     struct PerPathEdits {
         base: Option<Vec<u8>>,
-        edits: Vec<(String, Option<Vec<u8>>)>,
+        edits: Vec<(String, Option<Vec<u8>>, Option<u32>)>,
     }
 
     let mut by_path: BTreeMap<String, PerPathEdits> = BTreeMap::new();
     for (label, ws) in workspaces {
         let changes = ws.collect_changes()?;
+        let upper = ws.upper_dir();
         for change in changes {
+            let mode = change
+                .after
+                .as_ref()
+                .and_then(|_| unix_file_mode(&upper.join(&change.rel_path)));
             let entry = by_path
                 .entry(change.rel_path)
                 .or_insert_with(|| PerPathEdits {
                     base: change.before,
                     edits: Vec::new(),
                 });
-            entry.edits.push((label.clone(), change.after));
+            entry.edits.push((label.clone(), change.after, mode));
         }
     }
 
@@ -310,24 +359,32 @@ pub fn merge_workspaces_into_repo(
 
     for (rel_path, entry) in by_path {
         let dest = repo_root.join(&rel_path);
-        let final_after: Option<Vec<u8>> = if entry.edits.len() == 1 {
-            entry.edits.into_iter().next().unwrap().1
+        let (final_after, final_mode): (Option<Vec<u8>>, Option<u32>) = if entry.edits.len() == 1 {
+            let (_, after, mode) = entry.edits.into_iter().next().unwrap();
+            (after, mode)
         } else {
             let first = &entry.edits[0].1;
-            if entry.edits.iter().all(|(_, after)| after == first) {
-                first.clone()
+            let first_mode = entry.edits[0].2;
+            if entry.edits.iter().all(|(_, after, _)| after == first) {
+                (first.clone(), first_mode)
             } else {
                 let mut modifiers: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut modifier_mode: Option<u32> = None;
                 let mut deleters: Vec<String> = Vec::new();
-                for (label, after) in entry.edits {
+                for (label, after, mode) in entry.edits {
                     match after {
-                        Some(bytes) => modifiers.push((label, bytes)),
+                        Some(bytes) => {
+                            if modifier_mode.is_none() {
+                                modifier_mode = mode;
+                            }
+                            modifiers.push((label, bytes));
+                        }
                         None => deleters.push(label),
                     }
                 }
 
                 if modifiers.is_empty() {
-                    None
+                    (None, None)
                 } else {
                     let MergedFileResult {
                         bytes: merged_bytes,
@@ -385,7 +442,7 @@ pub fn merge_workspaces_into_repo(
                         });
                     }
 
-                    Some(merged_bytes)
+                    (Some(merged_bytes), modifier_mode)
                 }
             }
         };
@@ -395,7 +452,7 @@ pub fn merge_workspaces_into_repo(
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                atomic_write_bytes(&dest, bytes)?;
+                atomic_write_bytes_with_mode(&dest, bytes, final_mode)?;
             }
             None => {
                 if dest.exists() {
@@ -414,11 +471,29 @@ pub fn merge_workspaces_into_repo(
         }
     }
 
+    let git_mutators: Vec<&str> = workspaces
+        .iter()
+        .filter(|(_, ws)| overlay_has_git_mutations(ws.upper_dir()))
+        .map(|(label, _)| label.as_str())
+        .collect();
+    let git_discarded_warning = (!git_mutators.is_empty()).then(|| {
+        if workspaces.len() == 1 {
+            "Skipped .git/ changes because `modify` was called with `persist_all: false` (the default); call `modify` with `{\"task\": \"...\", \"persist_all\": true}` as a single `modify` call to persist `.git/` history.".to_owned()
+        } else {
+            format!(
+                "Skipped .git/ changes from parallel `modify` worker(s) ({}); call `modify` with `{{\"task\": \"...\", \"persist_all\": true}}` as a single `modify` call so `.git/` history reflects the merged tree.",
+                git_mutators.join(", ")
+            )
+        }
+    });
+
     let diff = build_workspace_diff(&net_changes);
     Ok(MergeOutcome {
         diff,
         conflicts,
         modified_paths,
+        git_promoted: false,
+        git_discarded_warning,
     })
 }
 
@@ -1038,7 +1113,21 @@ fn walk_overlay_upper(
     Ok(())
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+#[cfg(unix)]
+fn unix_file_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions().mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+fn unix_file_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+fn atomic_write_bytes_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let seq = WORKSPACE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
@@ -1046,9 +1135,155 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::process::id()
     ));
     fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
+}
+
+fn atomic_copy_file_preserving_mode(src: &Path, dest: &Path) -> io::Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let seq = WORKSPACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".flare-code-promote-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    fs::copy(src, &tmp)?;
+    #[cfg(unix)]
+    if let Some(mode) = unix_file_mode(src) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+    }
+    fs::rename(&tmp, dest).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+fn overlay_has_git_mutations(upper_dir: &Path) -> bool {
+    let upper_git = upper_dir.join(".git");
+    fs::symlink_metadata(&upper_git).is_ok() && !is_overlay_whiteout(&upper_git)
+}
+
+/// Applies the entire accepted CoW overlay `upper_dir` into `repo_root` as-is (working-tree
+/// files, `.gitignore`d files, `.git/`, symlinks, empty directories, whiteout deletions, opaque
+/// directories, and Unix permissions).
+///
+/// Safety guards at the root `.git` entry:
+/// - Refuses to delete an existing host `.git` via a top-level whiteout.
+/// - Skips `.git` promotion when `repo_root/.git` is a git worktree pointer file (`gitdir: ...`)
+///   so worktree pointers are never overwritten.
+///
+/// Returns `Ok(true)` if `.git/` was created or updated.
+#[cfg(target_os = "linux")]
+fn apply_accepted_overlay(repo_root: &Path, upper_dir: &Path) -> Result<bool, WorkspaceError> {
+    let mut git_promoted = false;
+    apply_overlay_subtree(upper_dir, repo_root, true, &mut git_promoted)?;
+    Ok(git_promoted)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_overlay_subtree(
+    upper_dir: &Path,
+    dest_dir: &Path,
+    is_repo_root: bool,
+    git_promoted: &mut bool,
+) -> Result<(), WorkspaceError> {
+    fs::create_dir_all(dest_dir)?;
+    if is_overlay_opaque_dir(upper_dir)
+        && let Ok(existing) = fs::read_dir(dest_dir)
+    {
+        for entry in existing.flatten() {
+            let name = entry.file_name();
+            if is_repo_root && name == ".git" {
+                continue;
+            }
+            let upper_child = upper_dir.join(&name);
+            if fs::symlink_metadata(&upper_child).is_err() || is_overlay_whiteout(&upper_child) {
+                let p = entry.path();
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
+    let entries = fs::read_dir(upper_dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let upper_path = entry.path();
+        let dest_path = dest_dir.join(&name);
+        let is_root_git = is_repo_root && name == ".git";
+
+        if is_overlay_whiteout(&upper_path) {
+            if is_root_git {
+                // Never delete an existing host `.git` via overlay whiteout.
+                continue;
+            }
+            if let Ok(dest_meta) = fs::symlink_metadata(&dest_path) {
+                if dest_meta.is_dir() {
+                    let _ = fs::remove_dir_all(&dest_path);
+                } else {
+                    let _ = fs::remove_file(&dest_path);
+                }
+            }
+            continue;
+        }
+
+        let meta = fs::symlink_metadata(&upper_path)?;
+        if meta.is_dir() {
+            if is_root_git {
+                if let Ok(dest_meta) = fs::symlink_metadata(&dest_path)
+                    && !dest_meta.is_dir()
+                {
+                    // Git worktree pointer file (`gitdir: ...`): do not overwrite it.
+                    continue;
+                }
+                *git_promoted = true;
+            } else if let Ok(dest_meta) = fs::symlink_metadata(&dest_path)
+                && !dest_meta.is_dir()
+            {
+                let _ = fs::remove_file(&dest_path);
+            }
+            apply_overlay_subtree(&upper_path, &dest_path, false, git_promoted)?;
+        } else if meta.file_type().is_symlink() {
+            if is_root_git {
+                continue;
+            }
+            let target = fs::read_link(&upper_path)?;
+            if let Ok(dest_meta) = fs::symlink_metadata(&dest_path) {
+                if dest_meta.is_dir() {
+                    let _ = fs::remove_dir_all(&dest_path);
+                } else {
+                    let _ = fs::remove_file(&dest_path);
+                }
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &dest_path)?;
+        } else if meta.is_file() {
+            if is_root_git {
+                continue;
+            }
+            if let Ok(dest_meta) = fs::symlink_metadata(&dest_path)
+                && dest_meta.is_dir()
+            {
+                let _ = fs::remove_dir_all(&dest_path);
+            }
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic_copy_file_preserving_mode(&upper_path, &dest_path)?;
+        }
+    }
+    Ok(())
 }
 
 fn format_bytes_diff(rel_path: &str, before: &[u8], after: &[u8]) -> (String, usize, usize) {
@@ -1169,6 +1404,7 @@ mod tests {
         let merged = merge_workspaces_into_repo(
             repo.path(),
             &[("task 1".to_owned(), &w1), ("task 2".to_owned(), &w2)],
+            false,
         )
         .unwrap();
 
@@ -1439,5 +1675,179 @@ mod tests {
             );
             assert!(out.content.contains(&format!("build-{i}")));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn single_worker_accepts_cow_worktree_as_is_including_git_ignored_files_symlinks_and_modes()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        fs::write(repo.path().join(".gitignore"), ".env.local\ndist/\n").unwrap();
+        fs::write(repo.path().join("app.txt"), "v1\n").unwrap();
+
+        if let Err(reason) = OverlayfsBackend::is_available_for(repo.path()) {
+            eprintln!("skipping overlayfs test: unprivileged userns overlayfs unavailable: {reason}");
+            return;
+        }
+
+        let backend = OverlayfsBackend;
+        let ws = backend.create_branch(repo.path(), 0).unwrap();
+        let mut exec = ws.tool_executor(logs.path().to_path_buf());
+
+        let cmd = "\
+            git init -q && \
+            git config user.email test@example.com && \
+            git config user.name Tester && \
+            echo 'v2' > app.txt && \
+            echo 'SECRET=1' > .env.local && \
+            mkdir -p dist empty_dir && \
+            echo 'bundle' > dist/app.bundle.js && \
+            printf '#!/bin/sh\\necho hi\\n' > run.sh && \
+            chmod +x run.sh && \
+            ln -s app.txt app_link.txt && \
+            git add .gitignore app.txt run.sh app_link.txt && \
+            git commit -q -m 'initial commit'\
+        ";
+        let sh = exec
+            .shell(
+                "git-init",
+                cmd,
+                None,
+                Some(30),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!sh.is_error, "overlay shell failed: {}", sh.content);
+
+        // Before promotion, host has no `.git/`, no `.env.local`, no `dist/`.
+        assert!(!repo.path().join(".git").exists());
+        assert!(!repo.path().join(".env.local").exists());
+        assert!(!repo.path().join("dist/app.bundle.js").exists());
+
+        // 1. Default (`persist_all = false`) commits only eligible non-ignored source files
+        //    (preserving executable bits) and warns that `.git/` changes were skipped.
+        let source_only =
+            merge_workspaces_into_repo(repo.path(), &[("worker-1".into(), &ws)], false).unwrap();
+        assert!(!source_only.git_promoted);
+        assert!(
+            source_only
+                .git_discarded_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("\"persist_all\": true"))
+        );
+        assert_eq!(fs::read_to_string(repo.path().join("app.txt")).unwrap(), "v2\n");
+        let run_mode = fs::metadata(repo.path().join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(run_mode & 0o111, 0, "run.sh executable bit must be preserved even with persist_all=false");
+        assert!(!repo.path().join(".git").exists());
+        assert!(!repo.path().join(".env.local").exists());
+        assert!(!repo.path().join("dist/app.bundle.js").exists());
+
+        // 2. Explicit `persist_all = true` on a single worker applies the CoW worktree as-is.
+        let merged =
+            merge_workspaces_into_repo(repo.path(), &[("worker-1".into(), &ws)], true).unwrap();
+        drop(ws);
+
+        assert!(merged.git_promoted);
+        assert!(merged.git_discarded_warning.is_none());
+        // Diff stays clean (gitignored files & `.git/` stay out of the text diff).
+        assert!(!merged.diff.files.iter().any(|f| f.rel_path.starts_with(".git")));
+        assert!(!merged.diff.files.iter().any(|f| f.rel_path == ".env.local"));
+
+        // Accepted worktree landed as-is on disk!
+        assert!(repo.path().join(".git").is_dir());
+        assert_eq!(
+            fs::read_to_string(repo.path().join(".env.local")).unwrap(),
+            "SECRET=1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path().join("dist/app.bundle.js")).unwrap(),
+            "bundle\n"
+        );
+        assert!(repo.path().join("empty_dir").is_dir());
+        assert_eq!(
+            fs::read_link(repo.path().join("app_link.txt")).unwrap(),
+            PathBuf::from("app.txt")
+        );
+        let mode = fs::metadata(repo.path().join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "run.sh executable bit must be preserved");
+
+        // Real git repo on host has the commit and a clean working tree.
+        let log_out = Command::new("git")
+            .args(["log", "-1", "--pretty=%s"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(log_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&log_out.stdout).trim(),
+            "initial commit"
+        );
+        let status_out = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(status_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&status_out.stdout).trim().is_empty(),
+            "host git tree should be clean: {}",
+            String::from_utf8_lossy(&status_out.stdout)
+        );
+
+        // 3. Parallel 2-worker merge rejects `persist_all = true`, and with `persist_all = false`
+        //    merges eligible files while warning about skipped `.git/` changes.
+        let w1 = backend.create_branch(repo.path(), 1).unwrap();
+        let w2 = backend.create_branch(repo.path(), 2).unwrap();
+        let mut e1 = w1.tool_executor(logs.path().to_path_buf());
+        let mut e2 = w2.tool_executor(logs.path().to_path_buf());
+        let _ = e1
+            .shell(
+                "w1-commit",
+                "echo one > one.txt && git add one.txt && git commit -q -m 'from w1'",
+                None,
+                Some(30),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!e2.write("two.txt", "two\n", &AllowAllAuthorizer).await.is_error);
+
+        let rejected = merge_workspaces_into_repo(
+            repo.path(),
+            &[("worker-1".into(), &w1), ("worker-2".into(), &w2)],
+            true,
+        );
+        assert!(
+            rejected.is_err(),
+            "persist_all=true must error when merging multiple workspaces"
+        );
+
+        let parallel = merge_workspaces_into_repo(
+            repo.path(),
+            &[("worker-1".into(), &w1), ("worker-2".into(), &w2)],
+            false,
+        )
+        .unwrap();
+        drop(w1);
+        drop(w2);
+        assert!(!parallel.git_promoted);
+        assert!(
+            parallel
+                .git_discarded_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("worker-1") && w.contains("\"persist_all\": true"))
+        );
+        assert!(repo.path().join("one.txt").is_file());
+        assert!(repo.path().join("two.txt").is_file());
     }
 }

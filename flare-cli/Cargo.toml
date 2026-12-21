@@ -39,6 +39,9 @@ tempfile = "3"
 [dev-dependencies]
 prost = "0.14"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+flare-code = { path = "../flare-code" }
+
 # DGX Spark and Grace hosts serve multi-host cores over RoCEnante, which loads libibverbs.so.1 lazily at run time.
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 flare-helios = { path = "../helios", features = ["runtime-core", "server", "roce"] }

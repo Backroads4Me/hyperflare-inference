@@ -445,7 +445,7 @@ default, desktop client only when `[server] advertise = true`; peer ranks and
 
 | Bind address | Advertised addresses |
 | --- | --- |
-| Loopback (`127.0.0.1`, `::1`) | None |
+| Loopback (`127.0.0.1`, `::1`) | That loopback address strictly on the loopback interface (same-machine discovery only; never announced on LAN interfaces) |
 | `0.0.0.0` | IPv4 addresses of up, non-loopback, non-point-to-point interfaces |
 | `::` | Non-link-local (`fe80::/10` excluded) IPv6, plus IPv4 when dual-stack (Linux unless `bindv6only=1`; never Windows) |
 | Specific address | That address on its owning interface |

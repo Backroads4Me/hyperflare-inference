@@ -210,12 +210,30 @@ fn convert_message(msg: ConversationMessage) -> std::result::Result<inference::M
                 });
             }
             message_part::Part::ToolResult(tr) => {
+                let mut content = Vec::with_capacity(1 + tr.image_urls.len());
+                if !tr.content.is_empty() || tr.image_urls.is_empty() {
+                    content.push(inference::Part::Text(tr.content));
+                }
+                for url in tr.image_urls {
+                    if url.is_empty() {
+                        return Err(Status::invalid_argument(
+                            "tool_result image_url must be nonempty",
+                        ));
+                    }
+                    content.push(inference::Part::Image(url));
+                }
                 parts.push(inference::Part::ToolResult {
                     id: (!tr.id.is_empty()).then_some(tr.id),
                     name: (!tr.name.is_empty()).then_some(tr.name),
-                    content: vec![inference::Part::Text(tr.content)],
+                    content,
                     is_error: tr.is_error,
                 });
+            }
+            message_part::Part::ImageUrl(url) => {
+                if url.is_empty() {
+                    return Err(Status::invalid_argument("image_url must be nonempty"));
+                }
+                parts.push(inference::Part::Image(url));
             }
         }
     }
@@ -629,6 +647,17 @@ impl ContinuationService for ContinuationsGrpc {
             prefill_chunk_size: config.limits.prefill_chunk_size as u32,
             is_sleeping: sleep.is_sleeping,
             sleep_level: u32::from(sleep.level.unwrap_or(0)),
+            supports_vision: self.state.images.is_some(),
+            max_image_bytes: self
+                .state
+                .images
+                .as_ref()
+                .map_or(0, |p| p.max_encoded_bytes() as u64),
+            max_images_per_prompt: self
+                .state
+                .images
+                .as_ref()
+                .map_or(0, |p| p.limits().max_images.min(u32::MAX as usize) as u32),
         }))
     }
 
@@ -1980,4 +2009,89 @@ async fn run_session_turn(
 
     let err = generation.failure();
     let _ = emit_turn_error(&tx, map_error_to_session_code(&err), err.to_string(), true).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_message_maps_user_and_tool_result_images() {
+        let user_msg = ConversationMessage {
+            role: proto::Role::User as i32,
+            parts: vec![
+                proto::MessagePart {
+                    part: Some(message_part::Part::Text("Inspect this".into())),
+                },
+                proto::MessagePart {
+                    part: Some(message_part::Part::ImageUrl(
+                        "data:image/png;base64,AAAA".into(),
+                    )),
+                },
+            ],
+            phase: String::new(),
+        };
+        let converted_user = convert_message(user_msg).expect("valid user image message");
+        assert_eq!(converted_user.role, inference::Role::User);
+        assert_eq!(converted_user.parts.len(), 2);
+        assert!(matches!(
+            &converted_user.parts[1],
+            inference::Part::Image(url) if url == "data:image/png;base64,AAAA"
+        ));
+
+        let tool_msg = ConversationMessage {
+            role: proto::Role::Tool as i32,
+            parts: vec![proto::MessagePart {
+                part: Some(message_part::Part::ToolResult(proto::ToolResultPart {
+                    id: "call-1".into(),
+                    name: "explore".into(),
+                    content: "Summary: header overlaps".into(),
+                    is_error: false,
+                    image_urls: vec![
+                        "data:image/png;base64,BBBB".into(),
+                        "data:image/jpeg;base64,CCCC".into(),
+                    ],
+                })),
+            }],
+            phase: String::new(),
+        };
+        let converted_tool = convert_message(tool_msg).expect("valid tool result with images");
+        assert_eq!(converted_tool.role, inference::Role::Tool);
+        match &converted_tool.parts[0] {
+            inference::Part::ToolResult {
+                id,
+                name,
+                content,
+                is_error,
+            } => {
+                assert_eq!(id.as_deref(), Some("call-1"));
+                assert_eq!(name.as_deref(), Some("explore"));
+                assert!(!is_error);
+                assert_eq!(content.len(), 3);
+                assert!(matches!(&content[0], inference::Part::Text(t) if t == "Summary: header overlaps"));
+                assert!(matches!(&content[1], inference::Part::Image(u) if u == "data:image/png;base64,BBBB"));
+                assert!(matches!(&content[2], inference::Part::Image(u) if u == "data:image/jpeg;base64,CCCC"));
+            }
+            other => panic!("expected ToolResult part, got {other:?}"),
+        }
+
+        // Empty image URLs must be rejected as invalid_argument.
+        let bad_tool = ConversationMessage {
+            role: proto::Role::Tool as i32,
+            parts: vec![proto::MessagePart {
+                part: Some(message_part::Part::ToolResult(proto::ToolResultPart {
+                    id: "call-2".into(),
+                    name: "view_image".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                    image_urls: vec![String::new()],
+                })),
+            }],
+            phase: String::new(),
+        };
+        assert_eq!(
+            convert_message(bad_tool).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
 }

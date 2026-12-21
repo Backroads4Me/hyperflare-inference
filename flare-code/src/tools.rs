@@ -34,6 +34,11 @@ use crate::{
 pub const DEFAULT_READ_MAX_LINES: usize = 2_000;
 /// Maximum formatted text bytes returned by one `read` call (`64 KiB`).
 pub const DEFAULT_READ_MAX_BYTES: usize = 64 * 1024;
+/// Default maximum raw image file size (`16 MiB`, safely under the `32 MiB` gRPC frame ceiling
+/// after base64 expansion).
+pub const DEFAULT_MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard client cap on raw image bytes before base64 encoding (`22 MiB` raw ≈ `29.3 MiB` base64).
+pub const MAX_CLIENT_IMAGE_BYTES: usize = 22 * 1024 * 1024;
 /// Default `shell` timeout in seconds.
 pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 120;
 /// Maximum permitted `shell` timeout in seconds.
@@ -90,6 +95,7 @@ impl ActionAuthorizer for DenyAllAuthorizer {
 #[derive(Clone, Debug)]
 pub struct ToolOutcome {
     pub content: String,
+    pub image_urls: Vec<String>,
     pub is_error: bool,
     pub summary: String,
     pub diff: Option<String>,
@@ -105,6 +111,115 @@ pub struct CodePin {
     pub start_line: usize,
     pub end_line: usize,
     pub note: String,
+}
+
+/// Reference to an in-repo image file returned by a worker for disk-backed hydration back into
+/// the main thread's tool result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePin {
+    pub path: String,
+    pub note: String,
+}
+
+/// Disk-verified image pin carrying the validated MIME type, optional pixel dimensions, byte size,
+/// and base64 `data:` URL hydrated verbatim from disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydratedImagePin {
+    pub path: String,
+    pub note: String,
+    pub mime_type: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub byte_len: usize,
+    pub data_url: String,
+}
+
+/// Result of validating and hydrating a worker's `image_pins` against live in-repo image files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HydratedImagePinsResult {
+    pub pins: Vec<HydratedImagePin>,
+    pub dropped: usize,
+}
+
+/// Computes the effective raw image byte cap from a server-advertised `max_image_bytes` value.
+pub fn effective_max_image_bytes(server_max_bytes: u64) -> usize {
+    if server_max_bytes == 0 {
+        DEFAULT_MAX_IMAGE_BYTES
+    } else {
+        usize::try_from(server_max_bytes)
+            .unwrap_or(MAX_CLIENT_IMAGE_BYTES)
+            .min(MAX_CLIENT_IMAGE_BYTES)
+    }
+}
+
+/// Validates every requested [`ImagePin`] against live in-repo image files (excluding `.git/` and
+/// out-of-repo paths), sniffs PNG/JPEG/WebP/GIF headers, enforces `max_image_bytes`, and hydrates
+/// base64 `data:` URLs verbatim from disk.
+pub fn hydrate_image_pins(
+    repo_root: &Path,
+    requested: &[ImagePin],
+    max_image_bytes: usize,
+) -> HydratedImagePinsResult {
+    hydrate_image_pins_in_workspace(repo_root, None, requested, max_image_bytes)
+}
+
+/// Hydrates requested [`ImagePin`] references against an optional worker overlay `upper_dir` first
+/// (so screenshots written to gitignored paths such as `tests/shots/*.png` inside the transaction
+/// expand cleanly to the main thread without committing them to git), falling back to `repo_root`.
+pub fn hydrate_image_pins_in_workspace(
+    repo_root: &Path,
+    upper_dir: Option<&Path>,
+    requested: &[ImagePin],
+    max_image_bytes: usize,
+) -> HydratedImagePinsResult {
+    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canonical_upper =
+        upper_dir.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let mut out = HydratedImagePinsResult::default();
+    let mut seen_paths = std::collections::HashSet::new();
+
+    for pin in requested {
+        let raw_path = pin.path.trim();
+        if raw_path.is_empty() {
+            out.dropped += 1;
+            continue;
+        }
+        let target = Path::new(raw_path);
+        if has_git_component(&canonical_root, target).unwrap_or(true)
+            || !is_within_repo(&canonical_root, target).unwrap_or(false)
+        {
+            out.dropped += 1;
+            continue;
+        }
+        let Ok((_, resolved)) = resolve_target_path(&canonical_root, target) else {
+            out.dropped += 1;
+            continue;
+        };
+        let display = format_display_path(&canonical_root, &resolved);
+        if !seen_paths.insert(display.clone()) {
+            continue;
+        }
+        let load_path = if let (Some(upper), Ok(rel)) =
+            (canonical_upper.as_deref(), resolved.strip_prefix(&canonical_root))
+        {
+            match resolve_target_path(upper, rel) {
+                Ok((_, upper_resolved))
+                    if upper_resolved.starts_with(upper) && upper_resolved.is_file() =>
+                {
+                    upper_resolved
+                }
+                _ => resolved,
+            }
+        } else {
+            resolved
+        };
+        match load_hydrated_image(&display, &load_path, pin.note.trim(), max_image_bytes) {
+            Ok(hydrated) => out.pins.push(hydrated),
+            Err(_) => out.dropped += 1,
+        }
+    }
+
+    out
 }
 
 /// Disk-verified code pin carrying exact verbatim numbered `L<n>:` lines from `repo_root`.
@@ -281,6 +396,7 @@ pub struct ToolExecutor {
     spill_log_paths: Vec<String>,
     file_cache: HashMap<PathBuf, CachedFile>,
     overlay: Option<OverlayMountSpec>,
+    max_image_bytes: usize,
 }
 
 #[derive(Deserialize)]
@@ -290,6 +406,11 @@ struct ReadArgs {
     start_line: Option<i64>,
     #[serde(default)]
     end_line: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ViewImageArgs {
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -331,6 +452,7 @@ impl ToolExecutor {
             spill_log_paths: Vec::new(),
             file_cache: HashMap::new(),
             overlay: None,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
         }
     }
 
@@ -349,7 +471,14 @@ impl ToolExecutor {
             spill_log_paths: Vec::new(),
             file_cache: HashMap::new(),
             overlay: Some(overlay),
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
         }
+    }
+
+    /// Configures the maximum raw image size accepted by `view_image`.
+    pub fn with_max_image_bytes(mut self, max_image_bytes: usize) -> Self {
+        self.max_image_bytes = max_image_bytes.clamp(1, MAX_CLIENT_IMAGE_BYTES);
+        self
     }
 
     fn map_read_path(&self, resolved: &Path) -> Result<PathBuf, std::io::Error> {
@@ -413,7 +542,7 @@ impl ToolExecutor {
         self.file_cache.clear();
     }
 
-    /// Dispatches only read-only worker tools (`read` and `shell`) for `explore` workers.
+    /// Dispatches only read-only worker tools (`read`, `view_image`, and `shell`) for `explore` workers.
     pub async fn execute_readonly_json(
         &mut self,
         call_id: &str,
@@ -423,13 +552,13 @@ impl ToolExecutor {
         shell_hooks: ShellStreamHooks,
     ) -> ToolOutcome {
         match name {
-            "read" | "shell" => {
+            "read" | "view_image" | "shell" => {
                 self.execute_json(call_id, name, arguments_json, authorizer, shell_hooks)
                     .await
             }
             other => err_outcome(
                 other,
-                format!("tool {other:?} is not permitted in explore workers (allowed: read, shell)"),
+                format!("tool {other:?} is not permitted in explore workers (allowed: read, view_image, shell)"),
             ),
         }
     }
@@ -449,7 +578,7 @@ impl ToolExecutor {
         }
     }
 
-    /// Dispatches a JSON worker tool call by name (`read`, `edit`, `write`, `shell`).
+    /// Dispatches a JSON worker tool call by name (`read`, `view_image`, `edit`, `write`, `shell`).
     pub async fn execute_json(
         &mut self,
         call_id: &str,
@@ -463,6 +592,10 @@ impl ToolExecutor {
             "read" => match serde_json::from_str::<ReadArgs>(arguments_json) {
                 Ok(args) => self.read(&args.path, args.start_line, args.end_line, authorizer).await,
                 Err(err) => err_outcome("read", format!("invalid read arguments: {err}")),
+            },
+            "view_image" => match serde_json::from_str::<ViewImageArgs>(arguments_json) {
+                Ok(args) => self.view_image(&args.path, authorizer).await,
+                Err(err) => err_outcome("view_image", format!("invalid view_image arguments: {err}")),
             },
             "edit" => match serde_json::from_str::<EditArgs>(arguments_json) {
                 Ok(args) => {
@@ -615,6 +748,7 @@ impl ToolExecutor {
             let display = format_display_path(&self.repo_root, &resolved);
             return ToolOutcome {
                 content: format!("[{trimmed}: empty file (0 B)]"),
+                image_urls: Vec::new(),
                 is_error: false,
                 summary: format!("{trimmed} (empty)"),
                 diff: None,
@@ -669,12 +803,77 @@ impl ToolExecutor {
         let display = format_display_path(&self.repo_root, &resolved);
         ToolOutcome {
             content,
+            image_urls: Vec::new(),
             is_error: false,
             summary: format!("{trimmed}:{start}-{actual_end} ({line_count} lines)"),
             diff: None,
             spill_log_path: None,
             elapsed_ms: 0,
             inspected_paths: vec![display],
+        }
+    }
+
+    /// Loads a local PNG, JPEG, WebP, or GIF image (overlay-aware inside `modify`/`race` workers)
+    /// and returns it as a multimodal `data:` URL alongside format, dimension, and size metadata.
+    pub async fn view_image(
+        &mut self,
+        path: &str,
+        authorizer: &dyn ActionAuthorizer,
+    ) -> ToolOutcome {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return err_outcome("View", "path must not be empty");
+        }
+        let target = Path::new(trimmed);
+        if has_git_component(&self.repo_root, target).unwrap_or(true) {
+            return err_outcome(
+                &format!("View {trimmed} (rejected)"),
+                "refusing to read image files inside .git/ internals",
+            );
+        }
+        let (_, resolved) = match resolve_target_path(&self.repo_root, target) {
+            Ok(pair) => pair,
+            Err(err) => return err_outcome(&format!("View {trimmed}"), err.to_string()),
+        };
+        let within = is_within_repo(&self.repo_root, target).unwrap_or(false);
+        if !within {
+            let action = SafetyAction::ExternalFileOp {
+                op: "view_image".into(),
+                path: resolved.to_string_lossy().into_owned(),
+                repo_root: self.repo_root.to_string_lossy().into_owned(),
+            };
+            if let Err(reason) = authorizer.authorize(action).await {
+                return err_outcome(&format!("View {trimmed} (denied)"), reason);
+            }
+        }
+
+        let read_path = match self.map_read_path(&resolved) {
+            Ok(p) => p,
+            Err(err) => return err_outcome(&format!("View {trimmed}"), err.to_string()),
+        };
+        let display = format_display_path(&self.repo_root, &resolved);
+        match load_hydrated_image(&display, &read_path, "", self.max_image_bytes) {
+            Ok(img) => {
+                let dims = match (img.width, img.height) {
+                    (Some(w), Some(h)) => format!("{w}x{h}, "),
+                    _ => String::new(),
+                };
+                let size = format_binary_size(img.byte_len as u64);
+                ToolOutcome {
+                    content: format!(
+                        "[image {display}: {}, {dims}{size}]",
+                        img.mime_type
+                    ),
+                    image_urls: vec![img.data_url],
+                    is_error: false,
+                    summary: format!("{trimmed} ({dims}{size})"),
+                    diff: None,
+                    spill_log_path: None,
+                    elapsed_ms: 0,
+                    inspected_paths: vec![display],
+                }
+            }
+            Err(err) => err_outcome(&format!("View {trimmed}"), err),
         }
     }
 
@@ -803,6 +1002,7 @@ impl ToolExecutor {
         let display = format_display_path(&self.repo_root, &resolved);
         ToolOutcome {
             content: header,
+            image_urls: Vec::new(),
             is_error: false,
             summary: format!("{trimmed} (+{added} -{removed})"),
             diff: Some(diff),
@@ -875,6 +1075,7 @@ impl ToolExecutor {
         let display = format_display_path(&self.repo_root, &resolved);
         ToolOutcome {
             content: format!("wrote {trimmed} ({lines} lines, {size})"),
+            image_urls: Vec::new(),
             is_error: false,
             summary: format!("{trimmed} ({lines} lines, {size})"),
             diff: None,
@@ -964,6 +1165,7 @@ impl ToolExecutor {
                 };
                 ToolOutcome {
                     content: result.content,
+                    image_urls: Vec::new(),
                     is_error: result.exit_code != 0 || result.timed_out || result.cancelled,
                     summary: format!("{} ({status_label})", clamp_chars(cmd_trimmed, 60)),
                     diff: None,
@@ -1812,6 +2014,7 @@ pub(crate) fn build_unified_diff(
 fn err_outcome(summary: &str, message: impl Into<String>) -> ToolOutcome {
     ToolOutcome {
         content: message.into(),
+        image_urls: Vec::new(),
         is_error: true,
         summary: summary.to_owned(),
         diff: None,
@@ -1819,6 +2022,174 @@ fn err_outcome(summary: &str, message: impl Into<String>) -> ToolOutcome {
         elapsed_ms: 0,
         inspected_paths: Vec::new(),
     }
+}
+
+fn load_hydrated_image(
+    display_path: &str,
+    disk_path: &Path,
+    note: &str,
+    max_image_bytes: usize,
+) -> Result<HydratedImagePin, String> {
+    let meta = fs::metadata(disk_path)
+        .map_err(|err| format!("failed to stat image {display_path}: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("{display_path} is not a regular file"));
+    }
+    let byte_len = usize::try_from(meta.len())
+        .map_err(|_| format!("image {display_path} exceeds addressable size"))?;
+    if byte_len == 0 {
+        return Err(format!("image {display_path} is empty (0 B)"));
+    }
+    if byte_len > max_image_bytes {
+        return Err(format!(
+            "image {display_path} exceeds size limit ({} > {})",
+            format_binary_size(byte_len as u64),
+            format_binary_size(max_image_bytes as u64)
+        ));
+    }
+    let bytes =
+        fs::read(disk_path).map_err(|err| format!("failed to read image {display_path}: {err}"))?;
+    if bytes.len() > max_image_bytes {
+        return Err(format!(
+            "image {display_path} exceeds size limit ({} > {})",
+            format_binary_size(bytes.len() as u64),
+            format_binary_size(max_image_bytes as u64)
+        ));
+    }
+    let Some((mime_type, dims)) = sniff_image_format(&bytes) else {
+        return Err(format!(
+            "unsupported image format for {display_path}; expected PNG, JPEG, WebP, or GIF"
+        ));
+    };
+    let encoded = encode_base64(&bytes);
+    let data_url = format!("data:{mime_type};base64,{encoded}");
+    Ok(HydratedImagePin {
+        path: display_path.to_owned(),
+        note: note.to_owned(),
+        mime_type: mime_type.to_owned(),
+        width: dims.map(|(w, _)| w),
+        height: dims.map(|(_, h)| h),
+        byte_len: bytes.len(),
+        data_url,
+    })
+}
+
+fn sniff_image_format(bytes: &[u8]) -> Option<(&'static str, Option<(u32, u32)>)> {
+    // PNG: 8-byte signature followed by IHDR chunk carrying big-endian width/height at [16..24].
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let dims = if bytes.len() >= 24 && &bytes[12..16] == b"IHDR" {
+            let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            (w > 0 && h > 0).then_some((w, h))
+        } else {
+            None
+        };
+        return Some(("image/png", dims));
+    }
+    // JPEG: SOI marker 0xFF 0xD8 0xFF.
+    if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(("image/jpeg", parse_jpeg_dimensions(bytes)));
+    }
+    // GIF87a / GIF89a: little-endian u16 width/height at [6..10].
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return Some(("image/gif", (w > 0 && h > 0).then_some((w, h))));
+    }
+    // WebP: RIFF....WEBP.
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("image/webp", parse_webp_dimensions(bytes)));
+    }
+    None
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2usize;
+    while i + 4 <= bytes.len() {
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        // Standalone markers with no payload length.
+        if matches!(marker, 0xD8 | 0xD9 | 0x01 | 0xD0..=0xD7) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+        ) && seg_len >= 7
+        {
+            let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" => {
+            let w = 1 + (u32::from(bytes[24]) | (u32::from(bytes[25]) << 8) | (u32::from(bytes[26]) << 16));
+            let h = 1 + (u32::from(bytes[27]) | (u32::from(bytes[28]) << 8) | (u32::from(bytes[29]) << 16));
+            Some((w, h))
+        }
+        b"VP8 " if bytes[23] == 0x9D && bytes[24] == 0x01 && bytes[25] == 0x2A => {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = 1 + (bits & 0x3FFF);
+            let h = 1 + ((bits >> 14) & 0x3FFF);
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in chunks.by_ref() {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 1 {
+        let n = u32::from(rem[0]) << 16;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem.len() == 2 {
+        let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push('=');
+    }
+    out
 }
 
 fn floor_char_boundary(s: &str, mut index: usize) -> usize {
@@ -2135,5 +2506,138 @@ mod tests {
         assert!(!diff.contains("line 100"), "unchanged interior lines must not appear in diff:\n{diff}");
         assert!(diff.contains("-line 5\n+line 5 MODIFIED\n"));
         assert!(diff.contains("-line 195\n+line 195 MODIFIED\n"));
+    }
+
+    fn minimal_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        out.extend_from_slice(&0u32.to_be_bytes()); // dummy CRC for header sniff tests
+        out
+    }
+
+    #[tokio::test]
+    async fn view_image_and_hydrate_image_pins_validate_format_size_git_and_external_paths() {
+        let repo = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+
+        let png = minimal_png_bytes(12, 34);
+        fs::write(repo.path().join("shot.png"), &png).unwrap();
+        fs::write(repo.path().join("notes.txt"), b"not an image").unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::write(repo.path().join(".git/secret.png"), &png).unwrap();
+        let ext_path = outside.path().join("external.png");
+        fs::write(&ext_path, &png).unwrap();
+
+        let mut exec = ToolExecutor::new(repo.path().to_path_buf(), logs.path().to_path_buf())
+            .with_max_image_bytes(1024);
+
+        // In-repo PNG loads cleanly via both direct and read-only dispatch.
+        let ok = exec
+            .execute_readonly_json(
+                "c1",
+                "view_image",
+                r#"{"path":"shot.png"}"#,
+                &DenyAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!ok.is_error, "in-repo PNG should load without prompt: {}", ok.content);
+        assert!(ok.content.contains("image/png") && ok.content.contains("12x34"));
+        assert_eq!(ok.image_urls.len(), 1);
+        assert!(ok.image_urls[0].starts_with("data:image/png;base64,"));
+
+        // Non-image, .git/, and external paths (when denied) fail closed.
+        let bad_fmt = exec.view_image("notes.txt", &AllowAllAuthorizer).await;
+        assert!(bad_fmt.is_error && bad_fmt.image_urls.is_empty());
+
+        let git_err = exec.view_image(".git/secret.png", &AllowAllAuthorizer).await;
+        assert!(git_err.is_error && git_err.content.contains(".git/"));
+
+        let ext_denied = exec
+            .view_image(ext_path.to_str().unwrap(), &DenyAllAuthorizer)
+            .await;
+        assert!(ext_denied.is_error && ext_denied.image_urls.is_empty());
+
+        let ext_allowed = exec
+            .view_image(ext_path.to_str().unwrap(), &AllowAllAuthorizer)
+            .await;
+        assert!(!ext_allowed.is_error && ext_allowed.image_urls.len() == 1);
+
+        // Size limit rejects oversized images.
+        let mut tiny = ToolExecutor::new(repo.path().to_path_buf(), logs.path().to_path_buf())
+            .with_max_image_bytes(16);
+        let too_big = tiny.view_image("shot.png", &AllowAllAuthorizer).await;
+        assert!(too_big.is_error && too_big.content.contains("exceeds size limit"));
+
+        // hydrate_image_pins keeps valid unique in-repo images and drops invalid/external/.git/non-images.
+        let hydrated = hydrate_image_pins(
+            repo.path(),
+            &[
+                ImagePin {
+                    path: "shot.png".into(),
+                    note: "main view".into(),
+                },
+                ImagePin {
+                    path: "./shot.png".into(),
+                    note: "duplicate".into(),
+                },
+                ImagePin {
+                    path: "notes.txt".into(),
+                    note: "not image".into(),
+                },
+                ImagePin {
+                    path: ".git/secret.png".into(),
+                    note: "git".into(),
+                },
+                ImagePin {
+                    path: ext_path.to_string_lossy().into_owned(),
+                    note: "outside".into(),
+                },
+            ],
+            1024,
+        );
+        assert_eq!(hydrated.pins.len(), 1);
+        assert_eq!(hydrated.dropped, 3);
+        assert_eq!(hydrated.pins[0].path, "shot.png");
+        assert_eq!(hydrated.pins[0].width, Some(12));
+        assert_eq!(hydrated.pins[0].height, Some(34));
+        assert_eq!(hydrated.pins[0].data_url, ok.image_urls[0]);
+
+        // Overlay-only images (e.g. gitignored `tests/shots/*.png` written in a worker) hydrate
+        // from `upper_dir` while falling back to `repo_root` for untouched files.
+        let upper = TempDir::new().unwrap();
+        fs::create_dir_all(upper.path().join("tests/shots")).unwrap();
+        fs::write(upper.path().join("tests/shots/midgame.png"), &png).unwrap();
+        let overlay_hydrated = hydrate_image_pins_in_workspace(
+            repo.path(),
+            Some(upper.path()),
+            &[
+                ImagePin {
+                    path: "tests/shots/midgame.png".into(),
+                    note: "overlay-only gitignored capture".into(),
+                },
+                ImagePin {
+                    path: "shot.png".into(),
+                    note: "existing host image".into(),
+                },
+            ],
+            1024,
+        );
+        assert_eq!(overlay_hydrated.dropped, 0);
+        assert_eq!(overlay_hydrated.pins.len(), 2);
+        assert_eq!(overlay_hydrated.pins[0].path, "tests/shots/midgame.png");
+        assert_eq!(overlay_hydrated.pins[1].path, "shot.png");
+
+        // RFC 4648 base64 sanity vectors.
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
     }
 }
