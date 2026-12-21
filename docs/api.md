@@ -573,11 +573,13 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   (returns parseable undeclared tool calls), `"none"`, `"required"` (Anthropic
   `{"type":"any"}`), and named function/custom/namespace tools. Named selection
   shows only that tool, hides answer text (keeping reasoning and usage), fails
-  on wrong-tool calls, and requires ≥1 completed call. `"required"` adds a
-  system instruction on Jinja/TMLv0, and both required and named choices
-  require a completed declared call (missing -> HTTP 500 or terminal SSE
-  error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
-  opens the DSML block only in non-thinking mode.
+  on wrong-tool calls, and requires ≥1 completed call. On Jinja and TMLv0,
+  required and named choices add the required-tool system instruction to the
+  first system message and render template `tool_choice: "required"`; named
+  selection still restricts the rendered tools to the selected tool. Both
+  required and named choices require a completed declared call (missing -> HTTP
+  500 or terminal SSE error). DeepSeek V4/V4.1 renders named choices like
+  `"auto"`; `"required"` opens the DSML block only in non-thinking mode.
   Qwen/ChatML, GLM, TMLv0 and `DELIMITED_ARGS_JSON` constrain required and
   named calls during generation even for non-strict tools. Non-strict arguments
   still stream without schema validation. With `DELIMITED_ARGS_JSON`, optional

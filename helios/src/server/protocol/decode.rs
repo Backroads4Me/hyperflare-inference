@@ -4063,9 +4063,13 @@ SOURCE: /[\s\S]+/
                 let mut body = weather_request(choice.clone(), strict);
                 body["parallel_tool_calls"] = json!(true);
                 let prepared = prepare(body.clone());
-                assert_eq!(
+                let decoded = decode(Protocol::Chat, body.clone(), false).unwrap();
+                let (_, _, options) =
+                    crate::server::request::template_inputs(&frontend, &decoded.request, 0).unwrap();
+                assert_eq!(options["tool_choice"], "required", "{choice}");
+                assert!(
                     prepared.rendered_prompt.contains("must call at least one"),
-                    choice != &named
+                    "{choice}"
                 );
                 assert_eq!(prepared.rendered_prompt.contains("calculate"), choice != &named);
                 let output = prepared.output.unwrap();
@@ -4180,18 +4184,14 @@ SOURCE: /[\s\S]+/
                 body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
                 let request = decode(Protocol::Chat, body, false).unwrap().request;
                 let (_, _, options) = crate::server::request::template_inputs(&frontend, &request, 0).unwrap();
-                let is_required = choice == json!("required");
-                assert_eq!(
-                    options["tool_choice"],
-                    if is_required { "required" } else { "auto" }
-                );
+                assert_eq!(options["tool_choice"], "required", "{choice}: {extra}");
                 let prepared = crate::server::request::prepare_inference(
                     &frontend, None, &compiler, &config, &request, 0, false,
                 ).unwrap();
                 assert!(prepared.prompt.grammar.is_none(), "{choice}: {extra}");
-                assert_eq!(
+                assert!(
                     prepared.rendered_prompt.contains("must call at least one"),
-                    is_required
+                    "{choice}: {extra}"
                 );
             }
         }

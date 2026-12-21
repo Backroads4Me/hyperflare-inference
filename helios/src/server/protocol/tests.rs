@@ -222,7 +222,7 @@ fn named_tool_choices_decode_validate_and_preserve_messages() {
             let Input::Conversation(messages) = &named.input else { panic!() };
             assert_eq!(
                 template_messages(messages, named.tool_choice.clone(), &[], true).unwrap(),
-                template_messages(messages, ToolChoice::Auto, &[], true).unwrap(),
+                template_messages(messages, ToolChoice::Required, &[], true).unwrap(),
             );
             requests.push(named);
         }

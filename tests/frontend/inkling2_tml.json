@@ -13,7 +13,7 @@
   "Every prompt carries the effort message; an absent effort is 0.9. Named efforts map through the checkpoint chat template's table; enable_thinking=false, Responses reasoning.effort=none and Messages thinking.type=disabled select effort 0. tml-renderers has no named efforts, thinking switch or tool_choice.",
   "Numeric efforts accept the inclusive range [0, 1] of tml-renderers. Named max and xhigh map to 0.99.",
   "Flare lowers developer instructions into one leading system message labeled 'System instructions:' and 'Developer instructions:' when any developer message is present.",
-  "tool_choice=none removes the tool declaration; a named tool_choice declares only that tool; tool_choice=required appends Flare's required-tool instruction to the first system message, inserting one when absent.",
+  "tool_choice=none removes the tool declaration and tool_choice=required appends Flare's required-tool instruction to the first system message, inserting one when absent; a named tool_choice declares only that tool and adds the same instruction.",
   "A tool result's own name names its frames; tml-renderers names an unnamed result after the most recent preceding call with its tool_call_id.",
   "Flare orders a batch of tool results by the order of their calls.",
   "A failed tool result, marked by Chat or Messages is_error or by tml-renderers' OpenAI tool_error parts, reaches tml-renderers as tool_error parts and renders <|content_tool_error|> frames.",
@@ -3085,6 +3085,10 @@
    "reference": {
     "messages": [
      {
+      "role": "system",
+      "content": "You must call at least one of the provided tools in your next response. Choose the appropriate tool and arguments."
+     },
+     {
       "role": "user",
       "content": "Weather?"
      }
@@ -3119,7 +3123,7 @@
     "effort": 0.9,
     "continuation": false
    },
-   "input_ids": [200002,2251,62,76529,200024,58,90,1,70469,1,25,1,2192,151306,220,143040,196982,91,406,62,65752,91,29,1,11,1,930,1,25,1,1404,1,11,1,71968,1,25,90,1,71961,1,25,90,1,77,1,25,90,1,57622,1,25,15,13,68128,68340,11,1,73278,1,25,16,68,10,68020,11,1,74452,1,25,16,68,12,22,11,1,1008,1,25,1,1158,1,92,11,1,80,1,25,90,1,70469,1,25,1,27,14,87,29,59,77,1,11,1,1008,1,25,1,1485,1,92,92,11,1,69812,1,25,58,1,80,1,60,11,1,1008,1,25,1,3156,1,92,11,1,1008,1,25,1,36404,1,92,60,200010,200002,200004,34182,279,154554,150628,25,220,15,13,24,200010,200000,200004,35120,30,200010]
+   "input_ids": [200002,200004,1735,150390,151272,149922,150957,150011,149879,149876,151089,152804,149881,150039,150757,150861,13,176632,149876,151785,151955,149880,155159,13,200010,200002,2251,62,76529,200024,58,90,1,70469,1,25,1,2192,151306,220,143040,196982,91,406,62,65752,91,29,1,11,1,930,1,25,1,1404,1,11,1,71968,1,25,90,1,71961,1,25,90,1,77,1,25,90,1,57622,1,25,15,13,68128,68340,11,1,73278,1,25,16,68,10,68020,11,1,74452,1,25,16,68,12,22,11,1,1008,1,25,1,1158,1,92,11,1,80,1,25,90,1,70469,1,25,1,27,14,87,29,59,77,1,11,1,1008,1,25,1,1485,1,92,92,11,1,69812,1,25,58,1,80,1,60,11,1,1008,1,25,1,3156,1,92,11,1,1008,1,25,1,36404,1,92,60,200010,200002,200004,34182,279,154554,150628,25,220,15,13,24,200010,200000,200004,35120,30,200010]
   },
   {
    "name": "tool_choice_required",

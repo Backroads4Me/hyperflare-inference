@@ -644,4 +644,25 @@ fn prepare_validated_inference_configures_tml_frame_guard_from_effort_and_ignore
         guard.check(think_tok),
         crate::output::tml::TmlGuardDecision::InjectToken(text_tok)
     );
+
+    // 8. A named tool choice lowers to the required template option and instruction
+    //    while declaring only the selected tool.
+    let named_body = json!({
+        "model": config.model_id,
+        "tools": [
+            {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "other", "parameters": {"type": "object"}}}
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let decoded_named = decode(Protocol::Chat, named_body.clone(), false).unwrap();
+    let (messages, _, options) = template_inputs(&frontend, &decoded_named.request, 0).unwrap();
+    assert_eq!(options["tool_choice"], "required");
+    assert!(messages[0]["content"].as_str().unwrap().contains("must call at least one"));
+    assert_eq!(options["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(options["tools"][0]["function"]["name"], "lookup");
+    let named_req = prepare(named_body);
+    assert!(named_req.rendered_prompt.contains("must call at least one"));
+    assert_eq!(named_req.output.unwrap().content.tools.len(), 1);
 }

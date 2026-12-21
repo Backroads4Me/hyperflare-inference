@@ -721,15 +721,21 @@ pub(super) fn template_inputs<'a>(
     // Encoders without their own tool-choice and response-format syntax receive
     // shared instruction messages.
     let shared_lowering = !frontend.prompt_encoder().renders_tool_choice();
+    // A shared template cannot name the selected function. Requiring a call with
+    // only that function in the tool list expresses a named choice.
+    let shared_tool_choice = if shared_lowering && !preserve_prefix_choice {
+        match &request.tool_choice {
+            ToolChoice::Named(_) => ToolChoice::Required,
+            choice => choice.clone(),
+        }
+    } else {
+        ToolChoice::Auto
+    };
     let (mut normalized, raw) = match &request.input {
         Input::Conversation(messages) => (
             super::inference::template_messages(
                 messages,
-                if shared_lowering && !preserve_prefix_choice {
-                    request.tool_choice.clone()
-                } else {
-                    ToolChoice::Auto
-                },
+                shared_tool_choice,
                 &request.checkpoint_hints,
                 !frontend.prompt_encoder().renders_tool_errors(),
             )?,
@@ -773,6 +779,7 @@ pub(super) fn template_inputs<'a>(
         ToolChoice::Auto | ToolChoice::Allowed { .. } => None,
         ToolChoice::None => Some("none"),
         ToolChoice::Required => Some("required"),
+        ToolChoice::Named(_) if shared_lowering => Some("required"),
         ToolChoice::Named(_) => Some("auto"),
     };
     if let Some(choice) = tool_choice {

@@ -199,8 +199,16 @@ fn named_selection_only_filters_tools_and_none_restores_a_text_turn() {
             "tool_choice":{"type":"function","function":{"name":"lookup"}}})).unwrap();
         let selected = fixture.prepare(json!({"messages":messages,"tools":[tools[0]],
             "tool_choice":"auto"})).unwrap();
-        assert_eq!(named.rendered_prompt, selected.rendered_prompt, "{encoder:?}");
-        assert_eq!(named.prompt.tokens, selected.prompt.tokens);
+        if encoder == PromptEncoder::Jinja {
+            assert_ne!(named.rendered_prompt, selected.rendered_prompt, "{encoder:?}");
+            assert_ne!(named.prompt.tokens, selected.prompt.tokens, "{encoder:?}");
+            assert!(named.rendered_prompt.contains("must call at least one"), "{encoder:?}");
+            assert!(named.rendered_prompt.ends_with("required"), "{encoder:?}");
+            assert!(selected.rendered_prompt.ends_with("auto"), "{encoder:?}");
+        } else {
+            assert_eq!(named.rendered_prompt, selected.rendered_prompt, "{encoder:?}");
+            assert_eq!(named.prompt.tokens, selected.prompt.tokens, "{encoder:?}");
+        }
         assert!(named.prompt.grammar.is_none());
         assert!(named.rendered_prompt.contains("Previous result"));
         assert_eq!(named.output.content.tools.len(), 1);

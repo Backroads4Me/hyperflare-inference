@@ -409,7 +409,7 @@ pub fn template_messages(
     if let Some(start) = assistant_start {
         order_tool_result_batch(&mut out[start..]);
     }
-    if tool_choice == ToolChoice::Required {
+    if matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
         let instruction = "You must call at least one of the provided tools in your next response. Choose the appropriate tool and arguments.";
         append_system_instruction(&mut out, instruction)?;
     }

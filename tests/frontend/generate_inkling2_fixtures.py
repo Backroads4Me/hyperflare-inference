@@ -59,8 +59,9 @@ CONVENTIONS = [
     "Numeric efforts accept the inclusive range [0, 1] of tml-renderers. Named max and xhigh map to 0.99.",
     "Flare lowers developer instructions into one leading system message labeled 'System instructions:' and "
     "'Developer instructions:' when any developer message is present.",
-    "tool_choice=none removes the tool declaration; a named tool_choice declares only that tool; tool_choice=required "
-    "appends Flare's required-tool instruction to the first system message, inserting one when absent.",
+    "tool_choice=none removes the tool declaration and tool_choice=required appends Flare's required-tool "
+    "instruction to the first system message, inserting one when absent; a named tool_choice declares only that "
+    "tool and adds the same instruction.",
     "A tool result's own name names its frames; tml-renderers names an unnamed result after the most recent "
     "preceding call with its tool_call_id.",
     "Flare orders a batch of tool results by the order of their calls.",
@@ -331,7 +332,8 @@ prompt("continue_reasoning", {"messages": [user("Name a color."), {"role": "assi
        messages=[user("Name a color."), {"role": "assistant", "reasoning_content": "Pick"}], continuation=True)
 prompt("tool_choice_none", {"messages": [user("Weather?")], "tools": [WEATHER], "tool_choice": "none"}, tools=[])
 prompt("tool_choice_named", {"messages": [user("Weather?")], "tools": [WEATHER, SEARCH],
-                             "tool_choice": {"type": "function", "function": {"name": "search"}}}, tools=[SEARCH])
+                             "tool_choice": {"type": "function", "function": {"name": "search"}}},
+       tools=[SEARCH], messages=[system(REQUIRED_TOOL), user("Weather?")])
 prompt("tool_choice_required", {"messages": [system("Be brief."), user("Weather?")], "tools": [WEATHER],
                                 "tool_choice": "required"},
        messages=[system("Be brief.\n\n" + REQUIRED_TOOL), user("Weather?")])
