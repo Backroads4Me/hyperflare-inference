@@ -11,24 +11,54 @@ use std::collections::{BTreeMap, BTreeSet};
 const EM_CUDA: u64 = 190;
 const PT_LOAD: u32 = 1;
 const PT_PHDR: u32 = 6;
+const PF_R: u32 = 4;
+const PF_RX: u32 = 5;
+const PF_RW: u32 = 6;
+const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
+const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
 const SHT_CUDA_INFO: u32 = 0x7000_0000;
 const SHT_CUDA_CALLGRAPH: u32 = 0x7000_0001;
 const SHT_CUDA_PROTOTYPE: u32 = 0x7000_0002;
+const SHT_CUDA_GLOBAL: u32 = 0x7000_0007;
+const SHT_CUDA_GLOBAL_INIT: u32 = 0x7000_0008;
+const SHT_CUDA_LOCAL: u32 = 0x7000_0009;
+const SHT_CUDA_SHARED: u32 = 0x7000_000a;
+const SHT_CUDA_RESERVED_SHARED: u32 = 0x7000_0015;
+const SHT_CUDA_CAPMERC_TEXT: u32 = 0x7000_0016;
+const SHT_CUDA_MERC_CONSTANT_USER: u32 = 0x7000_007c;
+const SHT_CUDA_MERC_CONSTANT_PIC: u32 = 0x7000_007d;
 const SHT_CUDA_MERC_START: u32 = 0x7000_0080;
+const SHT_CUDA_MERC_REL: u32 = 0x7000_0081;
+const SHT_CUDA_MERC_RELA: u32 = 0x7000_0082;
+const SHT_CUDA_MERC_INFO: u32 = 0x7000_0083;
 const SHT_CUDA_MERC_SYMTAB: u32 = 0x7000_0085;
+const SHT_CUDA_COMPAT: u32 = 0x7000_0086;
+const SHT_CUDA_MERC_CALLGRAPH: u32 = 0x7000_008a;
 const SHT_CUDA_MERC_END: u32 = 0x7000_00ff;
 const SHF_WRITE: u64 = 0x1;
 const SHF_ALLOC: u64 = 0x2;
+const SHF_EXECINSTR: u64 = 0x4;
 const SHF_INFO_LINK: u64 = 0x40;
 const SHF_CUDA_MERCURY: u64 = 0x1000_0000;
 const SHN_LORESERVE: u16 = 0xff00;
 const SHN_XINDEX: u16 = 0xffff;
 const MAX_SECTION_ALIGN: u64 = 65536;
+
+fn is_nobits_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        SHT_NOBITS
+            | SHT_CUDA_GLOBAL
+            | SHT_CUDA_LOCAL
+            | SHT_CUDA_SHARED
+            | SHT_CUDA_RESERVED_SHARED
+    )
+}
 
 #[derive(Clone, Debug)]
 struct Section {
@@ -116,7 +146,7 @@ impl<'a> Elf<'a> {
             .sections
             .get(index)
             .ok_or_else(|| invalid("invalid cubin section reference"))?;
-        if s.kind == SHT_NOBITS {
+        if is_nobits_kind(s.kind) {
             return Err(invalid("invalid cubin section extent"));
         }
         self.image
@@ -208,7 +238,7 @@ pub(crate) fn strip_debug(image: &[u8]) -> ExportResult<Vec<u8>> {
         }
         for (j, t) in elf.sections.iter().enumerate() {
             if !debug.contains(&j)
-                && t.kind != SHT_NOBITS
+                && !is_nobits_kind(t.kind)
                 && overlap(s.offset, s.size, t.offset, t.size)
             {
                 return Err(invalid("cubin debug section overlaps executable metadata"));
@@ -226,7 +256,7 @@ pub(crate) fn strip_debug(image: &[u8]) -> ExportResult<Vec<u8>> {
             continue;
         }
         let s = &elf.sections[index];
-        if s.kind == SHT_NOBITS
+        if is_nobits_kind(s.kind)
             || value
                 .checked_add(size as u64)
                 .is_none_or(|end| end > s.size as u64)
@@ -350,23 +380,84 @@ fn is_mercury_section(section: &Section, name: &[u8]) -> bool {
         || name.starts_with(b".nv.capmerc")
 }
 
+fn mercury_text_fn_name(name: &[u8]) -> Option<&[u8]> {
+    name.strip_prefix(b".nv.capmerc.text.")
+        .or_else(|| name.strip_prefix(b".nv.merc.text."))
+}
+
+fn reloc_stride_and_mercury(kind: u32) -> Option<(usize, bool)> {
+    match kind {
+        SHT_REL => Some((16, false)),
+        SHT_RELA => Some((24, false)),
+        SHT_CUDA_MERC_REL => Some((16, true)),
+        SHT_CUDA_MERC_RELA => Some((24, true)),
+        _ => None,
+    }
+}
+
+fn is_supported_mercury_section(section: &Section, name: &[u8]) -> bool {
+    if is_debug_section(name) {
+        return true;
+    }
+    match section.kind {
+        SHT_CUDA_COMPAT => name == b".nv.compat",
+        SHT_CUDA_MERC_SYMTAB => name == b".nv.merc.symtab",
+        SHT_CUDA_CAPMERC_TEXT => mercury_text_fn_name(name).is_some(),
+        SHT_CUDA_MERC_INFO => {
+            name == b".nv.merc.nv.info" || name.starts_with(b".nv.merc.nv.info.")
+        }
+        SHT_CUDA_MERC_CALLGRAPH => name == b".nv.merc.nv.callgraph",
+        SHT_CUDA_MERC_REL | SHT_CUDA_MERC_RELA => {
+            name.starts_with(b".nv.merc.rel.") || name.starts_with(b".nv.merc.rela.")
+        }
+        SHT_CUDA_MERC_CONSTANT_USER | SHT_CUDA_MERC_CONSTANT_PIC => {
+            name.starts_with(b".nv.merc.nv.constant")
+        }
+        SHT_CUDA_GLOBAL | SHT_CUDA_GLOBAL_INIT => name.starts_with(b".nv.merc.nv.global"),
+        SHT_CUDA_LOCAL => name.starts_with(b".nv.merc.nv.local."),
+        SHT_CUDA_SHARED | SHT_CUDA_RESERVED_SHARED => name.starts_with(b".nv.merc.nv.shared."),
+        SHT_PROGBITS => {
+            mercury_text_fn_name(name).is_some()
+                || name.starts_with(b".nv.merc.nv.constant")
+                || name.starts_with(b".nv.merc.nv.global")
+        }
+        SHT_NOBITS => {
+            name.starts_with(b".nv.merc.nv.global")
+                || name.starts_with(b".nv.merc.nv.shared.")
+                || name.starts_with(b".nv.merc.nv.local.")
+        }
+        _ => false,
+    }
+}
+
 fn sh_info_is_section(section: &Section, name: &[u8]) -> bool {
-    if section.kind == SHT_SYMTAB || name.starts_with(b".text.") {
+    if section.kind == SHT_SYMTAB
+        || section.kind == SHT_CUDA_MERC_SYMTAB
+        || name.starts_with(b".text.")
+        || mercury_text_fn_name(name).is_some()
+    {
         return false;
     }
-    if section.kind == SHT_REL
-        || section.kind == SHT_RELA
+    if reloc_stride_and_mercury(section.kind).is_some()
         || (section.flags & SHF_INFO_LINK) != 0
-        || name.starts_with(b".nv.info.")
-        || name.starts_with(b".nv.shared.")
-        || name.starts_with(b".nv.local.")
+        || name == b".note.nv.cuver"
+    {
+        return true;
+    }
+    let base = name
+        .strip_prefix(b".nv.merc")
+        .or_else(|| name.strip_prefix(b".nv.capmerc"))
+        .unwrap_or(name);
+    if base.starts_with(b".nv.info.")
+        || base.starts_with(b".nv.shared.")
+        || base.starts_with(b".nv.local.")
     {
         return true;
     }
     // Per-kernel constant banks (e.g. .nv.constant0.<fn>, .nv.constant2.<fn>) carry
     // the target .text.<fn> section index in sh_info even when SHF_INFO_LINK is omitted.
-    if let Some(rest) = name.strip_prefix(b".nv.constant") {
-        return rest.contains(&b'.');
+    if let Some(rest) = base.strip_prefix(b".nv.constant") {
+        return rest.first().is_some_and(u8::is_ascii_digit) && rest.contains(&b'.');
     }
     false
 }
@@ -483,13 +574,149 @@ struct PrunableLayout<'a> {
     symtab_idx: usize,
     strtab_idx: usize,
     syms: Vec<Sym<'a>>,
+    merc_symtab_idx: Option<usize>,
+    merc_syms: Vec<Sym<'a>>,
+    merc_text_to_std_text: BTreeMap<usize, usize>,
+    cuinfo_note_sec: Option<usize>,
+    has_ro_segment: bool,
     keep_text: BTreeSet<usize>,
 }
 
-fn callee_text_section(syms: &[Sym<'_>], sec_names: &[&[u8]], sym_idx: usize) -> Option<usize> {
+fn std_text_for_section(
+    sec_names: &[&[u8]],
+    merc_text_to_std_text: &BTreeMap<usize, usize>,
+    shx: usize,
+) -> Option<usize> {
+    if shx == 0 || shx >= sec_names.len() {
+        return None;
+    }
+    if sec_names[shx].starts_with(b".text.") {
+        return Some(shx);
+    }
+    merc_text_to_std_text.get(&shx).copied()
+}
+
+fn callee_text_section(
+    syms: &[Sym<'_>],
+    sec_names: &[&[u8]],
+    merc_text_to_std_text: &BTreeMap<usize, usize>,
+    sym_idx: usize,
+) -> Option<usize> {
     let sym = syms.get(sym_idx)?;
-    let shx = sym.shndx as usize;
-    (shx > 0 && shx < sec_names.len() && sec_names[shx].starts_with(b".text.")).then_some(shx)
+    std_text_for_section(sec_names, merc_text_to_std_text, sym.shndx as usize)
+}
+
+fn reloc_owner_text(
+    elf: &Elf<'_>,
+    sec_names: &[&[u8]],
+    merc_text_to_std_text: &BTreeMap<usize, usize>,
+    target_si: usize,
+) -> Option<usize> {
+    let mut cur = target_si;
+    for _ in 0..2 {
+        if let Some(std_si) = std_text_for_section(sec_names, merc_text_to_std_text, cur) {
+            return Some(std_si);
+        }
+        let s = elf.sections.get(cur)?;
+        if !sh_info_is_section(s, sec_names[cur]) || s.info == 0 {
+            return None;
+        }
+        let next = s.info as usize;
+        if next >= sec_names.len() || next == cur {
+            return None;
+        }
+        cur = next;
+    }
+    std_text_for_section(sec_names, merc_text_to_std_text, cur)
+}
+
+fn parse_symtab<'a>(
+    elf: &'a Elf<'a>,
+    symtab_idx: usize,
+    strtab_idx: usize,
+) -> ExportResult<Option<Vec<Sym<'a>>>> {
+    let symtab_sec = &elf.sections[symtab_idx];
+    if symtab_sec.link != strtab_idx || symtab_sec.stride != 24 || symtab_sec.size % 24 != 0 {
+        return Ok(None);
+    }
+    let sym_bytes = elf.contents(symtab_idx)?;
+    let mut syms: Vec<Sym<'a>> = Vec::with_capacity(sym_bytes.len() / 24);
+    for chunk in sym_bytes.chunks_exact(24) {
+        let st_name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+        let st_info = chunk[4];
+        let st_other = chunk[5];
+        let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
+        if st_shndx == SHN_XINDEX {
+            return Ok(None);
+        }
+        let st_value = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let st_size = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        let name = elf.string(strtab_idx, st_name)?;
+        syms.push(Sym {
+            info: st_info,
+            other: st_other,
+            shndx: st_shndx,
+            value: st_value,
+            size: st_size,
+            name,
+        });
+    }
+    Ok(Some(syms))
+}
+
+fn add_str<'a>(
+    str_buf: &mut Vec<u8>,
+    str_cache: &mut BTreeMap<&'a [u8], u32>,
+    name: &'a [u8],
+) -> u32 {
+    if let Some(&off) = str_cache.get(name) {
+        return off;
+    }
+    let off = str_buf.len() as u32;
+    str_buf.extend_from_slice(name);
+    str_buf.push(0);
+    str_cache.insert(name, off);
+    off
+}
+
+fn rebuild_symtab<'a>(
+    syms: &[Sym<'a>],
+    old_to_new_sec: &[Option<usize>],
+    str_buf: &mut Vec<u8>,
+    str_cache: &mut BTreeMap<&'a [u8], u32>,
+) -> (Vec<u8>, BTreeSet<usize>) {
+    let mut dead_syms: BTreeSet<usize> = BTreeSet::new();
+    let mut new_symtab = Vec::with_capacity(syms.len() * 24);
+    for (idx, sym) in syms.iter().enumerate() {
+        let mut entry = [0u8; 24];
+        if idx == 0 {
+            new_symtab.extend_from_slice(&entry);
+            continue;
+        }
+        if sym.shndx == 0 || sym.shndx >= SHN_LORESERVE {
+            let n_off = add_str(str_buf, str_cache, sym.name);
+            put(&mut entry, 0, n_off as u64, 4);
+            entry[4] = sym.info;
+            entry[5] = sym.other;
+            put(&mut entry, 6, sym.shndx as u64, 2);
+            put(&mut entry, 8, sym.value, 8);
+            put(&mut entry, 16, sym.size, 8);
+        } else if let Some(new_shx) = old_to_new_sec.get(sym.shndx as usize).copied().flatten() {
+            let n_off = add_str(str_buf, str_cache, sym.name);
+            put(&mut entry, 0, n_off as u64, 4);
+            entry[4] = sym.info;
+            entry[5] = sym.other;
+            put(&mut entry, 6, new_shx as u64, 2);
+            put(&mut entry, 8, sym.value, 8);
+            put(&mut entry, 16, sym.size, 8);
+        } else {
+            // Preserve local/global binding so symtab.sh_info stays valid; clear type, section, and name.
+            dead_syms.insert(idx);
+            entry[4] = sym.info & 0xf0;
+        }
+        new_symtab.extend_from_slice(&entry);
+    }
+    (new_symtab, dead_syms)
 }
 
 fn parse_prunable_layout<'a>(
@@ -512,7 +739,8 @@ fn parse_prunable_layout<'a>(
         return Ok(None);
     }
 
-    // Verify standard NVIDIA segment invariants (vaddr == paddr == 0, RX/RW PT_LOAD + PT_PHDR).
+    // Verify standard NVIDIA segment invariants (vaddr == paddr == 0, R/RX/RW PT_LOAD + PT_PHDR).
+    let mut has_ro_segment = false;
     for pi in 0..phnum {
         let p = phoff + pi * phentsize;
         let p_type = number(image, p, 4)? as u32;
@@ -523,26 +751,40 @@ fn parse_prunable_layout<'a>(
             return Ok(None);
         }
         match p_type {
-            PT_PHDR => {}
-            PT_LOAD if p_flags == 5 || p_flags == 6 => {}
+            PT_PHDR => {
+                if p_flags == PF_R {
+                    has_ro_segment = true;
+                }
+            }
+            PT_LOAD if matches!(p_flags, PF_R | PF_RX | PF_RW) => {
+                if p_flags == PF_R {
+                    has_ro_segment = true;
+                }
+            }
             _ => return Ok(None),
         }
     }
 
     let mut sec_names: Vec<&[u8]> = Vec::with_capacity(elf.sections.len());
     let mut text_by_fn: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut merc_text_by_fn: BTreeMap<&str, usize> = BTreeMap::new();
     let mut symtab_idx: Option<usize> = None;
+    let mut merc_symtab_idx: Option<usize> = None;
     for (si, s) in elf.sections.iter().enumerate() {
-        if s.addr != 0 || (s.align != 0 && (!s.align.is_power_of_two() || s.align > MAX_SECTION_ALIGN)) {
+        if s.addr != 0
+            || (s.align != 0 && (!s.align.is_power_of_two() || s.align > MAX_SECTION_ALIGN))
+        {
             return Ok(None);
         }
         let name = elf.string(elf.names, s.name)?;
         if si > 0 && name.is_empty() {
             return Ok(None);
         }
-        // Mercury sections (including .nv.merc.symtab) and .nv.prototype carry their own
-        // section indices or .strtab offsets that pruning does not rewrite.
-        if is_mercury_section(s, name) || s.kind == SHT_CUDA_PROTOTYPE || name == b".nv.prototype" {
+        // Prototype sections carry .strtab offsets that pruning does not rewrite.
+        if s.kind == SHT_CUDA_PROTOTYPE || name == b".nv.prototype" {
+            return Ok(None);
+        }
+        if is_mercury_section(s, name) && !is_supported_mercury_section(s, name) {
             return Ok(None);
         }
         sec_names.push(name);
@@ -550,12 +792,26 @@ fn parse_prunable_layout<'a>(
             let Ok(fn_name) = std::str::from_utf8(rest) else {
                 return Ok(None);
             };
-            text_by_fn.insert(fn_name, si);
+            if text_by_fn.insert(fn_name, si).is_some() {
+                return Ok(None);
+            }
+        } else if let Some(rest) = mercury_text_fn_name(name) {
+            let Ok(fn_name) = std::str::from_utf8(rest) else {
+                return Ok(None);
+            };
+            if merc_text_by_fn.insert(fn_name, si).is_some() {
+                return Ok(None);
+            }
         } else if s.kind == SHT_SYMTAB {
             if symtab_idx.is_some() {
                 return Ok(None);
             }
             symtab_idx = Some(si);
+        } else if s.kind == SHT_CUDA_MERC_SYMTAB {
+            if merc_symtab_idx.is_some() {
+                return Ok(None);
+            }
+            merc_symtab_idx = Some(si);
         }
     }
 
@@ -565,21 +821,100 @@ fn parse_prunable_layout<'a>(
     let Some(symtab_idx) = symtab_idx else {
         return Ok(None);
     };
-    let symtab_sec = &elf.sections[symtab_idx];
-    let strtab_idx = symtab_sec.link;
+    let strtab_idx = elf.sections[symtab_idx].link;
     if strtab_idx == 0
         || strtab_idx >= elf.sections.len()
         || elf.sections[strtab_idx].kind != SHT_STRTAB
-        || symtab_sec.stride != 24
-        || symtab_sec.size % 24 != 0
     {
         return Ok(None);
     }
 
-    // Compacting .strtab shifts string offsets; bail if any other non-debug section links to it.
-    for (si, s) in elf.sections.iter().enumerate() {
-        if si != symtab_idx && s.link == strtab_idx && !is_debug_section(sec_names[si]) {
+    let abi_version = image[8];
+    let e_flags = number(image, 48, 4)? as u32;
+    // CUDA ELF ABI >= 8 encodes the .note.nv.cuinfo/.note.nv.cuver section index in e_flags[31:24].
+    let cuinfo_note_sec = if abi_version >= 8 {
+        let idx = ((e_flags >> 24) & 0xff) as usize;
+        if idx != 0 {
+            if idx >= elf.sections.len()
+                || elf.sections[idx].kind != SHT_NOTE
+                || !matches!(sec_names[idx], b".note.nv.cuinfo" | b".note.nv.cuver")
+            {
+                return Ok(None);
+            }
+            Some(idx)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Require 1-to-1 correspondence between .text.<fn> and Mercury text sections when present.
+    let mut merc_text_to_std_text: BTreeMap<usize, usize> = BTreeMap::new();
+    if !merc_text_by_fn.is_empty() {
+        if merc_symtab_idx.is_none() || merc_text_by_fn.len() != text_by_fn.len() {
             return Ok(None);
+        }
+        for (&fn_name, &merc_si) in &merc_text_by_fn {
+            let Some(&std_si) = text_by_fn.get(fn_name) else {
+                return Ok(None);
+            };
+            merc_text_to_std_text.insert(merc_si, std_si);
+        }
+    }
+
+    // Compacting .strtab shifts string offsets; bail if any non-debug section other than
+    // .symtab and .nv.merc.symtab links to it, or if Mercury metadata lacks a valid symtab link.
+    for (si, s) in elf.sections.iter().enumerate().skip(1) {
+        let name = sec_names[si];
+        if is_debug_section(name) {
+            continue;
+        }
+        if si != symtab_idx && Some(si) != merc_symtab_idx && s.link == strtab_idx {
+            return Ok(None);
+        }
+        match s.kind {
+            SHT_REL | SHT_RELA => {
+                if s.link != symtab_idx {
+                    return Ok(None);
+                }
+            }
+            SHT_CUDA_INFO | SHT_CUDA_CALLGRAPH => {
+                if s.link != 0 && s.link != symtab_idx {
+                    return Ok(None);
+                }
+            }
+            SHT_CUDA_MERC_INFO
+            | SHT_CUDA_MERC_CALLGRAPH
+            | SHT_CUDA_MERC_REL
+            | SHT_CUDA_MERC_RELA => {
+                // Shipped cuBLASLt SM100/SM120 cubins carry an off-by-one sh_link pointing to
+                // the immediately preceding SHT_CUDA_RESERVED_SHARED section instead of
+                // .nv.merc.symtab; normalize those links to .nv.merc.symtab during emission.
+                let Some(ms) = merc_symtab_idx else {
+                    return Ok(None);
+                };
+                let valid_link = s.link == ms
+                    || (matches!(
+                        s.kind,
+                        SHT_CUDA_MERC_INFO | SHT_CUDA_MERC_REL | SHT_CUDA_MERC_RELA
+                    ) && s.link + 1 == ms
+                        && elf.sections[s.link].kind == SHT_CUDA_RESERVED_SHARED);
+                if !valid_link {
+                    return Ok(None);
+                }
+            }
+            SHT_CUDA_CAPMERC_TEXT => {
+                if merc_symtab_idx.is_none() || (s.link != 0 && merc_symtab_idx != Some(s.link)) {
+                    return Ok(None);
+                }
+            }
+            _ if mercury_text_fn_name(name).is_some() => {
+                if merc_symtab_idx.is_none() || (s.link != 0 && merc_symtab_idx != Some(s.link)) {
+                    return Ok(None);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -591,35 +926,29 @@ fn parse_prunable_layout<'a>(
         keep_text.insert(si);
     }
 
-    // Parse all .symtab entries while preserving their original indices.
-    let sym_bytes = elf.contents(symtab_idx)?;
-    let mut syms: Vec<Sym<'_>> = Vec::with_capacity(sym_bytes.len() / 24);
-    for chunk in sym_bytes.chunks_exact(24) {
-        let st_name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
-        let st_info = chunk[4];
-        let st_other = chunk[5];
-        let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
-        if st_shndx == SHN_XINDEX {
-            return Ok(None);
+    let Some(syms) = parse_symtab(elf, symtab_idx, strtab_idx)? else {
+        return Ok(None);
+    };
+    let merc_syms = match merc_symtab_idx {
+        Some(ms_idx) => {
+            let Some(parsed) = parse_symtab(elf, ms_idx, strtab_idx)? else {
+                return Ok(None);
+            };
+            parsed
         }
-        let st_value = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
-        let st_size = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
-        let name = elf.string(strtab_idx, st_name)?;
-        syms.push(Sym {
-            info: st_info,
-            other: st_other,
-            shndx: st_shndx,
-            value: st_value,
-            size: st_size,
-            name,
-        });
-    }
+        None => Vec::new(),
+    };
 
     Ok(Some(PrunableLayout {
         sec_names,
         symtab_idx,
         strtab_idx,
         syms,
+        merc_symtab_idx,
+        merc_syms,
+        merc_text_to_std_text,
+        cuinfo_note_sec,
+        has_ro_segment,
         keep_text,
     }))
 }
@@ -631,98 +960,131 @@ fn compute_reachable_text(
     let mut keep_text = layout.keep_text.clone();
     let sec_names = &layout.sec_names;
     let syms = &layout.syms;
+    let merc_syms = &layout.merc_syms;
+    let merc_text_to_std_text = &layout.merc_text_to_std_text;
 
-    // Retain any .text.* section referenced by non-debug relocation tables (e.g. .rel.nv.constant4).
+    // Relocations targeting global sections (e.g. .rela.nv.constant4, .nv.merc.rela.nv.constant.pic)
+    // root any referenced text section immediately; per-function relocations (e.g. .rela.text.<fn>,
+    // .nv.merc.rela.text.<fn>) are followed only if their owning function becomes reachable.
+    let mut reloc_edges: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (si, s) in elf.sections.iter().enumerate() {
-        if s.kind != SHT_REL && s.kind != SHT_RELA {
+        let Some((stride, is_merc)) = reloc_stride_and_mercury(s.kind) else {
             continue;
-        }
-        let target = s.info as usize;
-        if target < sec_names.len() && is_debug_section(sec_names[target]) {
-            continue;
-        }
+        };
         if is_debug_section(sec_names[si]) {
             continue;
         }
-        let stride = if s.kind == SHT_REL { 16 } else { 24 };
+        let target = s.info as usize;
+        if target >= sec_names.len() {
+            return Ok(None);
+        }
+        if is_debug_section(sec_names[target]) {
+            continue;
+        }
+        let sym_table = if is_merc { merc_syms } else { syms };
         let rel_bytes = elf.contents(si)?;
         if rel_bytes.len() % stride != 0 {
             return Ok(None);
         }
+        let owner_text = reloc_owner_text(elf, sec_names, merc_text_to_std_text, target);
         for chunk in rel_bytes.chunks_exact(stride) {
             let r_info = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
             let r_sym = (r_info >> 32) as usize;
-            if let Some(shx) = callee_text_section(syms, sec_names, r_sym) {
-                keep_text.insert(shx);
+            if r_sym >= sym_table.len() {
+                return Ok(None);
+            }
+            if let Some(shx) =
+                callee_text_section(sym_table, sec_names, merc_text_to_std_text, r_sym)
+            {
+                match owner_text {
+                    Some(owner) => reloc_edges.entry(owner).or_default().push(shx),
+                    None => {
+                        keep_text.insert(shx);
+                    }
+                }
             }
         }
     }
 
-    // Build direct-call edges from .nv.callgraph; bail on non-empty trailing or unknown subsections.
-    let mut cg_edges: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    // Build direct-call edges from .nv.callgraph and .nv.merc.nv.callgraph; bail on non-empty
+    // trailing or unknown subsections.
+    let mut call_edges: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (si, s) in elf.sections.iter().enumerate() {
-        if s.kind != SHT_CUDA_CALLGRAPH {
-            continue;
-        }
+        let sym_table = match s.kind {
+            SHT_CUDA_CALLGRAPH => syms,
+            SHT_CUDA_MERC_CALLGRAPH => merc_syms,
+            _ => continue,
+        };
         let Some(pairs) = parse_callgraph(elf.contents(si)?) else {
             return Ok(None);
         };
         for (a, b) in pairs {
             if a != 0 {
                 let (a, b) = (a as usize, b as usize);
-                if a >= syms.len() || b >= syms.len() {
+                if a >= sym_table.len() || b >= sym_table.len() {
                     return Ok(None);
                 }
-                cg_edges.entry(a).or_default().push(b);
+                if let (Some(caller_shx), Some(callee_shx)) = (
+                    callee_text_section(sym_table, sec_names, merc_text_to_std_text, a),
+                    callee_text_section(sym_table, sec_names, merc_text_to_std_text, b),
+                ) {
+                    call_edges.entry(caller_shx).or_default().push(callee_shx);
+                }
             }
         }
     }
 
-    // Map .text.<fn> section index -> its .nv.info.<fn> section index (for EIATTR_EXTERNS).
-    let mut info_for_text: BTreeMap<usize, usize> = BTreeMap::new();
+    // Map standard .text.<fn> section index -> per-function .nv.info.<fn> and .nv.merc.nv.info.<fn>
+    // sections (for EIATTR_EXTERNS).
+    let mut info_for_text: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
     for (si, s) in elf.sections.iter().enumerate() {
-        if s.kind == SHT_CUDA_INFO && sec_names[si].starts_with(b".nv.info.") {
-            let target = s.info as usize;
-            if target > 0 && target < sec_names.len() {
-                info_for_text.insert(target, si);
-            }
+        let is_merc = match s.kind {
+            SHT_CUDA_INFO if sec_names[si].starts_with(b".nv.info.") => false,
+            SHT_CUDA_MERC_INFO if sec_names[si].starts_with(b".nv.merc.nv.info.") => true,
+            _ => continue,
+        };
+        let target = s.info as usize;
+        if let Some(std_si) = std_text_for_section(sec_names, merc_text_to_std_text, target) {
+            info_for_text.entry(std_si).or_default().push((si, is_merc));
         }
     }
 
-    // Transitive closure over .nv.callgraph and per-function EIATTR_EXTERNS (0x0f).
+    // Transitive closure over per-function relocations, callgraphs, and EIATTR_EXTERNS (0x0f).
     loop {
         let mut added = false;
         let mut new_secs = Vec::new();
-        for (sym_idx, sym) in syms.iter().enumerate() {
-            if !keep_text.contains(&(sym.shndx as usize)) {
-                continue;
-            }
-            if let Some(callees) = cg_edges.get(&sym_idx) {
-                for &callee in callees {
-                    if let Some(shx) = callee_text_section(syms, sec_names, callee) {
-                        new_secs.push(shx);
-                    }
-                }
-            }
-        }
         for &text_si in &keep_text {
-            let Some(&info_si) = info_for_text.get(&text_si) else {
-                continue;
-            };
-            let Some(records) = parse_eiattr_records(elf.contents(info_si)?) else {
-                return Ok(None);
-            };
-            for rec in records {
-                if rec.fmt == 4 && rec.attr == 0x0f {
-                    let payload = &rec.raw[4..];
-                    if payload.len() % 4 != 0 {
+            if let Some(callees) = call_edges.get(&text_si) {
+                new_secs.extend(callees.iter().copied());
+            }
+            if let Some(targets) = reloc_edges.get(&text_si) {
+                new_secs.extend(targets.iter().copied());
+            }
+            if let Some(info_secs) = info_for_text.get(&text_si) {
+                for &(info_si, is_merc) in info_secs {
+                    let sym_table = if is_merc { merc_syms } else { syms };
+                    let Some(records) = parse_eiattr_records(elf.contents(info_si)?) else {
                         return Ok(None);
-                    }
-                    for chunk in payload.chunks_exact(4) {
-                        let ext_sym =
-                            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
-                        if let Some(shx) = callee_text_section(syms, sec_names, ext_sym) {
-                            new_secs.push(shx);
+                    };
+                    for rec in records {
+                        if rec.fmt == 4 && rec.attr == 0x0f {
+                            let payload = &rec.raw[4..];
+                            if payload.len() % 4 != 0 {
+                                return Ok(None);
+                            }
+                            for chunk in payload.chunks_exact(4) {
+                                let ext_sym = u32::from_le_bytes([
+                                    chunk[0], chunk[1], chunk[2], chunk[3],
+                                ]) as usize;
+                                if let Some(shx) = callee_text_section(
+                                    sym_table,
+                                    sec_names,
+                                    merc_text_to_std_text,
+                                    ext_sym,
+                                ) {
+                                    new_secs.push(shx);
+                                }
+                            }
                         }
                     }
                 }
@@ -750,13 +1112,20 @@ fn emit_pruned_cubin(
     let symtab_idx = layout.symtab_idx;
     let strtab_idx = layout.strtab_idx;
     let syms = &layout.syms;
+    let merc_symtab_idx = layout.merc_symtab_idx;
+    let merc_syms = &layout.merc_syms;
 
-    // Drop dead .text.* sections, debug sections, and any section whose sh_info targets a dropped section.
+    // Drop dead .text.*/.nv.capmerc.text.* sections, debug sections, and any section whose
+    // sh_info targets a dropped section.
     let mut keep_sec = vec![true; elf.sections.len()];
     for (si, name) in sec_names.iter().enumerate().skip(1) {
         if is_debug_section(name) {
             keep_sec[si] = false;
         } else if name.starts_with(b".text.") && !keep_text.contains(&si) {
+            keep_sec[si] = false;
+        } else if let Some(&std_si) = layout.merc_text_to_std_text.get(&si)
+            && !keep_text.contains(&std_si)
+        {
             keep_sec[si] = false;
         }
     }
@@ -782,6 +1151,8 @@ fn emit_pruned_cubin(
     if !keep_sec[symtab_idx]
         || !keep_sec[strtab_idx]
         || !keep_sec[elf.names]
+        || merc_symtab_idx.is_some_and(|ms| !keep_sec[ms])
+        || layout.cuinfo_note_sec.is_some_and(|ni| !keep_sec[ni])
         || keep_sec.iter().all(|&k| k)
     {
         return Ok(None);
@@ -808,62 +1179,50 @@ fn emit_pruned_cubin(
         }
     }
 
-    // Rebuild .symtab (keeping exact symbol indices) and compact .strtab.
+    // Rebuild .symtab and optional .nv.merc.symtab (keeping exact symbol indices) and compact .strtab.
     let mut str_buf = vec![0u8];
     let mut str_cache: BTreeMap<&[u8], u32> = BTreeMap::new();
     str_cache.insert(b"", 0);
-    fn add_str<'a>(
-        str_buf: &mut Vec<u8>,
-        str_cache: &mut BTreeMap<&'a [u8], u32>,
-        name: &'a [u8],
-    ) -> u32 {
-        if let Some(&off) = str_cache.get(name) {
-            return off;
-        }
-        let off = str_buf.len() as u32;
-        str_buf.extend_from_slice(name);
-        str_buf.push(0);
-        str_cache.insert(name, off);
-        off
-    }
+    let (mut new_symtab, dead_syms) =
+        rebuild_symtab(syms, &old_to_new_sec, &mut str_buf, &mut str_cache);
+    let (mut new_merc_symtab, dead_merc_syms) = if merc_symtab_idx.is_some() {
+        rebuild_symtab(merc_syms, &old_to_new_sec, &mut str_buf, &mut str_cache)
+    } else {
+        (Vec::new(), BTreeSet::new())
+    };
 
-    let mut dead_syms: BTreeSet<usize> = BTreeSet::new();
-    let mut new_symtab = Vec::with_capacity(syms.len() * 24);
-    for (idx, sym) in syms.iter().enumerate() {
-        let mut entry = [0u8; 24];
-        if idx == 0 {
-            new_symtab.extend_from_slice(&entry);
+    // Bail cleanly if any surviving relocation targets a dropped symbol.
+    for &old_si in &new_secs_old_idx {
+        if old_si == 0 {
             continue;
         }
-        if sym.shndx == 0 || sym.shndx >= SHN_LORESERVE {
-            let n_off = add_str(&mut str_buf, &mut str_cache, sym.name);
-            put(&mut entry, 0, n_off as u64, 4);
-            entry[4] = sym.info;
-            entry[5] = sym.other;
-            put(&mut entry, 6, sym.shndx as u64, 2);
-            put(&mut entry, 8, sym.value, 8);
-            put(&mut entry, 16, sym.size, 8);
-        } else if let Some(new_shx) = old_to_new_sec.get(sym.shndx as usize).copied().flatten() {
-            let n_off = add_str(&mut str_buf, &mut str_cache, sym.name);
-            put(&mut entry, 0, n_off as u64, 4);
-            entry[4] = sym.info;
-            entry[5] = sym.other;
-            put(&mut entry, 6, new_shx as u64, 2);
-            put(&mut entry, 8, sym.value, 8);
-            put(&mut entry, 16, sym.size, 8);
+        let s = &elf.sections[old_si];
+        let Some((stride, is_merc)) = reloc_stride_and_mercury(s.kind) else {
+            continue;
+        };
+        let (sym_count, dead) = if is_merc {
+            (merc_syms.len(), &dead_merc_syms)
         } else {
-            // Preserve local/global binding so symtab.sh_info stays valid; clear type, section, and name.
-            dead_syms.insert(idx);
-            entry[4] = sym.info & 0xf0;
+            (syms.len(), &dead_syms)
+        };
+        let rel_bytes = elf.contents(old_si)?;
+        if rel_bytes.len() % stride != 0 {
+            return Ok(None);
         }
-        new_symtab.extend_from_slice(&entry);
+        for chunk in rel_bytes.chunks_exact(stride) {
+            let r_info = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            let r_sym = (r_info >> 32) as usize;
+            if r_sym >= sym_count || dead.contains(&r_sym) {
+                return Ok(None);
+            }
+        }
     }
 
     // Prepare payloads for surviving sections.
     let mut payloads: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
     for &old_si in &new_secs_old_idx {
         let s = &elf.sections[old_si];
-        if old_si == 0 || s.kind == SHT_NOBITS {
+        if old_si == 0 || is_nobits_kind(s.kind) {
             continue;
         }
         if old_si == elf.names {
@@ -872,8 +1231,16 @@ fn emit_pruned_cubin(
             payloads.insert(old_si, std::mem::take(&mut str_buf));
         } else if old_si == symtab_idx {
             payloads.insert(old_si, std::mem::take(&mut new_symtab));
+        } else if Some(old_si) == merc_symtab_idx {
+            payloads.insert(old_si, std::mem::take(&mut new_merc_symtab));
         } else if s.kind == SHT_CUDA_INFO && sec_names[old_si] == b".nv.info" {
             let Some(filtered) = filter_global_nvinfo(elf.contents(old_si)?, &dead_syms) else {
+                return Ok(None);
+            };
+            payloads.insert(old_si, filtered);
+        } else if s.kind == SHT_CUDA_MERC_INFO && sec_names[old_si] == b".nv.merc.nv.info" {
+            let Some(filtered) = filter_global_nvinfo(elf.contents(old_si)?, &dead_merc_syms)
+            else {
                 return Ok(None);
             };
             payloads.insert(old_si, filtered);
@@ -882,24 +1249,88 @@ fn emit_pruned_cubin(
                 return Ok(None);
             };
             payloads.insert(old_si, filtered);
+        } else if s.kind == SHT_CUDA_MERC_CALLGRAPH {
+            let Some(filtered) = filter_callgraph(elf.contents(old_si)?, &dead_merc_syms) else {
+                return Ok(None);
+            };
+            payloads.insert(old_si, filtered);
         }
     }
 
-    // Partition surviving sections into non-ALLOC, RX PT_LOAD, and RW PT_LOAD.
-    let mut non_alloc = Vec::new();
+    // Detect exact offset/size aliases (e.g. .nv.merc.nv.constant.pic aliasing .nv.constant4
+    // and .nv.merc.nv.global.init aliasing .nv.global.init) and reject partial overlaps.
+    let seg_class = |flags: u64| flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR);
+    let mut alias_of: Vec<Option<usize>> = vec![None; elf.sections.len()];
+    let mut group_align: Vec<usize> = elf
+        .sections
+        .iter()
+        .map(|s| s.align.max(1) as usize)
+        .collect();
+    for (pos_a, &si_a) in new_secs_old_idx.iter().enumerate() {
+        if si_a == 0 {
+            continue;
+        }
+        let a = &elf.sections[si_a];
+        if is_nobits_kind(a.kind) || a.size == 0 {
+            continue;
+        }
+        for &si_b in &new_secs_old_idx[pos_a + 1..] {
+            let b = &elf.sections[si_b];
+            if is_nobits_kind(b.kind) || b.size == 0 {
+                continue;
+            }
+            if !overlap(a.offset, a.size, b.offset, b.size) {
+                continue;
+            }
+            if a.offset != b.offset
+                || a.size != b.size
+                || payloads.contains_key(&si_a)
+                || payloads.contains_key(&si_b)
+                || seg_class(a.flags) != seg_class(b.flags)
+            {
+                return Ok(None);
+            }
+            let primary = alias_of[si_a].unwrap_or(si_a);
+            alias_of[si_b] = Some(primary);
+            group_align[primary] = group_align[primary].max(b.align.max(1) as usize);
+        }
+    }
+
+    // Partition primary surviving sections into standard non-ALLOC, PT_LOAD segments
+    // (optional RO, RX, RW), and trailing Mercury non-ALLOC sections (NVIDIA's ELF loader
+    // and cuobjdump require non-ALLOC Mercury sections after the PT_LOAD segments).
+    let mut non_alloc_std = Vec::new();
+    let mut non_alloc_merc = Vec::new();
+    let mut non_alloc_merc_nobits = Vec::new();
+    let mut ro_alloc = Vec::new();
     let mut rx_alloc = Vec::new();
     let mut rw_alloc = Vec::new();
     for &old_si in &new_secs_old_idx {
-        if old_si == 0 {
+        if old_si == 0 || alias_of[old_si].is_some() {
             continue;
         }
         let s = &elf.sections[old_si];
-        if (s.flags & SHF_ALLOC) == 0 {
-            non_alloc.push(old_si);
+        let is_nobits = is_nobits_kind(s.kind);
+        let is_merc_payload = (s.flags & SHF_CUDA_MERCURY) != 0;
+        if (s.flags & SHF_ALLOC) == 0 || (is_merc_payload && is_nobits) {
+            if is_merc_payload {
+                if is_nobits {
+                    non_alloc_merc_nobits.push(old_si);
+                } else {
+                    non_alloc_merc.push(old_si);
+                }
+            } else {
+                non_alloc_std.push(old_si);
+            }
         } else if (s.flags & SHF_WRITE) != 0 {
             rw_alloc.push(old_si);
+        } else if layout.has_ro_segment && (s.flags & SHF_EXECINSTR) == 0 {
+            if is_nobits {
+                return Ok(None);
+            }
+            ro_alloc.push(old_si);
         } else {
-            if s.kind == SHT_NOBITS {
+            if is_nobits {
                 return Ok(None);
             }
             rx_alloc.push(old_si);
@@ -916,8 +1347,8 @@ fn emit_pruned_cubin(
                  new_sizes: &mut [usize]|
      -> ExportResult<()> {
         let s = &elf.sections[old_si];
-        let align = s.align.max(1) as usize;
-        if s.kind == SHT_NOBITS {
+        let align = group_align[old_si];
+        if is_nobits_kind(s.kind) {
             new_offsets[old_si] = out.len().next_multiple_of(align);
             new_sizes[old_si] = s.size;
             return Ok(());
@@ -935,22 +1366,47 @@ fn emit_pruned_cubin(
         Ok(())
     };
 
-    for &old_si in &non_alloc {
+    for &old_si in &non_alloc_std {
         place(old_si, &mut out, &mut new_offsets, &mut new_sizes)?;
     }
 
-    let rx_align = rx_alloc
-        .iter()
-        .map(|&si| elf.sections[si].align.max(1) as usize)
-        .max()
-        .unwrap_or(8)
-        .max(8);
-    pad_to(&mut out, rx_align);
-    let rx_start = out.len();
-    for &old_si in &rx_alloc {
-        place(old_si, &mut out, &mut new_offsets, &mut new_sizes)?;
+    let has_ro = !ro_alloc.is_empty();
+    let mut ro_start = 0usize;
+    let mut ro_end = 0usize;
+    let mut ro_align = 8usize;
+    if has_ro {
+        ro_align = ro_alloc
+            .iter()
+            .map(|&si| group_align[si])
+            .max()
+            .unwrap_or(8)
+            .max(8);
+        pad_to(&mut out, ro_align);
+        ro_start = out.len();
+        for &old_si in &ro_alloc {
+            place(old_si, &mut out, &mut new_offsets, &mut new_sizes)?;
+        }
+        ro_end = out.len();
     }
-    let rx_end = out.len();
+
+    let has_rx = !rx_alloc.is_empty();
+    let mut rx_start = 0usize;
+    let mut rx_end = 0usize;
+    let mut rx_align = 8usize;
+    if has_rx {
+        rx_align = rx_alloc
+            .iter()
+            .map(|&si| group_align[si])
+            .max()
+            .unwrap_or(8)
+            .max(8);
+        pad_to(&mut out, rx_align);
+        rx_start = out.len();
+        for &old_si in &rx_alloc {
+            place(old_si, &mut out, &mut new_offsets, &mut new_sizes)?;
+        }
+        rx_end = out.len();
+    }
 
     let has_rw = !rw_alloc.is_empty();
     let mut rw_start = 0usize;
@@ -960,29 +1416,56 @@ fn emit_pruned_cubin(
     if has_rw {
         rw_align = rw_alloc
             .iter()
-            .map(|&si| elf.sections[si].align.max(1) as usize)
+            .map(|&si| group_align[si])
             .max()
             .unwrap_or(8)
             .max(8);
         pad_to(&mut out, rw_align);
         rw_start = out.len();
         for &old_si in &rw_alloc {
-            if elf.sections[old_si].kind != SHT_NOBITS {
+            if !is_nobits_kind(elf.sections[old_si].kind) {
                 place(old_si, &mut out, &mut new_offsets, &mut new_sizes)?;
             }
         }
         rw_filesz = out.len() - rw_start;
+        let nobits_align = rw_alloc
+            .iter()
+            .filter(|&&si| is_nobits_kind(elf.sections[si].kind))
+            .map(|&si| elf.sections[si].align.max(1) as usize)
+            .max()
+            .unwrap_or(1);
+        let nobits_off = out.len().next_multiple_of(nobits_align);
         let mut mem_cur = out.len();
         for &old_si in &rw_alloc {
             let s = &elf.sections[old_si];
-            if s.kind == SHT_NOBITS {
-                mem_cur = mem_cur.next_multiple_of(s.align.max(1) as usize);
-                new_offsets[old_si] = mem_cur;
+            if is_nobits_kind(s.kind) {
+                let align = s.align.max(1) as usize;
+                // NOBITS sections occupy zero file bytes; keep their sh_offset at the end of
+                // rw_filesz (never advancing past e_shoff/EOF) while accumulating rw_memsz.
+                new_offsets[old_si] = nobits_off;
                 new_sizes[old_si] = s.size;
-                mem_cur += s.size;
+                mem_cur = mem_cur.next_multiple_of(align) + s.size;
             }
         }
         rw_memsz = mem_cur - rw_start;
+        if nobits_off > out.len() {
+            out.resize(nobits_off, 0);
+        }
+    }
+
+    for &old_si in &non_alloc_merc {
+        place(old_si, &mut out, &mut new_offsets, &mut new_sizes)?;
+    }
+    for &old_si in &non_alloc_merc_nobits {
+        place(old_si, &mut out, &mut new_offsets, &mut new_sizes)?;
+    }
+
+    // Mirror exact offsets and sizes onto aliased sections.
+    for &old_si in &new_secs_old_idx {
+        if let Some(primary) = alias_of[old_si] {
+            new_offsets[old_si] = new_offsets[primary];
+            new_sizes[old_si] = new_sizes[primary];
+        }
     }
 
     // Section header table.
@@ -994,6 +1477,16 @@ fn emit_pruned_cubin(
             let s = &elf.sections[old_si];
             let sh_link = if s.link == 0 {
                 0
+            } else if matches!(
+                s.kind,
+                SHT_CUDA_MERC_INFO | SHT_CUDA_MERC_REL | SHT_CUDA_MERC_RELA
+            ) && merc_symtab_idx.is_some_and(|ms| {
+                s.link + 1 == ms && elf.sections[s.link].kind == SHT_CUDA_RESERVED_SHARED
+            }) {
+                let Some(mapped) = old_to_new_sec[merc_symtab_idx.unwrap()] else {
+                    return Ok(None);
+                };
+                mapped as u32
             } else {
                 let Some(mapped) = old_to_new_sec.get(s.link).copied().flatten() else {
                     return Ok(None);
@@ -1004,12 +1497,17 @@ fn emit_pruned_cubin(
                 if s.info == 0 {
                     0
                 } else {
-                    let Some(mapped) = old_to_new_sec.get(s.info as usize).copied().flatten() else {
+                    let Some(mapped) = old_to_new_sec.get(s.info as usize).copied().flatten()
+                    else {
                         return Ok(None);
                     };
                     mapped as u32
                 }
-            } else if s.kind == SHT_SYMTAB || sec_names[old_si].starts_with(b".text.") {
+            } else if s.kind == SHT_SYMTAB
+                || s.kind == SHT_CUDA_MERC_SYMTAB
+                || sec_names[old_si].starts_with(b".text.")
+                || mercury_text_fn_name(sec_names[old_si]).is_some()
+            {
                 s.info
             } else if s.info != 0 {
                 // Bail on unrecognized non-zero sh_info rather than emitting a stale index.
@@ -1034,8 +1532,10 @@ fn emit_pruned_cubin(
     // Program header table at the end, matching NVIDIA's layout.
     pad_to(&mut out, 8);
     let new_phoff = out.len();
-    let new_phnum: usize = if has_rw { 4 } else { 3 };
+    let new_phnum: usize =
+        2 + usize::from(has_ro) + usize::from(has_rx) + usize::from(has_rw);
     let ph_bytes = new_phnum * 56;
+    let phdr_flags = if layout.has_ro_segment { PF_R } else { PF_RX };
     let push_ph = |out: &mut Vec<u8>,
                    p_type: u32,
                    p_flags: u32,
@@ -1052,34 +1552,82 @@ fn emit_pruned_cubin(
         put(&mut ph, 48, align as u64, 8);
         out.extend_from_slice(&ph);
     };
-    push_ph(&mut out, PT_PHDR, 5, new_phoff, ph_bytes, ph_bytes, 8);
-    push_ph(
-        &mut out,
-        PT_LOAD,
-        5,
-        rx_start,
-        rx_end - rx_start,
-        rx_end - rx_start,
-        rx_align,
-    );
-    if has_rw {
+    push_ph(&mut out, PT_PHDR, phdr_flags, new_phoff, ph_bytes, ph_bytes, 8);
+    if has_ro {
         push_ph(
-            &mut out, PT_LOAD, 6, rw_start, rw_filesz, rw_memsz, rw_align,
+            &mut out,
+            PT_LOAD,
+            PF_R,
+            ro_start,
+            ro_end - ro_start,
+            ro_end - ro_start,
+            ro_align,
         );
     }
-    push_ph(&mut out, PT_LOAD, 5, new_phoff, ph_bytes, ph_bytes, 8);
+    if has_rx {
+        push_ph(
+            &mut out,
+            PT_LOAD,
+            PF_RX,
+            rx_start,
+            rx_end - rx_start,
+            rx_end - rx_start,
+            rx_align,
+        );
+    }
+    if has_rw {
+        push_ph(
+            &mut out, PT_LOAD, PF_RW, rw_start, rw_filesz, rw_memsz, rw_align,
+        );
+    }
+    push_ph(&mut out, PT_LOAD, phdr_flags, new_phoff, ph_bytes, ph_bytes, 8);
 
     // Patch ELF64 header.
     out[..64].copy_from_slice(&elf.image[..64]);
     let new_shstrndx = old_to_new_sec[elf.names].unwrap();
     put(&mut out, 32, new_phoff as u64, 8);
     put(&mut out, 40, new_shoff as u64, 8);
+    if let Some(old_note_idx) = layout.cuinfo_note_sec {
+        let Some(new_note_idx) = old_to_new_sec[old_note_idx] else {
+            return Ok(None);
+        };
+        let Ok(new_note_byte) = u8::try_from(new_note_idx) else {
+            return Ok(None);
+        };
+        let orig_flags = number(elf.image, 48, 4)? as u32;
+        let patched_flags = (orig_flags & 0x00ff_ffff) | ((new_note_byte as u32) << 24);
+        put(&mut out, 48, patched_flags as u64, 4);
+    }
     put(&mut out, 54, 56, 2);
     put(&mut out, 56, new_phnum as u64, 2);
     put(&mut out, 58, 64, 2);
     put(&mut out, 60, new_secs_old_idx.len() as u64, 2);
     put(&mut out, 62, new_shstrndx as u64, 2);
     Ok(Some(out))
+}
+
+fn validate_symtab_entries(elf: &Elf<'_>, symtab_idx: usize) -> ExportResult<Vec<bool>> {
+    let symtab = &elf.sections[symtab_idx];
+    let strtab_idx = symtab.link;
+    if symtab.stride != 24 || symtab.size % 24 != 0 {
+        return Err(invalid("pruned cubin has invalid symbol table geometry"));
+    }
+    let sym_bytes = elf.contents(symtab_idx)?;
+    let sym_count = sym_bytes.len() / 24;
+    let mut zeroed_syms = vec![false; sym_count];
+    for (idx, chunk) in sym_bytes.chunks_exact(24).enumerate() {
+        let st_name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+        let st_info = chunk[4];
+        let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
+        elf.string(strtab_idx, st_name)?;
+        if st_shndx != 0 && st_shndx < SHN_LORESERVE && (st_shndx as usize) >= elf.sections.len() {
+            return Err(invalid("pruned cubin symbol st_shndx out of bounds"));
+        }
+        if idx > 0 && st_name == 0 && (st_info & 0x0f) == 0 && st_shndx == 0 {
+            zeroed_syms[idx] = true;
+        }
+    }
+    Ok(zeroed_syms)
 }
 
 fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
@@ -1113,15 +1661,28 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
         }
     }
 
+    if image[8] >= 8 {
+        let e_flags = number(image, 48, 4)? as u32;
+        let note_idx = ((e_flags >> 24) & 0xff) as usize;
+        if note_idx != 0
+            && (note_idx >= elf.sections.len() || elf.sections[note_idx].kind != SHT_NOTE)
+        {
+            return Err(invalid("pruned cubin ABI-8 e_flags note index is invalid"));
+        }
+    }
+
     let mut symtab_idx = None;
+    let mut merc_symtab_idx = None;
     for (si, s) in elf.sections.iter().enumerate().skip(1) {
         let name = elf.string(elf.names, s.name)?;
-        if s.kind != SHT_NOBITS {
+        if !is_nobits_kind(s.kind) {
             elf.contents(si)?;
             let align = s.align.max(1) as usize;
             if s.offset % align != 0 {
                 return Err(invalid("pruned cubin section violates alignment"));
             }
+        } else if s.offset > image.len() {
+            return Err(invalid("pruned cubin NOBITS section offset exceeds image"));
         }
         if s.link >= elf.sections.len() {
             return Err(invalid("pruned cubin section sh_link out of bounds"));
@@ -1134,49 +1695,68 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
                 return Err(invalid("pruned cubin has duplicate symbol tables"));
             }
             symtab_idx = Some(si);
+        } else if s.kind == SHT_CUDA_MERC_SYMTAB {
+            if merc_symtab_idx.is_some() {
+                return Err(invalid("pruned cubin has duplicate Mercury symbol tables"));
+            }
+            merc_symtab_idx = Some(si);
         }
     }
 
     let symtab_idx =
         symtab_idx.ok_or_else(|| invalid("pruned cubin is missing a symbol table"))?;
-    let symtab = &elf.sections[symtab_idx];
-    let strtab_idx = symtab.link;
-    if symtab.stride != 24 || symtab.size % 24 != 0 {
-        return Err(invalid("pruned cubin has invalid symbol table geometry"));
-    }
-    let sym_bytes = elf.contents(symtab_idx)?;
-    let sym_count = sym_bytes.len() / 24;
-    let mut zeroed_syms = vec![false; sym_count];
-    for (idx, chunk) in sym_bytes.chunks_exact(24).enumerate() {
-        let st_name = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
-        let st_info = chunk[4];
-        let st_shndx = u16::from_le_bytes([chunk[6], chunk[7]]);
-        elf.string(strtab_idx, st_name)?;
-        if st_shndx != 0 && st_shndx < SHN_LORESERVE && (st_shndx as usize) >= elf.sections.len() {
-            return Err(invalid("pruned cubin symbol st_shndx out of bounds"));
-        }
-        if idx > 0 && st_name == 0 && (st_info & 0x0f) == 0 && st_shndx == 0 {
-            zeroed_syms[idx] = true;
-        }
-    }
+    let zeroed_syms = validate_symtab_entries(&elf, symtab_idx)?;
+    let zeroed_merc_syms = match merc_symtab_idx {
+        Some(ms_idx) => Some(validate_symtab_entries(&elf, ms_idx)?),
+        None => None,
+    };
 
     for (si, s) in elf.sections.iter().enumerate().skip(1) {
-        if s.kind != SHT_REL && s.kind != SHT_RELA {
-            continue;
-        }
-        if s.link != symtab_idx || (s.info as usize) >= elf.sections.len() {
-            return Err(invalid("pruned cubin relocation header is out of bounds"));
-        }
-        let stride = if s.kind == SHT_REL { 16 } else { 24 };
-        let rel_bytes = elf.contents(si)?;
-        if rel_bytes.len() % stride != 0 {
-            return Err(invalid("pruned cubin relocation table is misaligned"));
-        }
-        for chunk in rel_bytes.chunks_exact(stride) {
-            let r_info = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
-            let r_sym = (r_info >> 32) as usize;
-            if r_sym >= sym_count || zeroed_syms[r_sym] {
-                return Err(invalid("pruned cubin relocation targets dropped symbol"));
+        if let Some((stride, is_merc)) = reloc_stride_and_mercury(s.kind) {
+            let (expected_symtab, zeroed) = if is_merc {
+                let ms_idx = merc_symtab_idx
+                    .ok_or_else(|| invalid("pruned cubin Mercury relocation lacks symbol table"))?;
+                (ms_idx, zeroed_merc_syms.as_deref().unwrap())
+            } else {
+                (symtab_idx, zeroed_syms.as_slice())
+            };
+            if s.link != expected_symtab || (s.info as usize) >= elf.sections.len() {
+                return Err(invalid("pruned cubin relocation header is out of bounds"));
+            }
+            let rel_bytes = elf.contents(si)?;
+            if rel_bytes.len() % stride != 0 {
+                return Err(invalid("pruned cubin relocation table is misaligned"));
+            }
+            for chunk in rel_bytes.chunks_exact(stride) {
+                let r_info = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                let r_sym = (r_info >> 32) as usize;
+                if r_sym >= zeroed.len() || zeroed[r_sym] {
+                    return Err(invalid("pruned cubin relocation targets dropped symbol"));
+                }
+            }
+        } else if s.kind == SHT_CUDA_CALLGRAPH || s.kind == SHT_CUDA_MERC_CALLGRAPH {
+            let is_merc = s.kind == SHT_CUDA_MERC_CALLGRAPH;
+            let (expected_symtab, zeroed) = if is_merc {
+                let ms_idx = merc_symtab_idx
+                    .ok_or_else(|| invalid("pruned cubin Mercury callgraph lacks symbol table"))?;
+                (ms_idx, zeroed_merc_syms.as_deref().unwrap())
+            } else {
+                (symtab_idx, zeroed_syms.as_slice())
+            };
+            if (is_merc && s.link != expected_symtab)
+                || (!is_merc && s.link != 0 && s.link != expected_symtab)
+            {
+                return Err(invalid("pruned cubin callgraph sh_link mismatch"));
+            }
+            let pairs = parse_callgraph(elf.contents(si)?)
+                .ok_or_else(|| invalid("pruned cubin has malformed callgraph"))?;
+            for (a, b) in pairs {
+                if a != 0 {
+                    let (a, b) = (a as usize, b as usize);
+                    if a >= zeroed.len() || b >= zeroed.len() || zeroed[a] || zeroed[b] {
+                        return Err(invalid("pruned cubin callgraph targets dropped symbol"));
+                    }
+                }
             }
         }
     }
@@ -1185,12 +1765,13 @@ fn validate_pruned_cubin(image: &[u8]) -> ExportResult<()> {
 }
 
 /// Strip debug sections and assertion filenames, then compact out unreferenced
-/// kernel sections when the cubin follows standard NVIDIA ELF64 layout.
+/// kernel sections when the cubin follows standard NVIDIA ELF64 layout (including
+/// Blackwell Mercury `.nv.merc.*`/`.nv.capmerc.*` sections).
 ///
 /// Standalone modules (`keep_functions` empty) and cubins with stripped section
-/// names, missing program headers, Mercury sections, indirect-call metadata, or
-/// non-standard segment layouts are returned debug-stripped without structural
-/// pruning.
+/// names, missing program headers, unrecognized Mercury sections, indirect-call
+/// metadata, prototype sections, or non-standard segment layouts are returned
+/// debug-stripped without structural pruning.
 pub(crate) fn strip_and_prune(
     image: &[u8],
     keep_functions: &BTreeSet<&str>,
@@ -1720,26 +2301,568 @@ mod tests {
         assert_eq!(kept, strip_debug(&no_phdr).unwrap());
     }
 
+    #[derive(Clone, Copy)]
+    enum MercuryReachabilityMode {
+        MercCallgraph,
+        MercExterns,
+        MercRela,
+    }
+
+    fn mercury_multi_kernel_cubin(mode: MercuryReachabilityMode) -> Vec<u8> {
+        let mut shstr = vec![0u8];
+        let mut add_sh = |s: &[u8]| -> u32 {
+            let off = shstr.len() as u32;
+            shstr.extend_from_slice(s);
+            shstr.push(0);
+            off
+        };
+        let mut strtab = vec![0u8];
+        let mut add_st = |s: &[u8]| -> u32 {
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(s);
+            strtab.push(0);
+            off
+        };
+
+        // Section layout mirroring CUDA 13.x SM120/SM121/SM110 Blackwell ABI-8 cubins:
+        //  0: NULL
+        //  1: .shstrtab
+        //  2: .strtab
+        //  3: .symtab (link=2)
+        //  4: .debug_frame
+        //  5: .note.nv.tkinfo
+        //  6: .note.nv.cuinfo (SHF_INFO_LINK, link=5, info=8=.nv.compat)
+        //  7: .nv.info (link=3)
+        //  8: .nv.compat (SHT_CUDA_COMPAT)
+        //  9: .nv.info.live_kernel (info=16)
+        // 10: .nv.info.helper_fn (info=17)
+        // 11: .nv.info.dead_kernel (info=18)
+        // 12: .nv.callgraph (link=3)
+        // 13: .rela.nv.constant4 (link=3, info=15)
+        // 14: .rela.debug_frame (link=3, info=4)
+        // 15: .nv.constant4 (RO, aliased by 33)
+        // 16: .text.live_kernel (RX, link=3, info=1)
+        // 17: .text.helper_fn (RX, link=3, info=2)
+        // 18: .text.dead_kernel (RX, link=3, info=3)
+        // 19: .nv.global.init (RW, aliased by 37)
+        // 20: .nv.shared.live_kernel (RW NOBITS, info=16)
+        // 21: .nv.shared.dead_kernel (RW NOBITS, info=18)
+        // 22: .nv.constant0.live_kernel (RO, info=16)
+        // 23: .nv.constant0.dead_kernel (RO, info=18)
+        // 24: .nv.merc.symtab (SHT_CUDA_MERC_SYMTAB, link=2)
+        // 25: .nv.merc.debug_frame
+        // 26: .nv.merc.nv.info (link=24)
+        // 27: .nv.merc.nv.info.live_kernel (link=24, info=34)
+        // 28: .nv.merc.nv.info.helper_fn (link=24, info=35)
+        // 29: .nv.merc.nv.info.dead_kernel (link=24, info=36)
+        // 30: .nv.merc.nv.callgraph (link=24)
+        // 31: .nv.merc.rela.text.live_kernel (link=24, info=34)
+        // 32: .nv.merc.rela.text.dead_kernel (link=24, info=36)
+        // 33: .nv.merc.nv.constant.pic (RO, aliases 15)
+        // 34: .nv.capmerc.text.live_kernel (link=24, info=1)
+        // 35: .nv.capmerc.text.helper_fn (link=24, info=2)
+        // 36: .nv.capmerc.text.dead_kernel (link=24, info=3)
+        // 37: .nv.merc.nv.global.init (RW, aliases 19)
+        // 38: .nv.merc.nv.shared.reserved.0 (SHT_CUDA_RESERVED_SHARED, NOBITS size=128)
+        // 39: .nv.merc.rela.nv.constant.pic (link=24, info=33)
+        // 40: .nv.merc.rela.debug_frame (link=24, info=25)
+        let sym_live = add_st(b"live_kernel");
+        let sym_helper = add_st(b"helper_fn");
+        let sym_dead = add_st(b"dead_kernel");
+        let sym_glob = add_st(b"shared_lut");
+        let sym_dbg = add_st(b".debug_frame");
+
+        let make_symtab = |entries: &[(u32, u8, u16, u64)]| -> Vec<u8> {
+            let mut buf = vec![0u8; 24];
+            for &(name_off, info, shndx, sz) in entries {
+                let mut e = [0u8; 24];
+                put(&mut e, 0, name_off as u64, 4);
+                e[4] = info;
+                put(&mut e, 6, shndx as u64, 2);
+                put(&mut e, 16, sz, 8);
+                buf.extend_from_slice(&e);
+            }
+            buf
+        };
+        let symtab = make_symtab(&[
+            (sym_live, 0x12, 16, 64),   // sym 1
+            (sym_helper, 0x12, 17, 32), // sym 2
+            (sym_dead, 0x12, 18, 2048), // sym 3
+            (sym_glob, 0x11, 19, 16),   // sym 4
+            (sym_dbg, 0x03, 4, 0),      // sym 5 (local section sym for debug)
+        ]);
+        let merc_symtab = make_symtab(&[
+            (sym_live, 0x12, 34, 48),   // sym 1 -> .nv.capmerc.text.live_kernel
+            (sym_helper, 0x12, 35, 24), // sym 2 -> .nv.capmerc.text.helper_fn
+            (sym_dead, 0x12, 36, 1536), // sym 3 -> .nv.capmerc.text.dead_kernel
+            (sym_glob, 0x1d, 37, 16),   // sym 4 -> .nv.merc.nv.global.init
+            (sym_dbg, 0x03, 25, 0),     // sym 5 -> .nv.merc.debug_frame
+        ]);
+
+        let make_global_info = || -> Vec<u8> {
+            let mut buf = Vec::new();
+            for (sym_i, regs) in [(1u32, 32u32), (2u32, 16u32), (3u32, 64u32)] {
+                buf.extend_from_slice(&[4, 0x2f, 8, 0]);
+                buf.extend_from_slice(&sym_i.to_le_bytes());
+                buf.extend_from_slice(&regs.to_le_bytes());
+            }
+            buf
+        };
+
+        let push_pair = |buf: &mut Vec<u8>, a: u32, b: u32| {
+            buf.extend_from_slice(&a.to_le_bytes());
+            buf.extend_from_slice(&b.to_le_bytes());
+        };
+        let mut std_callgraph = Vec::new();
+        push_pair(&mut std_callgraph, 0, 0xffff_ffff);
+        push_pair(&mut std_callgraph, 3, 3);
+        push_pair(&mut std_callgraph, 0, 0xffff_fffe);
+        push_pair(&mut std_callgraph, 0, 0xffff_fffd);
+        push_pair(&mut std_callgraph, 0, 0xffff_fffc);
+
+        let mut merc_callgraph = Vec::new();
+        push_pair(&mut merc_callgraph, 0, 0xffff_ffff);
+        if matches!(mode, MercuryReachabilityMode::MercCallgraph) {
+            push_pair(&mut merc_callgraph, 1, 2);
+        }
+        push_pair(&mut merc_callgraph, 3, 3);
+        push_pair(&mut merc_callgraph, 0, 0xffff_fffe);
+        push_pair(&mut merc_callgraph, 0, 0xffff_fffd);
+        push_pair(&mut merc_callgraph, 0, 0xffff_fffc);
+
+        let mut merc_live_info = vec![3, 0x19, 0x10, 0];
+        if matches!(mode, MercuryReachabilityMode::MercExterns) {
+            merc_live_info.extend_from_slice(&[4, 0x0f, 4, 0]);
+            merc_live_info.extend_from_slice(&2u32.to_le_bytes());
+        }
+
+        let make_rela = |entries: &[(u64, u32, u32, i64)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            for &(off, sym, rtype, addend) in entries {
+                let mut e = [0u8; 24];
+                put(&mut e, 0, off, 8);
+                put(&mut e, 8, ((sym as u64) << 32) | (rtype as u64), 8);
+                put(&mut e, 16, addend as u64, 8);
+                buf.extend_from_slice(&e);
+            }
+            buf
+        };
+        let rela_const4 = make_rela(&[(0, 4, 2, 0)]);
+        let rela_dbg = make_rela(&[(0, 1, 2, 0), (8, 3, 2, 0)]);
+        let merc_rela_live = if matches!(mode, MercuryReachabilityMode::MercRela) {
+            make_rela(&[(0, 1, 0x10008, 0), (16, 2, 0x10002, 0)])
+        } else {
+            make_rela(&[(0, 1, 0x10008, 0)])
+        };
+        // Self-relocation inside dead kernel must NOT keep dead_kernel alive.
+        let merc_rela_dead = make_rela(&[(0, 3, 0x10008, 128)]);
+        let merc_rela_pic = make_rela(&[(0, 4, 0x10002, 0)]);
+        let merc_rela_dbg = make_rela(&[(0, 1, 0x1003d, 0), (8, 3, 0x1003d, 0)]);
+
+        let names: [&[u8]; 41] = [
+            b"",
+            b".shstrtab",
+            b".strtab",
+            b".symtab",
+            b".debug_frame",
+            b".note.nv.tkinfo",
+            b".note.nv.cuinfo",
+            b".nv.info",
+            b".nv.compat",
+            b".nv.info.live_kernel",
+            b".nv.info.helper_fn",
+            b".nv.info.dead_kernel",
+            b".nv.callgraph",
+            b".rela.nv.constant4",
+            b".rela.debug_frame",
+            b".nv.constant4",
+            b".text.live_kernel",
+            b".text.helper_fn",
+            b".text.dead_kernel",
+            b".nv.global.init",
+            b".nv.shared.live_kernel",
+            b".nv.shared.dead_kernel",
+            b".nv.constant0.live_kernel",
+            b".nv.constant0.dead_kernel",
+            b".nv.merc.symtab",
+            b".nv.merc.debug_frame",
+            b".nv.merc.nv.info",
+            b".nv.merc.nv.info.live_kernel",
+            b".nv.merc.nv.info.helper_fn",
+            b".nv.merc.nv.info.dead_kernel",
+            b".nv.merc.nv.callgraph",
+            b".nv.merc.rela.text.live_kernel",
+            b".nv.merc.rela.text.dead_kernel",
+            b".nv.merc.nv.constant.pic",
+            b".nv.capmerc.text.live_kernel",
+            b".nv.capmerc.text.helper_fn",
+            b".nv.capmerc.text.dead_kernel",
+            b".nv.merc.nv.global.init",
+            b".nv.merc.nv.shared.reserved.0",
+            b".nv.merc.rela.nv.constant.pic",
+            b".nv.merc.rela.debug_frame",
+        ];
+        let name_offs: Vec<u32> = names
+            .iter()
+            .map(|n| if n.is_empty() { 0 } else { add_sh(n) })
+            .collect();
+
+        let payloads: Vec<Vec<u8>> = vec![
+            vec![],
+            shstr,
+            strtab,
+            symtab,
+            vec![0xde; 32],
+            vec![0x77; 16],
+            vec![0x88; 16],
+            make_global_info(),
+            vec![0x02, 0x09, 0x00, 0x00],
+            vec![3, 0x19, 0x10, 0],
+            vec![3, 0x19, 0x08, 0],
+            vec![3, 0x19, 0x20, 0],
+            std_callgraph,
+            rela_const4,
+            rela_dbg,
+            vec![0x44; 16],         // 15: .nv.constant4
+            vec![0x11; 64],         // 16: .text.live_kernel
+            vec![0x22; 32],         // 17: .text.helper_fn
+            vec![0xdd; 2048],       // 18: .text.dead_kernel
+            vec![0x55; 16],         // 19: .nv.global.init
+            vec![],                 // 20: .nv.shared.live_kernel (NOBITS)
+            vec![],                 // 21: .nv.shared.dead_kernel (NOBITS)
+            vec![0xaa; 64],         // 22: .nv.constant0.live_kernel
+            vec![0xcc; 256],        // 23: .nv.constant0.dead_kernel
+            merc_symtab,            // 24: .nv.merc.symtab
+            vec![0xdf; 32],         // 25: .nv.merc.debug_frame
+            make_global_info(),     // 26: .nv.merc.nv.info
+            merc_live_info,         // 27: .nv.merc.nv.info.live_kernel
+            vec![3, 0x19, 0x08, 0], // 28: .nv.merc.nv.info.helper_fn
+            vec![3, 0x19, 0x20, 0], // 29: .nv.merc.nv.info.dead_kernel
+            merc_callgraph,         // 30: .nv.merc.nv.callgraph
+            merc_rela_live,         // 31: .nv.merc.rela.text.live_kernel
+            merc_rela_dead,         // 32: .nv.merc.rela.text.dead_kernel
+            vec![],                 // 33: .nv.merc.nv.constant.pic (aliases 15)
+            vec![0xa1; 48],         // 34: .nv.capmerc.text.live_kernel
+            vec![0xa2; 24],         // 35: .nv.capmerc.text.helper_fn
+            vec![0xee; 1536],       // 36: .nv.capmerc.text.dead_kernel
+            vec![],                 // 37: .nv.merc.nv.global.init (aliases 19)
+            vec![],                 // 38: .nv.merc.nv.shared.reserved.0 (NOBITS 128)
+            merc_rela_pic,          // 39: .nv.merc.rela.nv.constant.pic
+            merc_rela_dbg,          // 40: .nv.merc.rela.debug_frame
+        ];
+
+        // (kind, flags, link, info, align, stride, explicit_size, alias_of)
+        let meta: Vec<(u32, u64, u32, u32, u64, u64, Option<u64>, Option<usize>)> = vec![
+            (0, 0, 0, 0, 0, 0, None, None),
+            (SHT_STRTAB, 0, 0, 0, 1, 0, None, None),
+            (SHT_STRTAB, 0, 0, 0, 1, 0, None, None),
+            (SHT_SYMTAB, 0, 2, 1, 8, 24, None, None),
+            (SHT_PROGBITS, 0, 0, 0, 1, 0, None, None),
+            (7, 0x0200_0000, 0, 0, 4, 0, None, None),
+            (7, 0x0100_0000 | SHF_INFO_LINK, 5, 8, 4, 0, None, None),
+            (SHT_CUDA_INFO, 0, 3, 0, 4, 0, None, None),
+            (SHT_CUDA_COMPAT, 0, 0, 0, 4, 0, None, None),
+            (SHT_CUDA_INFO, SHF_INFO_LINK, 3, 16, 4, 0, None, None),
+            (SHT_CUDA_INFO, SHF_INFO_LINK, 3, 17, 4, 0, None, None),
+            (SHT_CUDA_INFO, SHF_INFO_LINK, 3, 18, 4, 0, None, None),
+            (SHT_CUDA_CALLGRAPH, 0, 3, 0, 4, 8, None, None),
+            (SHT_RELA, SHF_INFO_LINK, 3, 15, 8, 24, None, None),
+            (SHT_RELA, SHF_INFO_LINK, 3, 4, 8, 24, None, None),
+            (SHT_PROGBITS, SHF_ALLOC, 0, 0, 8, 0, None, None),
+            (SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 3, 1, 128, 0, None, None),
+            (SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 3, 2, 128, 0, None, None),
+            (SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 3, 3, 128, 0, None, None),
+            (SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, 0, 4, 0, None, None),
+            (SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_INFO_LINK, 0, 16, 4, 0, Some(256), None),
+            (SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_INFO_LINK, 0, 18, 4, 0, Some(512), None),
+            (SHT_PROGBITS, SHF_ALLOC | SHF_INFO_LINK, 0, 16, 4, 0, None, None),
+            (SHT_PROGBITS, SHF_ALLOC | SHF_INFO_LINK, 0, 18, 4, 0, None, None),
+            (SHT_CUDA_MERC_SYMTAB, SHF_CUDA_MERCURY, 2, 1, 8, 24, None, None),
+            (SHT_PROGBITS, SHF_CUDA_MERCURY, 0, 0, 1, 0, None, None),
+            (SHT_CUDA_MERC_INFO, SHF_CUDA_MERCURY, 24, 0, 4, 0, None, None),
+            (SHT_CUDA_MERC_INFO, SHF_CUDA_MERCURY | SHF_INFO_LINK, 24, 34, 4, 0, None, None),
+            (SHT_CUDA_MERC_INFO, SHF_CUDA_MERCURY | SHF_INFO_LINK, 24, 35, 4, 0, None, None),
+            (SHT_CUDA_MERC_INFO, SHF_CUDA_MERCURY | SHF_INFO_LINK, 24, 36, 4, 0, None, None),
+            (SHT_CUDA_MERC_CALLGRAPH, SHF_CUDA_MERCURY, 24, 0, 4, 8, None, None),
+            (SHT_CUDA_MERC_RELA, SHF_CUDA_MERCURY | SHF_INFO_LINK, 24, 34, 8, 24, None, None),
+            (SHT_CUDA_MERC_RELA, SHF_CUDA_MERCURY | SHF_INFO_LINK, 24, 36, 8, 24, None, None),
+            (SHT_CUDA_MERC_CONSTANT_PIC, SHF_CUDA_MERCURY | SHF_ALLOC, 0, 0, 8, 0, Some(16), Some(15)),
+            (SHT_CUDA_CAPMERC_TEXT, SHF_CUDA_MERCURY, 24, 1, 16, 0, None, None),
+            (SHT_CUDA_CAPMERC_TEXT, SHF_CUDA_MERCURY, 24, 2, 16, 0, None, None),
+            (SHT_CUDA_CAPMERC_TEXT, SHF_CUDA_MERCURY, 24, 3, 16, 0, None, None),
+            (SHT_CUDA_GLOBAL_INIT, SHF_CUDA_MERCURY | SHF_ALLOC | SHF_WRITE, 0, 0, 4, 0, Some(16), Some(19)),
+            (SHT_CUDA_RESERVED_SHARED, SHF_CUDA_MERCURY | SHF_ALLOC | SHF_WRITE, 0, 0, 16, 0, Some(128), None),
+            (SHT_CUDA_MERC_RELA, SHF_CUDA_MERCURY | SHF_INFO_LINK, 24, 33, 8, 24, None, None),
+            (SHT_CUDA_MERC_RELA, SHF_CUDA_MERCURY | SHF_INFO_LINK, 24, 25, 8, 24, None, None),
+        ];
+
+        let sec_count = meta.len();
+        let mut image = vec![0u8; 64];
+        let mut offsets = vec![0usize; sec_count];
+        for i in 1..sec_count {
+            if let Some(primary) = meta[i].7 {
+                offsets[i] = offsets[primary];
+                continue;
+            }
+            let align = meta[i].4.max(1) as usize;
+            if is_nobits_kind(meta[i].0) {
+                offsets[i] = image.len().next_multiple_of(align);
+                continue;
+            }
+            pad_to(&mut image, align);
+            offsets[i] = image.len();
+            image.extend_from_slice(&payloads[i]);
+        }
+        pad_to(&mut image, 8);
+        let shoff = image.len();
+        for i in 0..sec_count {
+            let mut sh = [0u8; 64];
+            let sz = meta[i].6.unwrap_or(payloads[i].len() as u64);
+            put(&mut sh, 0, name_offs[i] as u64, 4);
+            put(&mut sh, 4, meta[i].0 as u64, 4);
+            put(&mut sh, 8, meta[i].1, 8);
+            put(&mut sh, 24, offsets[i] as u64, 8);
+            put(&mut sh, 32, sz, 8);
+            put(&mut sh, 40, meta[i].2 as u64, 4);
+            put(&mut sh, 44, meta[i].3 as u64, 4);
+            put(&mut sh, 48, meta[i].4, 8);
+            put(&mut sh, 56, meta[i].5, 8);
+            image.extend_from_slice(&sh);
+        }
+        pad_to(&mut image, 8);
+        let phoff = image.len();
+        for (p_type, p_flags, off, filesz, memsz) in [
+            (PT_PHDR, PF_R, phoff, 6 * 56, 6 * 56),
+            (PT_LOAD, PF_R, phoff, 6 * 56, 6 * 56),
+            (PT_LOAD, PF_R, offsets[15], 16, 16),
+            (PT_LOAD, PF_RX, offsets[16], offsets[19] - offsets[16], offsets[19] - offsets[16]),
+            (PT_LOAD, PF_RW, offsets[19], 16, 16 + 256 + 512),
+            (PT_LOAD, PF_R, offsets[22], 64 + 256, 64 + 256),
+        ] {
+            let mut ph = [0u8; 56];
+            put(&mut ph, 0, p_type as u64, 4);
+            put(&mut ph, 4, p_flags as u64, 4);
+            put(&mut ph, 8, off as u64, 8);
+            put(&mut ph, 32, filesz as u64, 8);
+            put(&mut ph, 40, memsz as u64, 8);
+            put(&mut ph, 48, 8, 8);
+            image.extend_from_slice(&ph);
+        }
+        image[..9].copy_from_slice(b"\x7fELF\x02\x01\x01\x41\x08");
+        put(&mut image, 18, EM_CUDA, 2);
+        put(&mut image, 32, phoff as u64, 8);
+        put(&mut image, 40, shoff as u64, 8);
+        // ABI-8 e_flags[31:24] encodes the .note.nv.cuinfo section index (6 before pruning).
+        put(&mut image, 48, (6u64 << 24) | 0x0000_7802, 4);
+        put(&mut image, 54, 56, 2);
+        put(&mut image, 56, 6, 2);
+        put(&mut image, 58, 64, 2);
+        put(&mut image, 60, sec_count as u64, 2);
+        put(&mut image, 62, 1, 2);
+        image
+    }
+
     #[test]
-    fn pruning_falls_back_on_mercury_sections_and_unrecognized_sh_info() {
+    fn pruning_rewrites_blackwell_mercury_sections_symtab_aliases_and_ro_segments() {
+        let keep = BTreeSet::from(["live_kernel"]);
+        for mode in [
+            MercuryReachabilityMode::MercCallgraph,
+            MercuryReachabilityMode::MercExterns,
+            MercuryReachabilityMode::MercRela,
+        ] {
+            let original = mercury_multi_kernel_cubin(mode);
+            let pruned = strip_and_prune(&original, &keep).unwrap();
+            assert!(pruned.len() < original.len() - 3500);
+            assert!(!pruned.windows(11).any(|w| w == b"dead_kernel"));
+            assert!(!pruned.windows(12).any(|w| w == b".debug_frame"));
+
+            let elf = Elf::parse(&pruned).unwrap();
+            let find_sec = |target: &[u8]| {
+                elf.sections
+                    .iter()
+                    .position(|s| elf.string(elf.names, s.name).unwrap() == target)
+            };
+
+            // Live SASS + Mercury sections survive; dead + debug sections are removed.
+            let live_text = find_sec(b".text.live_kernel").unwrap();
+            let helper_text = find_sec(b".text.helper_fn").unwrap();
+            let live_cap = find_sec(b".nv.capmerc.text.live_kernel").unwrap();
+            let helper_cap = find_sec(b".nv.capmerc.text.helper_fn").unwrap();
+            let merc_symtab = find_sec(b".nv.merc.symtab").unwrap();
+            let strtab = find_sec(b".strtab").unwrap();
+            let tkinfo = find_sec(b".note.nv.tkinfo").unwrap();
+            let cuinfo = find_sec(b".note.nv.cuinfo").unwrap();
+            let compat = find_sec(b".nv.compat").unwrap();
+            let const4 = find_sec(b".nv.constant4").unwrap();
+            let merc_pic = find_sec(b".nv.merc.nv.constant.pic").unwrap();
+            let glob_init = find_sec(b".nv.global.init").unwrap();
+            let merc_glob_init = find_sec(b".nv.merc.nv.global.init").unwrap();
+            let merc_info = find_sec(b".nv.merc.nv.info").unwrap();
+            let merc_live_info = find_sec(b".nv.merc.nv.info.live_kernel").unwrap();
+            let merc_cg = find_sec(b".nv.merc.nv.callgraph").unwrap();
+            let merc_rela_live = find_sec(b".nv.merc.rela.text.live_kernel").unwrap();
+            let merc_rela_pic = find_sec(b".nv.merc.rela.nv.constant.pic").unwrap();
+            let merc_reserved_smem = find_sec(b".nv.merc.nv.shared.reserved.0").unwrap();
+
+            for dropped in [
+                b".text.dead_kernel".as_slice(),
+                b".nv.capmerc.text.dead_kernel",
+                b".nv.info.dead_kernel",
+                b".nv.merc.nv.info.dead_kernel",
+                b".nv.merc.rela.text.dead_kernel",
+                b".nv.constant0.dead_kernel",
+                b".nv.shared.dead_kernel",
+                b".debug_frame",
+                b".nv.merc.debug_frame",
+                b".rela.debug_frame",
+                b".nv.merc.rela.debug_frame",
+            ] {
+                assert!(
+                    find_sec(dropped).is_none(),
+                    "expected {} to be dropped",
+                    String::from_utf8_lossy(dropped)
+                );
+            }
+
+            // Verify section links, ABI-8 e_flags note index, and sh_info remapping.
+            let pruned_flags = number(&pruned, 48, 4).unwrap() as u32;
+            assert_eq!(((pruned_flags >> 24) & 0xff) as usize, cuinfo);
+            assert_eq!(pruned_flags & 0x00ff_ffff, 0x0000_7802);
+            assert_eq!(elf.sections[cuinfo].link, tkinfo);
+            assert_eq!(elf.sections[cuinfo].info as usize, compat);
+            assert_eq!(elf.sections[merc_symtab].link, strtab);
+            assert_eq!(elf.sections[merc_live_info].link, merc_symtab);
+            assert_eq!(elf.sections[merc_live_info].info as usize, live_cap);
+            assert_eq!(elf.sections[merc_rela_live].link, merc_symtab);
+            assert_eq!(elf.sections[merc_rela_live].info as usize, live_cap);
+            assert_eq!(elf.sections[merc_rela_pic].link, merc_symtab);
+            assert_eq!(elf.sections[merc_rela_pic].info as usize, merc_pic);
+            assert_eq!(elf.sections[live_cap].link, merc_symtab);
+            assert_eq!(elf.sections[live_cap].info, 1);
+            assert_eq!(elf.sections[helper_cap].info, 2);
+
+            // Exact offset aliases are preserved without duplicating payload bytes.
+            assert_eq!(elf.sections[const4].offset, elf.sections[merc_pic].offset);
+            assert_eq!(elf.sections[const4].size, elf.sections[merc_pic].size);
+            assert_eq!(elf.sections[glob_init].offset, elf.sections[merc_glob_init].offset);
+            assert_eq!(elf.sections[glob_init].size, elf.sections[merc_glob_init].size);
+
+            // Verify .nv.merc.symtab rewrites st_shndx and .strtab offsets while zeroing dead syms.
+            let mbytes = elf.contents(merc_symtab).unwrap();
+            let read_sym = |idx: usize| {
+                let c = &mbytes[idx * 24..(idx + 1) * 24];
+                let name_off = u32::from_le_bytes(c[0..4].try_into().unwrap()) as usize;
+                let info = c[4];
+                let shndx = u16::from_le_bytes(c[6..8].try_into().unwrap()) as usize;
+                (elf.string(strtab, name_off).unwrap(), info, shndx)
+            };
+            assert_eq!(read_sym(1), (b"live_kernel".as_slice(), 0x12, live_cap));
+            assert_eq!(read_sym(2), (b"helper_fn".as_slice(), 0x12, helper_cap));
+            assert_eq!(read_sym(3), (b"".as_slice(), 0x10, 0));
+            assert_eq!(read_sym(4), (b"shared_lut".as_slice(), 0x1d, merc_glob_init));
+            assert_eq!(read_sym(5), (b"".as_slice(), 0x00, 0));
+
+            // Global .nv.merc.nv.info drops sym 3 (dead) and retains syms 1 and 2 (2 * 12 bytes).
+            assert_eq!(elf.contents(merc_info).unwrap().len(), 24);
+
+            // .nv.merc.nv.callgraph drops dead edge (3, 3) and preserves CUDA 13.2 trailing headers.
+            let cg_pairs = parse_callgraph(elf.contents(merc_cg).unwrap()).unwrap();
+            assert!(!cg_pairs.contains(&(3, 3)));
+            if matches!(mode, MercuryReachabilityMode::MercCallgraph) {
+                assert!(cg_pairs.contains(&(1, 2)));
+            }
+            assert!(cg_pairs.ends_with(&[
+                (0, 0xffff_fffe),
+                (0, 0xffff_fffd),
+                (0, 0xffff_fffc),
+            ]));
+
+            // ABI-8 program headers emit separate PF_R, PF_RX, and PF_RW PT_LOAD segments, and
+            // SHT_CUDA_RESERVED_SHARED does not inflate RW PT_LOAD filesz/memsz.
+            let phoff = number(&pruned, 32, 8).unwrap() as usize;
+            let phnum = number(&pruned, 56, 2).unwrap() as usize;
+            assert_eq!(phnum, 5);
+            assert_eq!(number(&pruned, phoff + 4, 4).unwrap() as u32, PF_R);
+            assert_eq!(number(&pruned, phoff + 56 + 4, 4).unwrap() as u32, PF_R);
+            assert_eq!(number(&pruned, phoff + 2 * 56 + 4, 4).unwrap() as u32, PF_RX);
+            let rw_p = phoff + 3 * 56;
+            assert_eq!(number(&pruned, rw_p + 4, 4).unwrap() as u32, PF_RW);
+            assert_eq!(number(&pruned, rw_p + 32, 8).unwrap(), 16);
+            assert_eq!(number(&pruned, rw_p + 40, 8).unwrap(), 16 + 256);
+            assert_eq!(elf.sections[merc_reserved_smem].size, 128);
+            assert_eq!(elf.sections[live_text].size, 64);
+            assert_eq!(elf.sections[helper_text].size, 32);
+            assert_eq!(global_symbols(&pruned).unwrap(), vec!["shared_lut"]);
+            assert!(has_module_state_sections(&pruned).unwrap());
+        }
+    }
+
+    #[test]
+    fn pruning_falls_back_on_unrecognized_mercury_sections_and_unrecognized_sh_info() {
         let keep = BTreeSet::from(["live_kernel"]);
 
-        let mercury = multi_kernel_cubin_with(FixtureOptions {
+        let unknown_mercury = multi_kernel_cubin_with(FixtureOptions {
             extra_section: Some((
-                b".nv.merc.symtab".to_vec(),
-                SHT_CUDA_MERC_SYMTAB,
+                b".nv.merc.unknown".to_vec(),
+                0x7000_0089,
                 SHF_CUDA_MERCURY,
-                2,
-                1,
-                8,
-                24,
-                vec![0u8; 24],
+                0,
+                0,
+                4,
+                0,
+                vec![0u8; 8],
             )),
             ..Default::default()
         });
         assert_eq!(
-            strip_and_prune(&mercury, &keep).unwrap(),
-            strip_debug(&mercury).unwrap()
+            strip_and_prune(&unknown_mercury, &keep).unwrap(),
+            strip_debug(&unknown_mercury).unwrap()
+        );
+
+        let merc_prototype = multi_kernel_cubin_with(FixtureOptions {
+            extra_section: Some((
+                b".nv.merc.nv.prototype".to_vec(),
+                0x7000_008b,
+                SHF_CUDA_MERCURY,
+                3,
+                0,
+                4,
+                8,
+                vec![0u8; 8],
+            )),
+            ..Default::default()
+        });
+        assert_eq!(
+            strip_and_prune(&merc_prototype, &keep).unwrap(),
+            strip_debug(&merc_prototype).unwrap()
+        );
+
+        let mismatched_capmerc = multi_kernel_cubin_with(FixtureOptions {
+            extra_section: Some((
+                b".nv.capmerc.text.live_kernel".to_vec(),
+                SHT_CUDA_CAPMERC_TEXT,
+                SHF_CUDA_MERCURY,
+                0,
+                1,
+                16,
+                0,
+                vec![0u8; 16],
+            )),
+            ..Default::default()
+        });
+        assert_eq!(
+            strip_and_prune(&mismatched_capmerc, &keep).unwrap(),
+            strip_debug(&mismatched_capmerc).unwrap()
+        );
+
+        // Partial (non-identical) section offset overlap must fall back to strip_debug.
+        let mut partial_overlap = mercury_multi_kernel_cubin(MercuryReachabilityMode::MercCallgraph);
+        let shoff = number(&partial_overlap, 40, 8).unwrap() as usize;
+        // Shrink .nv.merc.nv.constant.pic (sec 33) size from 16 to 8 while keeping same offset as .nv.constant4.
+        put(&mut partial_overlap, shoff + 33 * 64 + 32, 8, 8);
+        assert_eq!(
+            strip_and_prune(&partial_overlap, &keep).unwrap(),
+            strip_debug(&partial_overlap).unwrap()
         );
 
         let unrecognized_info = multi_kernel_cubin_with(FixtureOptions {
@@ -1759,6 +2882,297 @@ mod tests {
             strip_and_prune(&unrecognized_info, &keep).unwrap(),
             strip_debug(&unrecognized_info).unwrap()
         );
+    }
+
+    #[test]
+    fn validate_pruned_cubin_rejects_corrupted_mercury_and_callgraph_references() {
+        let original = mercury_multi_kernel_cubin(MercuryReachabilityMode::MercCallgraph);
+        let pruned = strip_and_prune(&original, &BTreeSet::from(["live_kernel"])).unwrap();
+        validate_pruned_cubin(&pruned).unwrap();
+
+        let elf = Elf::parse(&pruned).unwrap();
+        let find_sec = |target: &[u8]| {
+            elf.sections
+                .iter()
+                .position(|s| elf.string(elf.names, s.name).unwrap() == target)
+                .unwrap()
+        };
+
+        // Corrupt .nv.merc.symtab symbol 1's st_shndx out of bounds.
+        let merc_symtab = find_sec(b".nv.merc.symtab");
+        let mut bad_merc_sym = pruned.clone();
+        put(&mut bad_merc_sym, elf.sections[merc_symtab].offset + 24 + 6, 999, 2);
+        assert!(validate_pruned_cubin(&bad_merc_sym).is_err());
+
+        // Corrupt .nv.merc.rela.text.live_kernel r_sym to target dropped symbol 3.
+        let merc_rela = find_sec(b".nv.merc.rela.text.live_kernel");
+        let mut bad_merc_rela = pruned.clone();
+        put(
+            &mut bad_merc_rela,
+            elf.sections[merc_rela].offset + 8,
+            (3u64 << 32) | 0x10008,
+            8,
+        );
+        assert!(validate_pruned_cubin(&bad_merc_rela).is_err());
+
+        // Corrupt .nv.merc.nv.callgraph edge (1, 2) to reference dropped symbol 3.
+        let merc_cg = find_sec(b".nv.merc.nv.callgraph");
+        let mut bad_merc_cg = pruned.clone();
+        put(&mut bad_merc_cg, elf.sections[merc_cg].offset + 8 + 4, 3, 4);
+        assert!(validate_pruned_cubin(&bad_merc_cg).is_err());
+
+        // Corrupt ABI-8 e_flags[31:24] to point at a non-NOTE section.
+        let mut bad_note_flags = pruned.clone();
+        put(&mut bad_note_flags, 48, (1u64 << 24) | 0x0000_7802, 4);
+        assert!(validate_pruned_cubin(&bad_note_flags).is_err());
+
+        // Corrupt a NOBITS section sh_offset past EOF.
+        let live_shared = find_sec(b".nv.shared.live_kernel");
+        let shoff = number(&pruned, 40, 8).unwrap() as usize;
+        let mut bad_nobits_off = pruned.clone();
+        let past_eof = (bad_nobits_off.len() + 64) as u64;
+        put(&mut bad_nobits_off, shoff + live_shared * 64 + 24, past_eof, 8);
+        assert!(validate_pruned_cubin(&bad_nobits_off).is_err());
+    }
+
+    #[test]
+    fn pruning_normalizes_cublaslt_reserved_shared_sh_link_and_keeps_nobits_offsets_in_bounds() {
+        // Part 1: Verify consecutive RW NOBITS sections whose sizes exceed the pruned file length
+        // share the aligned file offset at the end of rw_filesz instead of advancing past EOF.
+        let mut nobits_img = mercury_multi_kernel_cubin(MercuryReachabilityMode::MercCallgraph);
+        let shoff = number(&nobits_img, 40, 8).unwrap() as usize;
+        // Inflate .nv.shared.live_kernel (sec 20) to 64 KiB and turn sec 21 into a global RW NOBITS
+        // section (sh_info = 0, size = 64) so both survive in rw_alloc.
+        put(&mut nobits_img, shoff + 20 * 64 + 32, 65536, 8);
+        put(&mut nobits_img, shoff + 21 * 64 + 32, 64, 8);
+        put(&mut nobits_img, shoff + 21 * 64 + 44, 0, 4);
+        let pruned_nobits =
+            strip_and_prune(&nobits_img, &BTreeSet::from(["live_kernel"])).unwrap();
+        let elf = Elf::parse(&pruned_nobits).unwrap();
+        let pruned_shoff = number(&pruned_nobits, 40, 8).unwrap() as usize;
+        let s_live = elf
+            .sections
+            .iter()
+            .position(|s| elf.string(elf.names, s.name).unwrap() == b".nv.shared.live_kernel")
+            .unwrap();
+        let s_second = elf
+            .sections
+            .iter()
+            .position(|s| elf.string(elf.names, s.name).unwrap() == b".nv.shared.dead_kernel")
+            .unwrap();
+        assert_eq!(elf.sections[s_live].size, 65536);
+        assert_eq!(elf.sections[s_second].size, 64);
+        assert_eq!(elf.sections[s_live].offset, elf.sections[s_second].offset);
+        assert!(elf.sections[s_second].offset <= pruned_shoff);
+        let phoff = number(&pruned_nobits, 32, 8).unwrap() as usize;
+        let rw_p = phoff + 3 * 56;
+        assert_eq!(number(&pruned_nobits, rw_p + 32, 8).unwrap(), 16);
+        assert_eq!(
+            number(&pruned_nobits, rw_p + 40, 8).unwrap(),
+            16 + 65536 + 64
+        );
+
+        // Part 2: Verify the shipped cuBLASLt SM100/SM120 quirk where SHT_CUDA_RESERVED_SHARED
+        // immediately precedes .nv.merc.symtab and .nv.merc.nv.info* / .nv.merc.rela.* point
+        // sh_link to that reserved-shared section instead of .nv.merc.symtab.
+        let mut cublas_img = mercury_multi_kernel_cubin(MercuryReachabilityMode::MercCallgraph);
+        let shoff = number(&cublas_img, 40, 8).unwrap() as usize;
+        // Swap sec 24 (.nv.merc.symtab) and sec 39 (.nv.merc.rela.nv.constant.pic) so sec 38
+        // (SHT_CUDA_RESERVED_SHARED) immediately precedes sec 39 (.nv.merc.symtab).
+        let sec24 = cublas_img[shoff + 24 * 64..shoff + 25 * 64].to_vec();
+        let sec39 = cublas_img[shoff + 39 * 64..shoff + 40 * 64].to_vec();
+        cublas_img[shoff + 24 * 64..shoff + 25 * 64].copy_from_slice(&sec39);
+        cublas_img[shoff + 39 * 64..shoff + 40 * 64].copy_from_slice(&sec24);
+        // Point .nv.merc.nv.callgraph (30) and .nv.capmerc.text.* (34..=36) to new merc symtab 39;
+        // point .nv.merc.nv.info* (26..=29) and .nv.merc.rela.* (24, 31, 32, 40) to off-by-one 38.
+        for si in [30usize, 34, 35, 36] {
+            put(&mut cublas_img, shoff + si * 64 + 40, 39, 4);
+        }
+        for si in [24usize, 26, 27, 28, 29, 31, 32, 40] {
+            put(&mut cublas_img, shoff + si * 64 + 40, 38, 4);
+        }
+        let pruned_cublas =
+            strip_and_prune(&cublas_img, &BTreeSet::from(["live_kernel"])).unwrap();
+        assert!(pruned_cublas.len() < cublas_img.len() - 3500);
+        let celf = Elf::parse(&pruned_cublas).unwrap();
+        let msym = celf
+            .sections
+            .iter()
+            .position(|s| s.kind == SHT_CUDA_MERC_SYMTAB)
+            .unwrap();
+        for s in &celf.sections {
+            if matches!(
+                s.kind,
+                SHT_CUDA_MERC_INFO | SHT_CUDA_MERC_RELA | SHT_CUDA_MERC_CALLGRAPH
+            ) {
+                assert_eq!(s.link, msym);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires nvcc with Blackwell (sm_120/sm_121) support on PATH"]
+    fn real_blackwell_mercury_cubins_prune_and_validate() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cu = dir.path().join("blackwell_prune.cu");
+        std::fs::write(
+            &cu,
+            r#"
+__device__ float shared_lut[16] = {1.0f, 2.0f, 3.0f, 4.0f};
+__constant__ float const_lut[8] = {0.5f, 1.5f, 2.5f, 3.5f};
+
+__noinline__ __device__ float helper_fn(float x, int idx) {
+    return x * shared_lut[idx & 15] + const_lut[idx & 7];
+}
+
+extern "C" __global__ void live_kernel(const float* in, float* out, int n) {
+    __shared__ float smem[64];
+    int tid = threadIdx.x;
+    int gid = blockIdx.x * blockDim.x + tid;
+    if (tid < 64) smem[tid] = (gid < n) ? in[gid] : 0.0f;
+    __syncthreads();
+    if (gid < n) {
+        out[gid] = helper_fn(smem[tid & 63], gid);
+    }
+}
+
+extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
+    __shared__ float dead_smem[128];
+    volatile float local_buf[32];
+    int tid = threadIdx.x;
+    int gid = blockIdx.x * blockDim.x + tid;
+    if (tid < 128) dead_smem[tid] = (gid < n) ? in[gid] * 2.0f : 1.0f;
+    __syncthreads();
+    if (gid < n) {
+        for (int i = 0; i < 32; ++i) local_buf[i] = dead_smem[(tid + i) & 127] + (float)i;
+        out[gid] = local_buf[tid & 31];
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let keep = BTreeSet::from(["live_kernel"]);
+        for arch in ["sm_120", "sm_121", "sm_103", "sm_110"] {
+            for lineinfo in [false, true] {
+                let tag = if lineinfo { "lineinfo" } else { "nodebug" };
+                let raw_path = dir.path().join(format!("test_{arch}_{tag}.cubin"));
+                let mut cmd = Command::new("nvcc");
+                cmd.args(["-cubin", &format!("-arch={arch}")]);
+                if lineinfo {
+                    cmd.arg("-lineinfo");
+                }
+                let status = cmd
+                    .arg(&cu)
+                    .arg("-o")
+                    .arg(&raw_path)
+                    .status()
+                    .expect("nvcc invocation failed");
+                assert!(status.success(), "nvcc -cubin -arch={arch} ({tag}) failed");
+
+                let raw = std::fs::read(&raw_path).unwrap();
+                let stripped = strip_debug(&raw).unwrap();
+                let pruned = strip_and_prune(&raw, &keep).unwrap();
+                assert!(
+                    pruned.len() < stripped.len(),
+                    "{arch} ({tag}): expected pruned ({}) < stripped ({})",
+                    pruned.len(),
+                    stripped.len()
+                );
+
+                let elf = Elf::parse(&pruned).unwrap();
+                let names: BTreeSet<String> = elf
+                    .sections
+                    .iter()
+                    .map(|s| {
+                        std::str::from_utf8(elf.string(elf.names, s.name).unwrap())
+                            .unwrap()
+                            .to_owned()
+                    })
+                    .collect();
+                assert!(
+                    names.contains(".text.live_kernel"),
+                    "{arch} ({tag}): missing .text.live_kernel"
+                );
+                assert!(
+                    names.contains(".nv.capmerc.text.live_kernel"),
+                    "{arch} ({tag}): missing .nv.capmerc.text.live_kernel"
+                );
+                assert!(
+                    names.contains(".nv.merc.symtab"),
+                    "{arch} ({tag}): missing .nv.merc.symtab"
+                );
+                assert!(
+                    !names.contains(".text.dead_kernel"),
+                    "{arch} ({tag}): dead_kernel survived"
+                );
+                assert!(
+                    !names.contains(".nv.capmerc.text.dead_kernel"),
+                    "{arch} ({tag}): capmerc dead_kernel survived"
+                );
+                assert!(
+                    !names.contains(".nv.merc.nv.info.dead_kernel"),
+                    "{arch} ({tag}): merc info dead_kernel survived"
+                );
+                assert!(
+                    !names.contains(".nv.merc.rela.text.dead_kernel"),
+                    "{arch} ({tag}): merc rela dead_kernel survived"
+                );
+
+                let pruned_path = dir.path().join(format!("pruned_{arch}_{tag}.cubin"));
+                std::fs::write(&pruned_path, &pruned).unwrap();
+                let dump = Command::new("cuobjdump")
+                    .args(["--dump-elf"])
+                    .arg(&pruned_path)
+                    .output()
+                    .expect("cuobjdump invocation failed");
+                if !dump.status.success() {
+                    let re = Command::new("readelf")
+                        .args(["-W", "-h", "-l", "-S", "-s"])
+                        .arg(&pruned_path)
+                        .output()
+                        .ok();
+                    panic!(
+                        "{arch} ({tag}): cuobjdump --dump-elf failed: {}\nreadelf:\n{}",
+                        String::from_utf8_lossy(&dump.stderr),
+                        re.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                            .unwrap_or_default()
+                    );
+                }
+                let stdout = String::from_utf8_lossy(&dump.stdout);
+                assert!(stdout.contains(".text.live_kernel"));
+                assert!(!stdout.contains("dead_kernel"));
+
+                let sass = Command::new("cuobjdump")
+                    .args(["--dump-sass"])
+                    .arg(&pruned_path)
+                    .output()
+                    .expect("cuobjdump --dump-sass failed");
+                assert!(
+                    sass.status.success(),
+                    "{arch} ({tag}): cuobjdump --dump-sass failed: {}",
+                    String::from_utf8_lossy(&sass.stderr)
+                );
+                let disasm = Command::new("nvdisasm")
+                    .arg(&pruned_path)
+                    .output()
+                    .expect("nvdisasm invocation failed");
+                assert!(
+                    disasm.status.success(),
+                    "{arch} ({tag}): nvdisasm failed: {}",
+                    String::from_utf8_lossy(&disasm.stderr)
+                );
+                println!(
+                    "{arch} ({tag}): raw={} B -> stripped={} B -> pruned={} B ({:.1}% vs stripped)",
+                    raw.len(),
+                    stripped.len(),
+                    pruned.len(),
+                    100.0 * (1.0 - pruned.len() as f64 / stripped.len() as f64)
+                );
+            }
+        }
     }
 
     #[test]
