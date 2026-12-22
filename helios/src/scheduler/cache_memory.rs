@@ -67,9 +67,18 @@ pub(super) struct SnapshotQuote {
     pub(super) victims: Vec<CheckpointId>,
     planned_rows: usize,
     witness: Vec<SnapshotId>,
+    /// Reserving every planned row requires evictions, even when `victims` is empty.
+    planned_rows_evict: bool,
     keep_pages: usize,
     rank: crate::cache::RetentionRank,
     protected_token_budget: Option<u64>,
+}
+
+impl SnapshotQuote {
+    /// Whether free storage holds these rows and every planned row without an eviction.
+    pub(super) fn uses_only_free_storage(&self) -> bool {
+        self.victims.is_empty() && !self.planned_rows_evict
+    }
 }
 
 /// Read-only snapshot-pool simulation that advances across lanes of one step so
@@ -130,6 +139,7 @@ impl<'a> SnapshotQuotePool<'a> {
         )?;
         current.planned_rows = planned_rows;
         current.witness = future.snapshots;
+        current.planned_rows_evict = !future.victims.is_empty();
         Some(current)
     }
 
@@ -164,6 +174,7 @@ impl<'a> SnapshotQuotePool<'a> {
             snapshots,
             victims: Vec::new(),
             planned_rows: rows,
+            planned_rows_evict: false,
             keep_pages,
             rank,
             protected_token_budget,
@@ -818,6 +829,7 @@ impl RequestScheduler {
         )?;
         current.planned_rows = planned_rows;
         current.witness = future.snapshots;
+        current.planned_rows_evict = !future.victims.is_empty();
         Some(current)
     }
 
@@ -856,6 +868,7 @@ impl RequestScheduler {
                 snapshots,
                 victims: Vec::new(),
                 planned_rows: rows,
+                planned_rows_evict: false,
                 keep_pages,
                 rank,
                 protected_token_budget,
@@ -2034,6 +2047,7 @@ mod tests {
                     snapshots,
                     victims,
                     planned_rows: rows,
+                    planned_rows_evict: false,
                     keep_pages,
                     rank,
                     protected_token_budget: None,
@@ -2125,6 +2139,7 @@ mod tests {
         let mut current = reference_simulate(s, rows, keep_pages, rank, Some(&candidates))?;
         current.planned_rows = planned_rows;
         current.witness = future.snapshots;
+        current.planned_rows_evict = !future.victims.is_empty();
         Some(current)
     }
 
