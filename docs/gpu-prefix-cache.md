@@ -115,30 +115,29 @@ coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not charge this allowance, and preemption
 preserves earned and spent allowance.
 
-Selection also offers the end of the last full prefill chunk before the last
-eligible message boundary, or before the prompt end when no boundary is eligible.
-A later prompt that shares a long message and differs near its end can then
-restore the shared chunks. The offer is made only when the next chunk ends there,
-so every plan evaluates it again and no earlier plan reserves storage for it. It
-requires all of the following:
+A prefill step can also capture the end of the last full prefill chunk before the
+last eligible message boundary, or before the prompt end when no boundary is
+eligible. A later prompt that shares a long message and differs near its end can
+then restore the shared chunks. The endpoint is the end of the chunk that graph
+selection already chose, so the capture changes neither the prefill chunks nor
+their graphs. It requires all of the following:
 
-- Prefill and snapshot-copy durations are measured, and the predicted copy and
-  split fit the remaining allowance.
+- Prefill and snapshot-copy durations are measured, and the predicted copy fits
+  the remaining allowance.
 - The remaining interval needs more than one graph before the chunk and less than
-  the largest prefill capacity after it. The chunk size is the prepared capacity
-  with the lowest predicted time per token, which prefill selects without the cut.
-- The chunk already runs a terminal graph because the rest fits in the terminal
-  prefill window, or the core has no terminal prefill graphs.
-- The chunk ends at least two chunk lengths after admission reuse. The cut drains
-  replay, and a prompt with one full chunk would lose its only two-frame overlap.
-- No other text request is prefilling when the core has packed prefill graphs, so
-  the cut never splits or drains a chunk that both requests can share.
-- Free snapshot rows and free backing pages hold the cut together with every
-  other selected cut.
+  the largest prefill capacity after it.
+- The chunk leaves complete state: it runs a terminal graph, or its capacity has
+  no terminal variant.
+- The chunk ends at least two chunk lengths after admission reuse. The capture
+  drains replay, and a prompt with one full chunk would lose its only two-frame
+  overlap.
+- The step prefills no other request, so the capture never drains a packed chunk.
+- Free snapshot rows and free backing pages hold the capture together with every
+  selected cut.
 
-The cut has the `Endpoint` retention role. Neither its row nor the anchor guard
-reserved with it evicts a checkpoint. Requests with conditioned windows and
-schedulers with `prefill_tail_balance` do not offer it.
+The checkpoint has the `Endpoint` retention role. Neither its row nor the anchor
+guard reserved with it evicts a checkpoint. Requests with conditioned windows and
+schedulers with `prefill_tail_balance` do not capture it.
 
 Snapshot rows come from the global allocator, which tracks physical KV-page
 aliases. Selection checks a conservative feasible set of rows for future cuts

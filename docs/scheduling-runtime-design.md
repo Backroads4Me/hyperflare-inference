@@ -562,8 +562,9 @@ one in-flight unmeasured non-anchor discovery copy across prefill extras and
 terminal captures, deferring uneconomical ephemeral-tail interior anchors via
 `defer_uneconomical_anchor` per [gpu-prefix-cache.md](gpu-prefix-cache.md),
 adding an uncharged prompt-end capture for an intra-batch shared-prompt fan-out
-leader when snapshot capacity is nonzero, and earning terminal budget from
-productive completed decode). For
+leader when snapshot capacity is nonzero, capturing the end of the last full
+prefill chunk in free storage after graph selection chooses that chunk, and
+earning terminal budget from productive completed decode). For
 packed multi-request prefill steps, `plan_checkpoints` advances a read-only
 snapshot pool simulation (`SnapshotQuotePool`) sequentially across lanes so
 each lane quotes disjoint destinations against preceding lanes' simulated
