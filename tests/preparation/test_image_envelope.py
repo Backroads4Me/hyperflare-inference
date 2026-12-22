@@ -108,7 +108,7 @@ def test_validate_image_envelope_rejects_chunk_below_envelope():
     message = str(error.value)
     assert "max_image_envelope (3080 tokens)" in message
     assert "prefill_chunk_size (1024)" in message
-    assert "raise --prefill-chunk-size to at least 3080" in message
+    assert "raise --prefill-chunk-size to at least 3136 or" in message
     assert "export with --language-model-only" in message
 
 
@@ -123,6 +123,40 @@ def test_validate_image_envelope_accepts_boundary_or_unbounded_chunk(prefill_chu
     validate_image_envelope(config)
 
 
+@pytest.mark.parametrize(
+    ("max_soft_tokens", "suggested_chunk"),
+    [(30, 64), (2048, 2112), (2110, 2112), (2111, 2176)],
+)
+def test_validate_image_envelope_suggests_legal_prefill_chunk(max_soft_tokens, suggested_chunk):
+    config = _config(
+        prefill_chunk_size=max_soft_tokens + 1,
+        image={"area_budget": {**_AREA_BUDGET_PAYLOAD, "max_soft_tokens": max_soft_tokens}},
+        layout=p.BRACKETED_IMAGE_LAYOUT,
+        vision=dict(_AREA_BUDGET_VISION),
+    )
+    with pytest.raises(ValueError) as error:
+        validate_image_envelope(config)
+    message = str(error.value)
+    assert f"max_image_envelope ({max_soft_tokens + 2} tokens)" in message
+    assert f"raise --prefill-chunk-size to at least {suggested_chunk} or" in message
+    config["prefill_chunk_size"] = suggested_chunk
+    validate_image_envelope(config)
+
+
+def test_validate_image_envelope_defaults_omitted_chunk_to_4096():
+    config = _config(
+        prefill_chunk_size=None,
+        image={"area_budget": {**_AREA_BUDGET_PAYLOAD, "max_soft_tokens": 4094}},
+        layout=p.BRACKETED_IMAGE_LAYOUT,
+        vision=dict(_AREA_BUDGET_VISION),
+    )
+    del config["prefill_chunk_size"]
+    validate_image_envelope(config)
+    config["frontend"]["image"]["area_budget"]["max_soft_tokens"] = 4095
+    with pytest.raises(ValueError, match="max_image_envelope \\(4097 tokens\\) exceeds prefill_chunk_size \\(4096\\)"):
+        validate_image_envelope(config)
+
+
 def test_validate_image_envelope_skips_disabled_vision_and_unchecked_layouts():
     disabled = _config(
         prefill_chunk_size=1024,
@@ -132,6 +166,15 @@ def test_validate_image_envelope_skips_disabled_vision_and_unchecked_layouts():
     )
     assert max_image_envelope(disabled["frontend"], disabled["model_contract"]) is None
     validate_image_envelope(disabled)
+
+    zero_images = _config(
+        prefill_chunk_size=1024,
+        image={"max_side_patch_merge": dict(_MAX_SIDE_PAYLOAD)},
+        layout=p.ROW_BROKEN_IMAGE_LAYOUT,
+        vision={**_MAX_SIDE_VISION, "max_images": 0},
+    )
+    assert max_image_envelope(zero_images["frontend"], zero_images["model_contract"]) is None
+    validate_image_envelope(zero_images)
 
     qwen = _config(
         prefill_chunk_size=1024,

@@ -419,9 +419,11 @@ def validate_image_envelope(server_config: Mapping[str, Any]) -> None:
         return
     envelope = max_image_envelope(frontend_settings, model_contract)
     if envelope is not None and envelope > prefill_chunk_size:
+        # --prefill-chunk-size accepts only multiples of 64 (ignition/parameters.py).
+        minimum_chunk = (envelope + 63) // 64 * 64
         raise ValueError(
             f"max_image_envelope ({envelope} tokens) exceeds prefill_chunk_size ({prefill_chunk_size}); "
-            f"raise --prefill-chunk-size to at least {envelope} or export with --language-model-only"
+            f"raise --prefill-chunk-size to at least {minimum_chunk} or export with --language-model-only"
         )
 
 
