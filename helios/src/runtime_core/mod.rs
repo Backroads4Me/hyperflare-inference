@@ -11081,9 +11081,10 @@ pub(super) struct ReservedMappedHostVmas {
     mapped_spans: Vec<(u64, usize, u32)>,
 }
 
-/// Align fixed `Memory::MappedHost` allocation spans outward to the serving kernel page size and
-/// merge overlapping or adjacent spans with compatible host-registration flags. Overlapping spans
-/// whose flags are not subsets of one another are rejected.
+/// Align fixed `Memory::MappedHost` allocation spans outward to the serving kernel page size.
+/// Overlapping spans merge under the union of their `cuMemHostRegister_v2` flags, and adjacent
+/// spans merge when their flags are identical. Callers pass nonempty spans whose flags are
+/// `DEVICEMAP`, optionally with `PORTABLE`, so a union only widens context visibility.
 #[cfg(any(unix, test))]
 fn align_and_merge_mapped_host_spans(
     spans: Vec<(u64, usize, u32)>,
@@ -11094,64 +11095,36 @@ fn align_and_merge_mapped_host_spans(
             "invalid host page size {page_size:#x} for mapped host VMA alignment"
         )));
     }
-    let page = page_size as u64;
-    let mut aligned = Vec::with_capacity(spans.len());
-    for (addr, nbytes, flags) in spans {
-        if nbytes == 0 {
-            continue;
-        }
-        let overflow = || format!("mapped host span at {addr:#x} exceeds the address space");
-        let end = addr
-            .checked_add(nbytes as u64)
-            .ok_or_else(|| invalid(overflow()))?;
-        let start = addr & !(page - 1);
-        let end = end
-            .checked_add(page - 1)
-            .ok_or_else(|| invalid(overflow()))?
-            & !(page - 1);
-        let len = usize::try_from(end - start)
-            .map_err(|_| invalid(overflow()))?;
-        aligned.push((start, len, flags));
-    }
-    aligned.sort_unstable_by_key(|&(addr, len, flags)| (addr, len, flags));
-    let mut merged: Vec<(u64, usize, u32)> = Vec::with_capacity(aligned.len());
-    for (addr, len, flags) in aligned {
-        let end = addr
-            .checked_add(len as u64)
-            .ok_or_else(|| invalid("aligned mapped host span exceeds the address space"))?;
-        if let Some(last) = merged.last_mut() {
-            let last_end = last
-                .0
-                .checked_add(last.1 as u64)
-                .ok_or_else(|| invalid("aligned mapped host span exceeds the address space"))?;
-            if addr < last_end {
-                if last.2 != flags {
-                    if last.2 & !flags == 0 || flags & !last.2 == 0 {
-                        last.2 |= flags;
-                    } else {
-                        // Defensive against future cuMemHostRegister_v2 flag bits that do not nest.
-                        return Err(invalid(format!(
-                            "mapped host spans {:#x}..{:#x} (flags {}) and {:#x}..{:#x} \
-                             (flags {}) share pages after {page_size:#x}-byte alignment and \
-                             require incompatible cuMemHostRegister_v2 flags",
-                            last.0, last_end, last.2, addr, end, flags
-                        )));
-                    }
-                }
-                let merged_end = last_end.max(end);
-                last.1 = usize::try_from(merged_end - last.0)
-                    .map_err(|_| invalid("coalesced mapped host span exceeds the address space"))?;
-                continue;
+    let mask = page_size as u64 - 1;
+    let mut aligned = spans
+        .into_iter()
+        .map(|(addr, nbytes, flags)| {
+            let end = addr
+                .checked_add(nbytes as u64)
+                .and_then(|end| end.checked_add(mask))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "mapped host span at {addr:#x} exceeds the address space"
+                    ))
+                })?;
+            Ok((addr & !mask, end & !mask, flags))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    aligned.sort_unstable();
+    let mut merged: Vec<(u64, u64, u32)> = Vec::with_capacity(aligned.len());
+    for (start, end, flags) in aligned {
+        match merged.last_mut() {
+            Some(last) if start < last.1 || (start == last.1 && flags == last.2) => {
+                last.1 = last.1.max(end);
+                last.2 |= flags;
             }
-            if addr == last_end && last.2 == flags {
-                last.1 = usize::try_from(end - last.0)
-                    .map_err(|_| invalid("coalesced mapped host span exceeds the address space"))?;
-                continue;
-            }
+            _ => merged.push((start, end, flags)),
         }
-        merged.push((addr, len, flags));
     }
-    Ok(merged)
+    Ok(merged
+        .into_iter()
+        .map(|(start, end, flags)| (start, (end - start) as usize, flags))
+        .collect())
 }
 
 #[cfg(unix)]
@@ -11162,9 +11135,9 @@ fn mapped_host_vma_error(
     error: std::io::Error,
 ) -> Error {
     let message = match error.raw_os_error() {
-        Some(libc::EEXIST) => format!(
-            "host address collision at {span_addr:#x} ({span_bytes:#x} bytes): {error}"
-        ),
+        Some(libc::EEXIST) => {
+            format!("host address collision at {span_addr:#x} ({span_bytes:#x} bytes): {error}")
+        }
         Some(libc::EINVAL) => format!(
             "invalid mapped host VMA at {span_addr:#x} ({span_bytes:#x} bytes, page size \
              {page_size:#x}): {error}; fixed mapped host spans must be page-aligned"
@@ -11236,10 +11209,7 @@ unsafe fn reserve_mapped_host_vmas(
             if mapped == libc::MAP_FAILED {
                 let error = std::io::Error::last_os_error();
                 return Err(mapped_host_vma_error(
-                    span_addr,
-                    span_bytes,
-                    page_size,
-                    error,
+                    span_addr, span_bytes, page_size, error,
                 ));
             }
             if mapped != span_addr as Handle {
@@ -12645,7 +12615,7 @@ mod mapped_host_vma_tests {
     }
 
     #[test]
-    fn mapped_host_vma_spans_merge_compatible_flags_and_reject_overlapping_incompatible_flags() {
+    fn mapped_host_vma_spans_merge_overlapping_flags_and_keep_adjacent_differing_flags_separate() {
         use super::align_and_merge_mapped_host_spans;
 
         let base = 12u64 << 40;
@@ -12672,22 +12642,6 @@ mod mapped_host_vma_tests {
         )
         .unwrap();
         assert_eq!(merged, vec![(base, 0x10000, 3)]);
-
-        let error = align_and_merge_mapped_host_spans(
-            vec![(base + 0x2000, 0x1000, 2), (base + 0x8000, 0x1000, 4)],
-            65536,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("incompatible cuMemHostRegister_v2 flags"),
-            "{error}"
-        );
-        assert!(
-            error.contains("flags 2") && error.contains("flags 4"),
-            "{error}"
-        );
-        assert!(error.contains("0x10000-byte alignment"), "{error}");
     }
 
     #[test]
@@ -12700,12 +12654,9 @@ mod mapped_host_vma_tests {
                 .to_string();
             assert!(error.contains("invalid host page size"), "{error}");
         }
-        let error = align_and_merge_mapped_host_spans(
-            vec![(u64::MAX - 0x1fff, 0x1000, 2)],
-            65536,
-        )
-        .unwrap_err()
-        .to_string();
+        let error = align_and_merge_mapped_host_spans(vec![(u64::MAX - 0x1fff, 0x1000, 2)], 65536)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("exceeds the address space"), "{error}");
     }
 
@@ -12744,17 +12695,16 @@ mod mapped_host_vma_tests {
             invalid_request.contains("must be page-aligned"),
             "{invalid_request}"
         );
-        assert!(
-            !invalid_request.contains("collision"),
-            "{invalid_request}"
-        );
+        assert!(!invalid_request.contains("collision"), "{invalid_request}");
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn reserve_mapped_host_vmas_reports_occupied_span_as_host_address_collision() {
         use super::{
-            Core, HashMap, Memory, format::{Allocation, Context}, reserve_mapped_host_vmas,
+            Core, HashMap, Memory,
+            format::{Allocation, Context},
+            reserve_mapped_host_vmas,
         };
 
         let page_size = crate::os::page_size();

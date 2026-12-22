@@ -769,9 +769,9 @@ host memory via `O_DIRECT` without CUDA staging; unaligned edges,
 alignment-mismatched spans, and strided initializers read through per-worker
 4 KiB-aligned host bounce buffers. On Unix hosts using `mmap` plus
 `cuMemHostRegister_v2` (non-VMM host mapping), fixed `MappedHost` allocations
-align outward to the serving kernel page size and overlapping or adjacent spans
-with compatible registration flags coalesce before `MAP_FIXED_NOREPLACE`;
-overlapping spans with incompatible flags fail before mapping. Cores with both
+align outward to the serving kernel page size before `MAP_FIXED_NOREPLACE`;
+overlapping spans coalesce under the union of their registration flags, and
+adjacent spans coalesce when their flags are identical. Cores with both
 device and mapped-host payloads overlap VMA mapping with device weight uploads;
 Linux `MADV_HUGEPAGE` advice and ordered 2 MiB-strided
 pre-faulting run only when Linux transparent huge page policy is non-blocking
