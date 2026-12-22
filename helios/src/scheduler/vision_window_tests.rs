@@ -622,7 +622,11 @@ fn final_conditioned_feature_consumption_releases_image_slot_before_prompt_end()
         let executed = step(&mut scheduler, handle);
         let request = scheduler.request(handle).unwrap();
         if (request.consumed_tokens as usize) < 4096 {
-            assert_eq!(request.image_slot, Some(slot));
+            assert_eq!(
+                request.image_slot,
+                Some(slot),
+                "image slot must be retained until the conditioned span is consumed"
+            );
             assert_eq!(scheduler.free_image_slot_count(), 0);
         } else {
             assert_eq!(request.image_slot, None);
@@ -677,7 +681,11 @@ fn image_slot_release_waits_for_the_last_committed_fence() {
             let request = scheduler.request(handle).unwrap();
             assert_eq!(request.consumed_tokens, 4096);
             assert_eq!(request.image_slot, None);
-            assert_eq!(scheduler.free_image_slot_count(), 0);
+            assert_eq!(
+                scheduler.free_image_slot_count(),
+                0,
+                "image slot must stay unavailable until its last-use fence completes"
+            );
             assert!(!scheduler.has_available_image_slot());
 
             let trailing_ns = trailing.estimated_duration_ns();
@@ -817,7 +825,10 @@ fn pending_image_release_keeps_resources_in_flight_until_fence() {
     assert!(!scheduler.resources_in_flight());
     let slot = scheduler.free_image_slots.pop_first().unwrap();
     scheduler.pending_image_releases.push((slot, Fence(2)));
-    assert!(scheduler.resources_in_flight());
+    assert!(
+        scheduler.resources_in_flight(),
+        "a pending image release must count as an in-flight resource"
+    );
 
     scheduler.advance_retirement(Fence(1)).unwrap();
     assert!(scheduler.resources_in_flight());
@@ -832,7 +843,9 @@ fn pending_image_release_keeps_resources_in_flight_until_fence() {
 #[test]
 fn multi_window_conditioned_prompt_retains_image_slot_until_final_window_features() {
     let mut scheduler = scheduler(64, 1);
-    let images = inputs(5);
+    // Four images fill the first window; the final window holds two, so its
+    // conditioned end is the second image's span end, not the first's.
+    let images = inputs(6);
     let handle = admit(&mut scheduler, &images);
     let slot = scheduler.request(handle).unwrap().image_slot.unwrap();
     let final_conditioned_end = images.last().unwrap().token_span.end;
@@ -855,7 +868,11 @@ fn multi_window_conditioned_prompt_retains_image_slot_until_final_window_feature
         step(&mut scheduler, handle);
         let request = scheduler.request(handle).unwrap();
         if (request.consumed_tokens as usize) < final_conditioned_end {
-            assert_eq!(request.image_slot, Some(slot));
+            assert_eq!(
+                request.image_slot,
+                Some(slot),
+                "image slot must be retained until every conditioned window is consumed"
+            );
             assert_eq!(scheduler.free_image_slot_count(), 0);
         } else {
             assert_eq!(request.image_slot, None);

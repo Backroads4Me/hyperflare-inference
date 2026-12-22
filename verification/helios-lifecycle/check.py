@@ -1607,6 +1607,61 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::vision_window_tests::image_slot_release_waits_for_the_last_committed_fence",
+                [
+                    ("image slot release ignores completed fence",
+                     "            if through <= fence {\n"
+                     "                self.free_image_slots.insert(slot);",
+                     "            if true {\n"
+                     "                self.free_image_slots.insert(slot);",
+                     "image slot must stay unavailable until its last-use fence completes"),
+                    ("image slot release drops last-use fence",
+                     "        self.image_slot.take().map(|slot| (slot, self.last_use))",
+                     "        self.image_slot.take().map(|slot| (slot, Fence(0)))",
+                     "image slot must stay unavailable until its last-use fence completes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::vision_window_tests::pending_image_release_keeps_resources_in_flight_until_fence",
+                [
+                    ("pending image release omitted from in-flight resources",
+                     "            || !self.pending_image_releases.is_empty()\n",
+                     "",
+                     "a pending image release must count as an in-flight resource"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::vision_window_tests::final_conditioned_feature_consumption_releases_image_slot_before_prompt_end",
+                [
+                    ("image slot release ignores conditioned end",
+                     "                .is_some_and(|window| self.consumed_tokens >= window.conditioned_end as u64)",
+                     "                .is_some()",
+                     "image slot must be retained until the conditioned span is consumed"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::vision_window_tests::multi_window_conditioned_prompt_retains_image_slot_until_final_window_features",
+                [
+                    ("image slot released before final conditioned window",
+                     "            && self.conditioned_windows.len() == 1\n"
+                     "            && self.vision_patches.is_empty()",
+                     "            && self.vision_patches.is_empty()",
+                     "image slot must be retained until every conditioned window is consumed"),
+                    ("conditioned end covers only the first image of a window",
+                     "            window.2 = window.2.max(input.token_span.end);\n",
+                     "",
+                     "image slot must be retained until every conditioned window is consumed"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/scheduler/policy.rs",
                 "scheduler::policy_tests::audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion",
                 [
