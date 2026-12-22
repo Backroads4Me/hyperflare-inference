@@ -17,6 +17,7 @@ RUN apt-get update \
 WORKDIR /src
 COPY flare/ flare/
 COPY flare-cli/ flare-cli/
+COPY flare-code/ flare-code/
 COPY helios/ helios/
 COPY eos/ eos/
 COPY selene/ selene/

@@ -14,6 +14,13 @@ flare-cli/**
 !flare-cli/Cargo.lock
 !flare-cli/src/
 !flare-cli/src/**
+!flare-code/
+flare-code/**
+!flare-code/Cargo.toml
+!flare-code/Cargo.lock
+!flare-code/build.rs
+!flare-code/src/
+!flare-code/src/**
 !helios/
 helios/**
 !helios/Cargo.toml
