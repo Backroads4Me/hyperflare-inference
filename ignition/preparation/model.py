@@ -14,6 +14,7 @@ from types import MappingProxyType
 import torch
 
 from .execution import PreparedExecution
+from .frontend import validate_image_envelope
 
 
 def _materialize_server_assets(assets: Mapping, directory: Path) -> dict:
@@ -72,10 +73,12 @@ class PreparedModel(PreparedExecution):
                  forwards=None, embedding_catalog=None, rebuild_weights=None,
                  benchmark_state=None, benchmark_pool=None, benchmark_requests=None, benchmark_rounds=None,
                  benchmark_prefills=None, benchmark_observers=None, **kwargs):
+        server_config = dict(server_config)
+        validate_image_envelope(server_config)
         super().__init__(**kwargs)
         if forwards is not None and set(forwards) != set(self.serving_graphs):
             raise ValueError("retained forwards must cover exactly the captured graphs")
-        self.server_config = dict(server_config)
+        self.server_config = server_config
         prefill_chunk = self.server_config.get("prefill_chunk_size")
         for name, signature in self.signatures.items():
             if signature.kind in ("prefill", "terminal_prefill") and signature.batch_capacity >= 2:

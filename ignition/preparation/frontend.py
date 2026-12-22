@@ -337,6 +337,94 @@ def image_settings(config, model, spec: ImageProcessorSpec):
     return {spec.profile: _validate_image_payload(spec.profile, raw_payload)}
 
 
+def max_image_envelope(frontend_settings: Mapping[str, Any], model_contract: Mapping[str, Any]) -> int | None:
+    """Return the maximum image token envelope that Helios checks against prefill capacity.
+
+    This mirrors the envelope check in ``validate_loaded_image_processor`` in
+    ``helios/src/server/config.rs`` for the profiles Ignition exports with bounded
+    envelopes: bracketed profiles add two envelope tokens to the maximum feature
+    budget, and row-broken max-side patch-merge profiles add one delimiter per
+    possible row. ``None`` means the exported layout or image profile has no
+    envelope bound, or vision is disabled.
+    """
+    from . import runtime_core_pb2 as p
+
+    if not isinstance(frontend_settings, Mapping) or not isinstance(model_contract, Mapping):
+        return None
+    image = frontend_settings.get("image")
+    if not isinstance(image, Mapping) or len(image) != 1:
+        return None
+    profile, payload = next(iter(image.items()))
+    if profile not in ("area_budget", "max_side_patch_merge") or not isinstance(payload, Mapping):
+        return None
+    frontend = model_contract.get("frontend")
+    if not isinstance(frontend, Mapping):
+        return None
+    layout = frontend.get("image_layout")
+    if layout not in (p.BRACKETED_IMAGE_LAYOUT, p.ROW_BROKEN_IMAGE_LAYOUT):
+        return None
+    image_tokens = frontend.get("image_tokens")
+    if not isinstance(image_tokens, Mapping) or not isinstance(image_tokens.get("span"), Mapping):
+        return None
+    vision = model_contract.get("vision")
+    if not isinstance(vision, Mapping):
+        return None
+    max_images = vision.get("max_images", 0)
+    if type(max_images) is not int or max_images <= 0:
+        return None
+
+    if profile == "area_budget":
+        if layout != p.BRACKETED_IMAGE_LAYOUT:
+            return None
+        max_soft_tokens = _validate_positive_int(payload.get("max_soft_tokens"), "max_soft_tokens")
+        return max_soft_tokens + 2
+
+    patch_size = _validate_positive_int(payload.get("patch_size"), "patch_size")
+    merge = _validate_positive_int(payload.get("spatial_merge_size"), "spatial_merge_size")
+    max_image_size = _validate_positive_int(payload.get("max_image_size"), "max_image_size")
+    features_per_request = vision.get("features_per_request")
+    patches_per_feature = vision.get("patches_per_feature")
+    capacities = vision.get("patch_capacities")
+    if (
+        type(features_per_request) is not int
+        or features_per_request < 0
+        or type(patches_per_feature) is not int
+        or patches_per_feature <= 0
+        or not isinstance(capacities, (list, tuple))
+        or not capacities
+        or any(type(capacity) is not int or capacity < 0 for capacity in capacities)
+    ):
+        return None
+    live_patches = features_per_request * patches_per_feature
+    max_patches_per_image = min(capacities[-1], live_patches)
+    unit = patch_size * merge
+    max_side = max(max_image_size // unit, 1)
+    max_feature_tokens = min(max_side * max_side, max_patches_per_image // (merge * merge))
+    if layout == p.BRACKETED_IMAGE_LAYOUT:
+        return max_feature_tokens + 2
+    max_rows = min(max_side, max_feature_tokens)
+    return max_feature_tokens + max_rows
+
+
+def validate_image_envelope(server_config: Mapping[str, Any]) -> None:
+    """Reject an export whose maximum image envelope exceeds a bounded prefill chunk."""
+    if not isinstance(server_config, Mapping):
+        raise TypeError("server configuration must be a mapping")
+    prefill_chunk_size = server_config.get("prefill_chunk_size", 4096)
+    if type(prefill_chunk_size) is not int or prefill_chunk_size <= 0:
+        return
+    frontend_settings = server_config.get("frontend")
+    model_contract = server_config.get("model_contract")
+    if not isinstance(frontend_settings, Mapping) or not isinstance(model_contract, Mapping):
+        return
+    envelope = max_image_envelope(frontend_settings, model_contract)
+    if envelope is not None and envelope > prefill_chunk_size:
+        raise ValueError(
+            f"max_image_envelope ({envelope} tokens) exceeds prefill_chunk_size ({prefill_chunk_size}); "
+            f"raise --prefill-chunk-size to at least {envelope} or export with --language-model-only"
+        )
+
+
 def _native_image_placeholder(snapshot, model, encoder):
     from tokenizers import Tokenizer
 
