@@ -282,6 +282,7 @@ impl Fixture {
                 timings: Default::default(),
                 record: Default::default(),
                 host_lookup: true,
+                image_slot_required: None,
                 readmitted: false,
                 prompt_score_end: 0,
                 prompt_scored: 0,
@@ -4131,14 +4132,15 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
     let (mut incoming, _generation) = fixture.incoming(vec![0; 70], 4);
     incoming.prompt_score_end = 70;
     let stats = worker.scheduler.stats();
-    incoming.blocked = Some(AdmissionBlock::Capacity((
-        worker.scheduler.completed(),
-        stats.free_pages,
-        worker.scheduler.free_writable_page_count(),
-        stats.free_snapshots,
-        stats.free_slots,
-        worker.scheduler.free_audio_slot_count(),
-    )));
+    incoming.blocked = Some(AdmissionBlock::Capacity(CapacityResources {
+        completed: worker.scheduler.completed(),
+        free_pages: stats.free_pages,
+        free_writable_pages: worker.scheduler.free_writable_page_count(),
+        free_snapshots: stats.free_snapshots,
+        free_slots: stats.free_slots,
+        free_audio_slots: worker.scheduler.free_audio_slot_count(),
+        free_image_slots: worker.scheduler.free_image_slot_count(),
+    }));
     worker.enqueue(vec![incoming]);
     assert!(fake_store(&mut worker).begun.is_empty());
     worker.pending[0].prompt_scored = 70;
@@ -4350,14 +4352,15 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 3);
     let stats = worker.scheduler.stats();
-    let resources = (
-        worker.scheduler.completed(),
-        stats.free_pages,
-        worker.scheduler.free_writable_page_count(),
-        stats.free_snapshots,
-        stats.free_slots,
-        worker.scheduler.free_audio_slot_count(),
-    );
+    let resources = CapacityResources {
+        completed: worker.scheduler.completed(),
+        free_pages: stats.free_pages,
+        free_writable_pages: worker.scheduler.free_writable_page_count(),
+        free_snapshots: stats.free_snapshots,
+        free_slots: stats.free_slots,
+        free_audio_slots: worker.scheduler.free_audio_slot_count(),
+        free_image_slots: worker.scheduler.free_image_slot_count(),
+    };
     for incoming in &worker.pending {
         assert_eq!(incoming.blocked, Some(AdmissionBlock::Capacity(resources)));
         incoming
@@ -22727,4 +22730,278 @@ fn gpu_only_policy_skips_host_offload_and_evict_prefix_branch_reaps_cancelled_re
     assert_eq!(report.evicted_pages, 1);
     assert_eq!(report.remaining_checkpoints, 1);
     assert_eq!(worker.scheduler.stats().cached_checkpoints, 1);
+}
+
+#[test]
+fn capacity_block_wakes_when_only_image_slot_availability_changes() {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (mut incoming, _generation) = image_request(&fixture, vec![0; 70]);
+    assert_eq!(worker.scheduler.free_image_slot_count(), 1);
+    let saved_resources = CapacityResources {
+        completed: worker.scheduler.completed(),
+        free_pages: worker.scheduler.free_page_count(),
+        free_writable_pages: worker.scheduler.free_writable_page_count(),
+        free_snapshots: worker.scheduler.free_snapshot_count(),
+        free_slots: worker.scheduler.free_slot_count(),
+        free_audio_slots: worker.scheduler.free_audio_slot_count(),
+        free_image_slots: worker.scheduler.free_image_slot_count() - 1,
+    };
+    incoming.blocked = Some(AdmissionBlock::Capacity(saved_resources));
+    worker.enqueue(vec![incoming]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert!(worker.pending.is_empty());
+}
+
+#[test]
+fn image_slot_pressure_does_not_repeat_host_store_lookups() {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (first, first_generation) = image_request(&fixture, vec![0; 30]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert!(!worker.scheduler.has_available_image_slot());
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, waiting_generation) = image_request(&fixture, vec![0; 30]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    let lookups_after_first = fake_store(&mut worker).lookup_calls;
+    assert!(lookups_after_first > 0);
+    let host_lookups_after_first = worker.scheduler.stats().host_lookups;
+    let cache_lookups_after_first = worker.scheduler.stats().cache_lookups;
+    assert!(host_lookups_after_first > 0);
+    assert!(cache_lookups_after_first > 0);
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    assert!(!worker.scheduler.has_available_image_slot());
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_after_first);
+    assert_eq!(
+        worker.scheduler.stats().host_lookups,
+        host_lookups_after_first
+    );
+    assert_eq!(
+        worker.scheduler.stats().cache_lookups,
+        cache_lookups_after_first
+    );
+
+    first_generation.cancelled.store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(
+        fake_store(&mut worker).lookup_calls,
+        lookups_after_first + 1
+    );
+    assert_eq!(
+        worker.scheduler.stats().host_lookups,
+        host_lookups_after_first + 1
+    );
+    assert_eq!(
+        worker.scheduler.stats().cache_lookups,
+        cache_lookups_after_first + 1
+    );
+    assert!(!worker.scheduler.has_available_image_slot());
+    drop(waiting_generation);
+}
+
+fn image_slot_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 64,
+        max_images: 1,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+        patch_features: 0,
+    };
+    fixture.config.contract.frontend =
+        serde_json::from_str::<crate::model::contract::PreparedContract>(include_str!(
+            "../../../tests/support/contracts/qwen38.json"
+        ))
+        .unwrap()
+        .frontend;
+    fixture
+}
+
+fn image_request(fixture: &Fixture, tokens: Vec<u32>) -> (Incoming, Generation) {
+    let (mut incoming, generation) = fixture.incoming(tokens, 2);
+    incoming.prompt.conditioned_inputs = vec![described_image(10..26, 0..16)];
+    (incoming, generation)
+}
+
+fn full_prompt_hit(fixture: &Fixture, tokens: &[u32]) -> flare_selene::HostHit {
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(tokens, &[]).unwrap();
+    host_hit(&history, tokens.len() as u64)
+}
+
+#[test]
+fn queued_vision_request_readmits_when_checkpoint_publications_change() {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+    assert!(!worker.scheduler.has_available_image_slot());
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    let publications = worker.scheduler.snapshot_publications();
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    assert!(!worker.scheduler.has_available_image_slot());
+    let lookups_before = fake_store(&mut worker).lookup_calls;
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+
+    unpinned_checkpoint(&mut worker, 0, 70);
+    assert_eq!(worker.scheduler.snapshot_publications(), publications + 1);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_image_slot());
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Restore);
+    assert_eq!(waiting_live.consumed_tokens, 70);
+    assert_eq!(waiting_live.reused_prompt_tokens(), 70);
+}
+
+#[test]
+fn queued_vision_request_readmits_when_its_pool_lookup_resolves() {
+    use flare_selene::pool::{Answer, LookupState};
+    use std::time::{Duration, Instant};
+
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pending_tickets = true;
+    worker.attach_store(Some(Box::new(store)));
+    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    worker.pending[0].pool_lookup_started = Some(Instant::now() - Duration::from_secs(1));
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    let publications = worker.scheduler.snapshot_publications();
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+    assert!(matches!(
+        worker.pending[0].pool_lookup.as_ref().unwrap().state(),
+        LookupState::Pending
+    ));
+
+    fake_store(&mut worker).pool_hit = Some(full_prompt_hit(&fixture, &[0; 70]));
+    worker.pending[0]
+        .pool_lookup
+        .as_ref()
+        .unwrap()
+        .set_state(LookupState::Ready(Arc::new(Answer { candidates: vec![] })));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_image_slot());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Inbound);
+    assert_eq!(waiting_live.consumed_tokens, 70);
+    assert_eq!(waiting_live.reused_prompt_tokens(), 70);
+}
+
+#[test]
+fn queued_vision_request_readmits_after_a_successful_store_completion() {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let stored_checkpoint = unpinned_checkpoint(&mut worker, 9, 70);
+    worker.scheduler.pin_checkpoint(stored_checkpoint).unwrap();
+    let publications = worker.scheduler.snapshot_publications();
+
+    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+
+    fake_store(&mut worker).hit = Some(full_prompt_hit(&fixture, &[0; 70]));
+    complete_store(&mut worker, stored_checkpoint, true);
+    worker.service_store().unwrap();
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].blocked.is_none());
+    assert!(worker.pending[0].image_slot_required.is_none());
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_image_slot());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Inbound);
+    assert_eq!(waiting_live.consumed_tokens, 70);
 }

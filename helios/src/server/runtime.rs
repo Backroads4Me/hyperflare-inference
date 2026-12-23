@@ -672,6 +672,9 @@ struct Incoming {
     record: super::metrics::RequestRecord,
     /// Consult the host prefix store at admission; cleared after a failed restore.
     host_lookup: bool,
+    /// Snapshot-publication generation when the last admission attempt marked
+    /// conditioned images that need an image slot.
+    image_slot_required: Option<u64>,
     /// Admitted once already, so the admission counter is not advanced again.
     readmitted: bool,
     prompt_score_end: usize,
@@ -704,7 +707,7 @@ struct Incoming {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionBlock {
     /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
-    Capacity((crate::cache::Fence, usize, usize, usize, usize, usize)),
+    Capacity(CapacityResources),
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
@@ -715,8 +718,19 @@ enum AdmissionBlock {
     KvMigration,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapacityResources {
+    completed: crate::cache::Fence,
+    free_pages: usize,
+    free_writable_pages: usize,
+    free_snapshots: usize,
+    free_slots: usize,
+    free_audio_slots: usize,
+    free_image_slots: usize,
+}
+
 impl AdmissionBlock {
-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize, usize)) -> bool {
+    fn is_blocked(self, resources: CapacityResources) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
             Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration => true,
@@ -948,6 +962,7 @@ impl Incoming {
             })
         {
             self.pool_lookup_started = None;
+            self.image_slot_required = None;
             if !self.is_group_follower() {
                 self.blocked = None;
             }
@@ -2723,6 +2738,7 @@ impl ModelRuntime {
                 timings: Default::default(),
                 record: Default::default(),
                 host_lookup,
+                image_slot_required: None,
                 readmitted: false,
                 blocked: None,
                 pool_lookup: None,
@@ -4818,14 +4834,15 @@ impl<'a> Worker<'a> {
                 incoming.poll_restore_wait(now);
             }
             // Full scheduler stats would scan every cached checkpoint on each pass.
-            let resources = (
-                self.scheduler.completed(),
-                self.scheduler.free_page_count(),
-                self.scheduler.free_writable_page_count(),
-                self.scheduler.free_snapshot_count(),
-                self.scheduler.free_slot_count(),
-                self.scheduler.free_audio_slot_count(),
-            );
+            let resources = CapacityResources {
+                completed: self.scheduler.completed(),
+                free_pages: self.scheduler.free_page_count(),
+                free_writable_pages: self.scheduler.free_writable_page_count(),
+                free_snapshots: self.scheduler.free_snapshot_count(),
+                free_slots: self.scheduler.free_slot_count(),
+                free_audio_slots: self.scheduler.free_audio_slot_count(),
+                free_image_slots: self.scheduler.free_image_slot_count(),
+            };
             let now = std::time::Instant::now();
             let eligible = |incoming: &Incoming| {
                 !incoming
@@ -4863,6 +4880,16 @@ impl<'a> Worker<'a> {
             }
             if incoming.prompt.data.audio_reference.is_some()
                 && !self.scheduler.has_available_audio_slot()
+            {
+                incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                continue;
+            }
+            if incoming.image_slot_required == Some(self.scheduler.snapshot_publications())
+                && !self.scheduler.has_available_image_slot()
             {
                 incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                 match parked {
@@ -5054,6 +5081,11 @@ impl<'a> Worker<'a> {
                 .cloned()
                 .collect();
             let inputs = conditioned_inputs_from_images(&selected_images);
+            incoming.image_slot_required = if inputs.is_empty() {
+                None
+            } else {
+                Some(self.scheduler.snapshot_publications())
+            };
             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
                 self.scheduler.cancel(handle)?;
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
@@ -6461,6 +6493,7 @@ impl<'a> Worker<'a> {
         incoming.prompt.tokens = tokens;
         incoming.prompt.max_new_tokens = remaining;
         incoming.one_shot_mask = one_shot_mask;
+        incoming.image_slot_required = None;
         incoming.readmitted = true;
         // A request parked before committing any token has not started output
         // yet, so its wait through the park and readmission is queue time.
@@ -6835,6 +6868,7 @@ impl<'a> Worker<'a> {
         let mut requeued = Vec::new();
         let mut released = false;
         let mut fetched = false;
+        let mut prefix_availability_changed = false;
         for event in events {
             match event {
                 StoreEvent::Stored {
@@ -6842,6 +6876,7 @@ impl<'a> Worker<'a> {
                 } => {
                     match &result {
                         Ok(bytes) => {
+                            prefix_availability_changed = true;
                             self.scheduler.mark_checkpoint_host_resident(
                                 checkpoint,
                                 Some(estimate_restore_ns(*bytes)),
@@ -6873,13 +6908,17 @@ impl<'a> Worker<'a> {
                     }
                 }
                 StoreEvent::Fetched { key, result } => {
-                    self.row_restore_latency.finish(&key, result.is_ok());
-                    requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
-                    if let Ok(bytes) = result
-                        && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
-                    {
-                        self.scheduler
-                            .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
+                    let ok = result.is_ok();
+                    self.row_restore_latency.finish(&key, ok);
+                    requeued.extend(self.scheduler.finish_inbound(key, ok)?);
+                    if let Ok(bytes) = result {
+                        prefix_availability_changed = true;
+                        if let Some(id) = self.scheduler.cache().ready_by_prefix(&key) {
+                            self.scheduler.mark_checkpoint_host_resident(
+                                id,
+                                Some(estimate_restore_ns(bytes)),
+                            );
+                        }
                     }
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
@@ -6931,6 +6970,15 @@ impl<'a> Worker<'a> {
         }
         for key in self.scheduler.take_reused() {
             store.reused(key);
+        }
+        if prefix_availability_changed || fetched {
+            for incoming in self
+                .pending
+                .iter_mut()
+                .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
+            {
+                incoming.image_slot_required = None;
+            }
         }
         if released || fetched {
             for incoming in self
@@ -7432,6 +7480,7 @@ impl<'a> Worker<'a> {
         }
         let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
+        incoming.image_slot_required = None;
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
         }
@@ -7533,14 +7582,15 @@ fn next_admission(
     parked: &VecDeque<(Incoming, Parked<'_>)>,
     pending: &VecDeque<Incoming>,
 ) -> Option<crate::scheduler::NextAdmission> {
-    let resources = (
-        scheduler.completed(),
-        scheduler.free_page_count(),
-        scheduler.free_writable_page_count(),
-        scheduler.free_snapshot_count(),
-        scheduler.free_slot_count(),
-        scheduler.free_audio_slot_count(),
-    );
+    let resources = CapacityResources {
+        completed: scheduler.completed(),
+        free_pages: scheduler.free_page_count(),
+        free_writable_pages: scheduler.free_writable_page_count(),
+        free_snapshots: scheduler.free_snapshot_count(),
+        free_slots: scheduler.free_slot_count(),
+        free_audio_slots: scheduler.free_audio_slot_count(),
+        free_image_slots: scheduler.free_image_slot_count(),
+    };
     parked
         .iter()
         .map(|(incoming, _)| incoming)
@@ -8448,6 +8498,7 @@ mod tests {
             timings: Default::default(),
             record: Default::default(),
             host_lookup: true,
+            image_slot_required: None,
             readmitted: false,
             prompt_score_end: 0,
             prompt_scored: 0,

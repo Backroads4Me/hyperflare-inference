@@ -318,6 +318,7 @@ struct ConditionedWindow {
     #[cfg(any(feature = "server", test))]
     token_start: usize,
     prefill_end: usize,
+    conditioned_end: usize,
     #[cfg(any(feature = "server", test))]
     features: Vec<std::ops::Range<usize>>,
     patches: VecDeque<usize>,
@@ -405,6 +406,23 @@ impl LiveRequest {
 
     pub fn checkpoint_accounting(&self) -> CheckpointAccounting {
         self.checkpoints.clone()
+    }
+
+    fn conditioned_features_consumed(&self) -> bool {
+        self.image_slot.is_some()
+            && self.conditioned_windows.len() == 1
+            && self.vision_patches.is_empty()
+            && self
+                .conditioned_windows
+                .front()
+                .is_some_and(|window| self.consumed_tokens >= window.conditioned_end as u64)
+    }
+
+    fn take_conditioned_image_slot(&mut self) -> Option<(usize, Fence)> {
+        if !self.conditioned_features_consumed() {
+            return None;
+        }
+        self.image_slot.take().map(|slot| (slot, self.last_use))
     }
 
     fn prefill_kind(&self) -> GraphKind {
@@ -938,6 +956,7 @@ pub struct RequestScheduler {
     prefix_topology_epoch: u64,
     cached_shared_pages: std::cell::Cell<(u64, usize)>,
     retired: Vec<RetiredRequest>,
+    pending_image_releases: Vec<(usize, Fence)>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
     submitted: Fence,
@@ -1061,6 +1080,7 @@ impl RequestScheduler {
             prefix_topology_epoch: 0,
             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
             retired: Vec::new(),
+            pending_image_releases: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
             submitted: Fence(0),
@@ -2014,6 +2034,9 @@ impl RequestScheduler {
     pub fn completed(&self) -> Fence {
         self.completed
     }
+    pub fn snapshot_publications(&self) -> u64 {
+        self.stats.snapshot_publications
+    }
     pub fn submitted(&self) -> Fence {
         self.submitted
     }
@@ -2673,6 +2696,7 @@ impl RequestScheduler {
                 .is_some_and(|diff| diff.rgb_buf_owner.is_some())
             || !self.cache.pending_retirement().is_empty()
             || !self.retired.is_empty()
+            || !self.pending_image_releases.is_empty()
             || !self.tickets.is_empty()
             || self.cache.has_pins()
     }
@@ -2690,6 +2714,10 @@ impl RequestScheduler {
     }
     pub fn has_available_image_slot(&self) -> bool {
         !self.free_image_slots.is_empty()
+    }
+
+    pub fn free_image_slot_count(&self) -> usize {
+        self.free_image_slots.len()
     }
 
     pub fn set_audio_input_slots(&mut self, slots: usize) {
@@ -3766,27 +3794,30 @@ impl RequestScheduler {
 
     /// Partitions ordered `(index, input)` pairs into contiguous `inputs` index ranges
     /// whose total feature count fits within `capacity`, paired with each window's
-    /// `prefill_end` (`next_window.token_span.start`, or `prompt_tokens` for the last).
+    /// `prefill_end` (`next_window.token_span.start`, or `prompt_tokens` for the last)
+    /// and the end of its last conditioned input token span.
     #[cfg(any(feature = "server", test))]
     fn partition_conditioned_windows<'a>(
         inputs: impl IntoIterator<Item = (usize, &'a ConditionedInput)>,
         capacity: usize,
         prompt_tokens: usize,
-    ) -> Vec<(std::ops::Range<usize>, usize)> {
+    ) -> Vec<(std::ops::Range<usize>, usize, usize)> {
         if capacity == 0 {
             return Vec::new();
         }
-        let mut windows: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+        let mut windows: Vec<(std::ops::Range<usize>, usize, usize)> = Vec::new();
         let mut features = 0usize;
         for (index, input) in inputs {
             if windows.is_empty() || features + input.feature_range.len() > capacity {
                 if let Some(previous) = windows.last_mut() {
                     previous.1 = input.token_span.start;
                 }
-                windows.push((index..index, prompt_tokens));
+                windows.push((index..index, prompt_tokens, input.token_span.end));
                 features = 0;
             }
-            windows.last_mut().unwrap().0.end = index + 1;
+            let window = windows.last_mut().unwrap();
+            window.0.end = index + 1;
+            window.2 = window.2.max(input.token_span.end);
             features += input.feature_range.len();
         }
         windows
@@ -3810,7 +3841,7 @@ impl RequestScheduler {
             prompt_tokens,
         )
         .into_iter()
-        .map(|(_, prefill_end)| prefill_end)
+        .map(|(_, prefill_end, _)| prefill_end)
         .collect();
         ends.sort_unstable();
         ends.dedup();
@@ -3860,9 +3891,10 @@ impl RequestScheduler {
             request.prompt_tokens,
         )
         .into_iter()
-        .map(|(range, prefill_end)| ConditionedWindow {
+        .map(|(range, prefill_end, conditioned_end)| ConditionedWindow {
             token_start: inputs[range.start].token_span.start,
             prefill_end,
+            conditioned_end,
             features: inputs[range.clone()]
                 .iter()
                 .map(|input| input.feature_range.clone())
@@ -5035,8 +5067,14 @@ impl RequestScheduler {
         }
         for lane in &step.lanes {
             let pending = self.pending_token_ceiling(lane.request) as u64;
-            if let Ok(request) = self.request_mut(lane.request) {
+            let released = if let Ok(request) = self.request_mut(lane.request) {
                 request.scheduled_consumed = request.consumed_tokens.saturating_add(pending);
+                request.take_conditioned_image_slot()
+            } else {
+                None
+            };
+            if let Some(released) = released {
+                self.pending_image_releases.push(released);
             }
         }
         self.advance_retirement(fence)?;
@@ -5270,6 +5308,15 @@ impl RequestScheduler {
             }
         }
         self.retired = waiting;
+        let mut waiting = Vec::new();
+        for (slot, through) in std::mem::take(&mut self.pending_image_releases) {
+            if through <= fence {
+                self.free_image_slots.insert(slot);
+            } else {
+                waiting.push((slot, through));
+            }
+        }
+        self.pending_image_releases = waiting;
         self.reclaim_retired_diffusion_slots(fence);
         Ok(())
     }

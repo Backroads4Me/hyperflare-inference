@@ -597,3 +597,283 @@ fn an_external_checkpoint_pin_keeps_window_storage_failure_retryable() {
     assert!(scheduler.cache.checkpoint(checkpoint).is_err());
     scheduler.cancel(handle).unwrap();
 }
+
+fn aligned_conditioned_inputs() -> Vec<ConditionedInput> {
+    vec![ConditionedInput {
+        token_span: 0..4096,
+        feature_range: 0..1024,
+        patches: 4096,
+    }]
+}
+
+#[test]
+fn final_conditioned_feature_consumption_releases_image_slot_before_prompt_end() {
+    let mut scheduler = scheduler(64, 1);
+    let images = aligned_conditioned_inputs();
+    let handle = admit(&mut scheduler, &images);
+    let slot = scheduler.request(handle).unwrap().image_slot.unwrap();
+    assert_eq!(scheduler.free_image_slot_count(), 0);
+    let mut released_before_prompt_end = false;
+    for _ in 0..100 {
+        let request = scheduler.request(handle).unwrap();
+        if request.phase == RequestPhase::Finishing {
+            break;
+        }
+        let executed = step(&mut scheduler, handle);
+        let request = scheduler.request(handle).unwrap();
+        if (request.consumed_tokens as usize) < 4096 {
+            assert_eq!(request.image_slot, Some(slot));
+            assert_eq!(scheduler.free_image_slot_count(), 0);
+        } else {
+            assert_eq!(request.image_slot, None);
+            assert_eq!(scheduler.free_image_slot_count(), 1);
+            if request.consumed_tokens as usize == 4096 {
+                assert_eq!(executed.kind, GraphKind::Prefill);
+                assert_eq!(request.phase, RequestPhase::Prefill);
+                assert_eq!(request.prompt_tokens, 4119);
+                released_before_prompt_end = true;
+            }
+        }
+    }
+    assert!(released_before_prompt_end);
+    assert_eq!(scheduler.free_image_slot_count(), 1);
+    scheduler.cancel(handle).unwrap();
+    assert_eq!(scheduler.free_image_slot_count(), 1);
+}
+
+#[test]
+fn image_slot_release_waits_for_the_last_committed_fence() {
+    let mut scheduler = scheduler(64, 1);
+    let images = aligned_conditioned_inputs();
+    let handle = admit(&mut scheduler, &images);
+    let slot = scheduler.request(handle).unwrap().image_slot.unwrap();
+    assert_eq!(scheduler.request(handle).unwrap().image_slot, Some(slot));
+    let mut released = false;
+    for _ in 0..100 {
+        let (first, first_fence, first_records) = commit_step(&mut scheduler, handle);
+        if first.kind == GraphKind::Prefill
+            && first.lanes[0].start_position == 0
+            && first.lanes[0].tokens == 4096
+        {
+            let (trailing, trailing_fence, trailing_records) = commit_step(&mut scheduler, handle);
+            assert_eq!(trailing.kind, GraphKind::Prefill);
+            assert_eq!(trailing.lanes[0].start_position, 4096);
+            assert_eq!(trailing.lanes[0].tokens, 23);
+            assert!(trailing_fence > first_fence);
+
+            let first_ns = first.estimated_duration_ns();
+            scheduler.advance_to(scheduler.now_ns + first_ns).unwrap();
+            let mut first_timing = ExecutionTiming::default();
+            first_timing.gpu_ns[0] = Some(first_ns);
+            first_timing.wall_ns = first_ns;
+            let generated = scheduler
+                .complete(first_fence, &first_records, first_timing)
+                .unwrap();
+            for token in generated {
+                scheduler
+                    .published_output(token.request, first_fence)
+                    .unwrap();
+            }
+            let request = scheduler.request(handle).unwrap();
+            assert_eq!(request.consumed_tokens, 4096);
+            assert_eq!(request.image_slot, None);
+            assert_eq!(scheduler.free_image_slot_count(), 0);
+            assert!(!scheduler.has_available_image_slot());
+
+            let trailing_ns = trailing.estimated_duration_ns();
+            scheduler
+                .advance_to(scheduler.now_ns + trailing_ns)
+                .unwrap();
+            let mut trailing_timing = ExecutionTiming::default();
+            trailing_timing.gpu_ns[0] = Some(trailing_ns);
+            trailing_timing.wall_ns = trailing_ns;
+            let generated = scheduler
+                .complete(trailing_fence, &trailing_records, trailing_timing)
+                .unwrap();
+            for token in generated {
+                scheduler
+                    .published_output(token.request, trailing_fence)
+                    .unwrap();
+            }
+            let request = scheduler.request(handle).unwrap();
+            assert_eq!(request.consumed_tokens, 4119);
+            assert_eq!(request.image_slot, None);
+            assert_eq!(scheduler.free_image_slot_count(), 1);
+            assert!(scheduler.has_available_image_slot());
+            released = true;
+            break;
+        }
+        let ns = first.estimated_duration_ns();
+        scheduler.advance_to(scheduler.now_ns + ns).unwrap();
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(ns);
+        timing.wall_ns = ns;
+        let generated = scheduler
+            .complete(first_fence, &first_records, timing)
+            .unwrap();
+        for token in generated {
+            scheduler
+                .published_output(token.request, first_fence)
+                .unwrap();
+        }
+    }
+    assert!(released);
+    assert_eq!(scheduler.free_image_slot_count(), 1);
+    scheduler.cancel(handle).unwrap();
+    assert_eq!(scheduler.free_image_slot_count(), 1);
+}
+
+#[test]
+fn cancelling_between_fences_keeps_image_slot_release_pending_until_trailing_fence() {
+    let mut scheduler = scheduler(64, 1);
+    let images = aligned_conditioned_inputs();
+    let handle = admit(&mut scheduler, &images);
+    let slot = scheduler.request(handle).unwrap().image_slot.unwrap();
+    let mut cancelled = false;
+    for _ in 0..100 {
+        let (first, first_fence, first_records) = commit_step(&mut scheduler, handle);
+        if first.kind == GraphKind::Prefill
+            && first.lanes[0].start_position == 0
+            && first.lanes[0].tokens == 4096
+        {
+            let (trailing, trailing_fence, trailing_records) = commit_step(&mut scheduler, handle);
+            assert_eq!(trailing.kind, GraphKind::Prefill);
+            assert_eq!(trailing.lanes[0].start_position, 4096);
+            assert_eq!(trailing.lanes[0].tokens, 23);
+            assert!(trailing_fence > first_fence);
+
+            let first_ns = first.estimated_duration_ns();
+            scheduler.advance_to(scheduler.now_ns + first_ns).unwrap();
+            let mut first_timing = ExecutionTiming::default();
+            first_timing.gpu_ns[0] = Some(first_ns);
+            first_timing.wall_ns = first_ns;
+            let generated = scheduler
+                .complete(first_fence, &first_records, first_timing)
+                .unwrap();
+            for token in generated {
+                scheduler
+                    .published_output(token.request, first_fence)
+                    .unwrap();
+            }
+            let request = scheduler.request(handle).unwrap();
+            assert_eq!(request.consumed_tokens, 4096);
+            assert_eq!(request.image_slot, None);
+            assert_eq!(
+                scheduler.pending_image_releases,
+                vec![(slot, trailing_fence)]
+            );
+            assert_eq!(scheduler.free_image_slot_count(), 0);
+
+            scheduler.cancel(handle).unwrap();
+            assert_eq!(
+                scheduler.pending_image_releases,
+                vec![(slot, trailing_fence)]
+            );
+            assert_eq!(scheduler.free_image_slot_count(), 0);
+            assert!(!scheduler.has_available_image_slot());
+            assert!(scheduler.resources_in_flight());
+
+            let trailing_ns = trailing.estimated_duration_ns();
+            scheduler
+                .advance_to(scheduler.now_ns + trailing_ns)
+                .unwrap();
+            let mut trailing_timing = ExecutionTiming::default();
+            trailing_timing.gpu_ns[0] = Some(trailing_ns);
+            trailing_timing.wall_ns = trailing_ns;
+            let generated = scheduler
+                .complete(trailing_fence, &trailing_records, trailing_timing)
+                .unwrap();
+            for token in generated {
+                scheduler
+                    .published_output(token.request, trailing_fence)
+                    .unwrap();
+            }
+            assert_eq!(scheduler.free_image_slot_count(), 1);
+            assert!(scheduler.has_available_image_slot());
+            assert!(scheduler.pending_image_releases.is_empty());
+            cancelled = true;
+            break;
+        }
+        let ns = first.estimated_duration_ns();
+        scheduler.advance_to(scheduler.now_ns + ns).unwrap();
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(ns);
+        timing.wall_ns = ns;
+        let generated = scheduler
+            .complete(first_fence, &first_records, timing)
+            .unwrap();
+        for token in generated {
+            scheduler
+                .published_output(token.request, first_fence)
+                .unwrap();
+        }
+    }
+    assert!(cancelled);
+}
+
+#[test]
+fn pending_image_release_keeps_resources_in_flight_until_fence() {
+    let mut scheduler = scheduler(64, 1);
+    assert!(!scheduler.resources_in_flight());
+    let slot = scheduler.free_image_slots.pop_first().unwrap();
+    scheduler.pending_image_releases.push((slot, Fence(2)));
+    assert!(scheduler.resources_in_flight());
+
+    scheduler.advance_retirement(Fence(1)).unwrap();
+    assert!(scheduler.resources_in_flight());
+    assert_eq!(scheduler.free_image_slot_count(), 0);
+
+    scheduler.advance_retirement(Fence(2)).unwrap();
+    assert!(!scheduler.resources_in_flight());
+    assert_eq!(scheduler.free_image_slot_count(), 1);
+    assert!(scheduler.has_available_image_slot());
+}
+
+#[test]
+fn multi_window_conditioned_prompt_retains_image_slot_until_final_window_features() {
+    let mut scheduler = scheduler(64, 1);
+    let images = inputs(5);
+    let handle = admit(&mut scheduler, &images);
+    let slot = scheduler.request(handle).unwrap().image_slot.unwrap();
+    let final_conditioned_end = images.last().unwrap().token_span.end;
+    let prompt_tokens = specification(&images).prompt.len();
+    let mut renewals = 0;
+    let mut released_before_prompt_end = false;
+    let mut handle = handle;
+    for _ in 0..200 {
+        let request = scheduler.request(handle).unwrap();
+        if request.phase == RequestPhase::Finishing {
+            break;
+        }
+        if request.conditioned_window_ready() {
+            assert_eq!(request.image_slot, Some(slot));
+            assert_eq!(scheduler.free_image_slot_count(), 0);
+            handle = scheduler.resume_conditioned_window(handle).unwrap();
+            renewals += 1;
+            continue;
+        }
+        step(&mut scheduler, handle);
+        let request = scheduler.request(handle).unwrap();
+        if (request.consumed_tokens as usize) < final_conditioned_end {
+            assert_eq!(request.image_slot, Some(slot));
+            assert_eq!(scheduler.free_image_slot_count(), 0);
+        } else {
+            assert_eq!(request.image_slot, None);
+            assert_eq!(scheduler.free_image_slot_count(), 1);
+            if request.consumed_tokens as usize == final_conditioned_end {
+                assert_eq!(request.phase, RequestPhase::Prefill);
+                assert!(request.consumed_tokens < request.prompt_tokens as u64);
+                released_before_prompt_end = true;
+                break;
+            }
+        }
+    }
+    assert_eq!(renewals, 1);
+    assert!(released_before_prompt_end);
+    let request = scheduler.request(handle).unwrap();
+    assert_eq!(request.prompt_tokens, prompt_tokens);
+    assert_eq!(request.consumed_tokens as usize, final_conditioned_end);
+    assert_eq!(scheduler.free_image_slot_count(), 1);
+    scheduler.cancel(handle).unwrap();
+    assert_eq!(scheduler.free_image_slot_count(), 1);
+}

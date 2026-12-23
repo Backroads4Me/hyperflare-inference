@@ -907,6 +907,7 @@ impl RequestScheduler {
             prefix_topology_epoch: 0,
             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
             retired: Vec::new(),
+            pending_image_releases: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
             submitted: Fence(0),
