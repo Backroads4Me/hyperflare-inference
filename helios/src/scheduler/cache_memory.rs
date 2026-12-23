@@ -881,14 +881,26 @@ impl RequestScheduler {
         )
     }
 
+    /// Whether every planned row of `quote` still fits in free storage. Comparing a quote with a
+    /// fresh one does not show this: evicting the owner of an occupied planned row yields the same
+    /// rows.
+    pub(super) fn free_storage_fits_quote(&self, quote: &SnapshotQuote) -> bool {
+        quote.victims.is_empty()
+            && self.free_storage_fits_snapshots(quote.planned_rows, quote.keep_pages)
+    }
+
     /// Whether `rows` snapshots fit in free rows and free backing pages without an eviction.
-    pub(super) fn free_storage_fits_snapshots(&self, rows: usize) -> bool {
+    pub(super) fn free_storage_fits_snapshots(&self, rows: usize, keep_pages: usize) -> bool {
+        let keep_pages = keep_pages.max(self.decode_growth_pages());
+        if self.free_snapshots.len() < rows || self.free_writable_page_count() < keep_pages {
+            return false;
+        }
         select_snapshots_with_limit(
             &self.free_backing(),
             &self.page_snapshot_refs,
             &self.snapshot_pages,
             &self.free_snapshots,
-            self.decode_growth_pages(),
+            keep_pages,
             rows,
             self.writable_page_limit(),
         )

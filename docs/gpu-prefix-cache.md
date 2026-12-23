@@ -123,7 +123,8 @@ selection already chose, so the capture changes neither the prefill chunks nor
 their graphs. It requires all of the following:
 
 - Prefill and snapshot-copy durations are measured, and the predicted copy fits
-  the remaining allowance.
+  the remaining allowance. A request that already spent fallback token work on
+  splits before prefill was measured does not qualify.
 - The remaining interval needs more than one graph before the chunk and less than
   the largest prefill capacity after it.
 - The chunk leaves complete state: it runs a terminal graph, or its capacity has
@@ -133,7 +134,7 @@ their graphs. It requires all of the following:
   overlap.
 - The step prefills no other request, so the capture never drains a packed chunk.
 - Free snapshot rows and free backing pages hold the capture together with every
-  selected cut.
+  selected cut, both when the step is planned and when it is committed.
 
 The checkpoint has the `Endpoint` retention role. Neither its row nor the anchor
 guard reserved with it evicts a checkpoint. Requests with conditioned windows and

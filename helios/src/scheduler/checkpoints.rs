@@ -1677,7 +1677,7 @@ impl RequestScheduler {
         }
         // Every remaining cut keeps a row, including the anchor, whose guard may hold it already.
         let rows = 1 + accounting.cuts.len() - usize::from(request.anchor_guard.is_some());
-        self.free_storage_fits_snapshots(rows).then_some(Cut {
+        self.free_storage_fits_snapshots(rows, 0).then_some(Cut {
             endpoint: end,
             role: RetentionRole::Endpoint,
             split_ns: 0,
@@ -1953,7 +1953,9 @@ impl RequestScheduler {
                     };
                     self.quote_snapshots(1, 0, rank)
                 } else {
-                    plan.quote.clone()
+                    plan.quote.clone().filter(|quote| {
+                        !plan.free_storage_only || self.free_storage_fits_quote(quote)
+                    })
                 };
                 if let Some(quote) = quote {
                     let rows = if fresh_anchor {
@@ -8925,6 +8927,117 @@ mod tests {
                 assert!(scheduler.cache.checkpoint(id).is_ok());
             }
         }
+    }
+
+    #[test]
+    fn chunk_end_checkpoint_is_dropped_when_a_later_planned_row_is_taken_before_commit() {
+        // The anchor and the prompt end are separate cuts. A capture at 640 leaves the anchor guard
+        // reserved, so the later chunk end quotes one row of two instead of two of three.
+        for (boundaries, position, snapshots, rows, planned) in
+            [(vec![1640], 1024, 3, 2, 3), (vec![640, 1640], 640, 4, 1, 2)]
+        {
+            // The new checkpoint takes the planned row itself, or a page that backs it.
+            for takes_page in [false, true] {
+                let label = format!("rows={rows} takes_page={takes_page}");
+                let snapshots = snapshots + u32::from(takes_page);
+                let mut scheduler = chunk_end_scheduler(snapshots, false);
+                scheduler.policy.checkpoint_extra_work_fraction = 1.0;
+                if takes_page {
+                    let backing: Vec<_> = (1000..1000 + snapshots).map(|p| p..p + 1).collect();
+                    scheduler.share_snapshot_pages(&backing).unwrap();
+                }
+                let mut spec = super::super::tests::spec(1664, 2);
+                spec.message_boundaries = boundaries.clone();
+                let handle = scheduler.admit(spec).unwrap();
+                // The request outranks the checkpoint that is published after planning.
+                scheduler
+                    .request_mut(handle)
+                    .unwrap()
+                    .checkpoints
+                    .demand_epoch = 1000;
+                let mut fence = 1;
+                let step = plan_chunk_at(&mut scheduler, position, &mut fence);
+                let plan = &step.checkpoint_plans[0];
+                assert!(plan.free_storage_only, "{label}");
+                let reserved = plan.quote().unwrap().snapshots.clone();
+                assert_eq!(reserved.len(), rows, "{label}");
+                assert!(scheduler.free_snapshots.len() >= planned, "{label}");
+                let guard = scheduler.request(handle).unwrap().anchor_guard;
+
+                // Offer the new checkpoint only storage outside the rows quoted for this step.
+                let free_rows = scheduler.free_snapshots.clone();
+                let free_pages = scheduler.free_pages.clone();
+                let later: Vec<_> = free_rows
+                    .iter()
+                    .copied()
+                    .filter(|id| !reserved.contains(id))
+                    .collect();
+                scheduler.free_snapshots = [*later.last().unwrap()].into();
+                if takes_page {
+                    scheduler.free_pages = later.iter().map(|id| PageId(1000 + id.0)).collect();
+                }
+                let (rows_before, pages_before) = (
+                    scheduler.free_snapshots.clone(),
+                    scheduler.free_pages.clone(),
+                );
+                let page = scheduler.capabilities.page_tokens as u64;
+                let resident = publish_test_checkpoint(
+                    &mut scheduler,
+                    None,
+                    50_000,
+                    page,
+                    RetentionRole::Message,
+                );
+                scheduler.free_snapshots = &free_rows - &(&rows_before - &scheduler.free_snapshots);
+                scheduler.free_pages = &free_pages - &(&pages_before - &scheduler.free_pages);
+                let free = scheduler.free_snapshots.clone();
+                assert!(free.len() >= rows, "{label}");
+
+                scheduler.commit(&step, Fence(fence)).unwrap();
+                let request = scheduler.request(handle).unwrap();
+                assert!(request.checkpoint_capture.is_none(), "{label}");
+                assert_eq!(request.anchor_guard, guard, "{label}");
+                // Only the cuts that remain selected keep their reservation.
+                let cut = plan.cut.unwrap();
+                assert!(cut.copy_ns > 0, "{label}");
+                assert_eq!(
+                    request.checkpoints.reserved_ns + cut.split_ns + cut.copy_ns,
+                    plan.accounting.reserved_ns,
+                    "{label}"
+                );
+                assert_eq!(scheduler.free_snapshots, free, "{label}");
+                assert!(scheduler.cache.checkpoint(resident).is_ok(), "{label}");
+                assert_eq!(scheduler.stats().checkpoint_skip_storage, 1, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn free_storage_fits_a_quote_only_with_its_page_margin_and_without_victims() {
+        let mut scheduler = chunk_end_scheduler(2, false);
+        let page = scheduler.capabilities.page_tokens as u64;
+        publish_test_checkpoint(&mut scheduler, None, 50_000, page, RetentionRole::Message);
+        let rank = RetentionRank {
+            use_epoch: 1000,
+            role: RetentionRole::Endpoint,
+            consumed_tokens: page,
+        };
+        let free_pages = scheduler.free_pages.len();
+        assert!(scheduler.free_storage_fits_snapshots(1, free_pages));
+        assert!(!scheduler.free_storage_fits_snapshots(1, free_pages + 1));
+
+        let quote = scheduler.quote_snapshots(1, free_pages, rank).unwrap();
+        assert!(scheduler.free_storage_fits_quote(&quote));
+        let taken = scheduler.free_pages.pop_first().unwrap();
+        assert!(!scheduler.free_storage_fits_quote(&quote));
+        scheduler.free_pages.insert(taken);
+
+        let free_rows = std::mem::take(&mut scheduler.free_snapshots);
+        let evicting = scheduler.quote_snapshots(1, 0, rank).unwrap();
+        assert!(!evicting.victims.is_empty());
+        scheduler.free_snapshots = free_rows;
+        assert!(scheduler.free_storage_fits_snapshots(1, 0));
+        assert!(!scheduler.free_storage_fits_quote(&evicting));
     }
 
     #[test]
